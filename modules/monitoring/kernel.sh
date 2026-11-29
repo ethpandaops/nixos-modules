@@ -108,7 +108,13 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   #   by systemd (PID 1, for unit IP filters, device and filesystem
   #   restrictions), by a program named in knownLoaders (an executable in the
   #   Nix store) or by an executable in knownExecutables (an exact path, such
-  #   as one inside a container's image) is known; any other is not.
+  #   as one inside a container's image) is known. So is a load by an
+  #   executable in knownChildExecutables whose parent process (the record's
+  #   ppid: its parent at the load, which for an orphan is whatever adopted
+  #   it) made a known load as one of its listed parents, in the same boot
+  #   and at most CHILD_WINDOW seconds before: PIDs wrap, and the window
+  #   limits how long a process that reuses an exited parent's PID passes
+  #   for it. Any other load is not.
   # - Kernel modules loaded after boot (KERN_MODULE records, from the modules
   #   rule), counting from nixhost-module-lock-point (multi-user.target
   #   reached and udev settled): what security.lockKernelModules would refuse.
@@ -116,13 +122,28 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   modules_file=$STATE/module-late-loads
   cursor_file=$STATE/bpf-cursor
   last_unknown_file=$STATE/bpf-last-unknown
-  declare -A counts=() known_names=() known_exes=() late=()
+  parents_file=$STATE/bpf-parents
+  CHILD_WINDOW=600
+  declare -A counts=() known_names=() known_exes=() child_parents=() parent_exes=() parents=() late=()
   while read -r name; do
     known_names[$name]=1
   done < <(jq -r '.knownLoaders[]' "$SETTINGS")
   while read -r path; do
     known_exes[$path]=1
   done < <(jq -r '.knownExecutables[]' "$SETTINGS")
+  while IFS=$'\x1f' read -r child parent; do
+    child_parents["$child"$'\x1f'"$parent"]=1
+    parent_exes[$parent]=1
+  done < <(jq -r '.knownChildExecutables | to_entries[] | .key as $child | .value[] | [$child, .] | join("\u001f")' "$SETTINGS")
+  # Known loads by a listed parent, by boot and PID: its children can come
+  # in a later run. A line that isn't one is dropped: the time goes into
+  # arithmetic, which would evaluate anything else as an expression.
+  if [ -r "$parents_file" ]; then
+    while IFS=$'\x1f' read -r parent_boot parent_pid parent_at parent_exe; do
+      [[ $parent_pid =~ ^[0-9]+$ && $parent_at =~ ^[0-9]+$ ]] || continue
+      parents["$parent_boot $parent_pid"]=$parent_at$'\x1f'$parent_exe
+    done <"$parents_file"
+  fi
   counts["systemd true"]=${counts["systemd true"]:-0}
   if [ -r "$counts_file" ]; then
     while read -r loader known count; do
@@ -143,10 +164,12 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     since=(--boot)
   fi
   cursor=""
+  newest=0
   # One line per audit entry: its cursor, its kind (bpf for a successful
   # bpf-key load, module for a module load) and the details.
-  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module; do
+  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid; do
     cursor=$entry_cursor
+    [ "$at" -le "$newest" ] || newest=$at
     if [ "$kind" = module ]; then
       # Earlier boots' records (the end of the last one) can't be placed.
       if [ "$entry_boot" = "${boot_id//-/}" ] && [ -n "$booted_at" ] && [ "$at" -gt "$booted_at" ] && [ -n "$module" ]; then
@@ -169,6 +192,14 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       known=true
     elif [ -n "${known_exes[$exe]:-}" ]; then
       known=true
+    elif [ -n "$ppid" ] && [ -n "${parents["$entry_boot $ppid"]:-}" ]; then
+      IFS=$'\x1f' read -r parent_at parent_exe <<<"${parents["$entry_boot $ppid"]}"
+      if [ -n "${child_parents["$exe"$'\x1f'"$parent_exe"]:-}" ] && [ $((at - parent_at)) -le "$CHILD_WINDOW" ]; then
+        known=true
+      fi
+    fi
+    if [ "$known" = true ] && [ -n "${parent_exes[$exe]:-}" ]; then
+      parents["$entry_boot $pid"]=$at$'\x1f'$exe
     fi
     if [ "$known" = false ]; then
       [ -n "$loader" ] || loader=unknown
@@ -193,12 +224,23 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       | [.__CURSOR, $kind,
       ._PID // "", ._EXE // "", ._COMM // "", ._AUDIT_LOGINUID // "unset",
       ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | tostring),
-      ._BOOT_ID // "", (if $kind == "module" then ._AUDIT_FIELD_NAME // "" else "" end)]
+      ._BOOT_ID // "", (if $kind == "module" then ._AUDIT_FIELD_NAME // "" else "" end),
+      ._PPID // ""]
       | map(str) | .[8] |= unquote | join("\u001f")')
   for entry in "${!counts[@]}"; do
     echo "$entry ${counts[$entry]}"
   done | sort >"$counts_file.tmp"
   mv -f "$counts_file.tmp" "$counts_file"
+  # Dropped: entries more than twice the window before the newest record
+  # read, which no child read later can need (later records come after it,
+  # give or take a few out of order). Not counted back from now: runs can
+  # be far apart, and a child read late can still be inside its window.
+  for entry in "${!parents[@]}"; do
+    IFS=$'\x1f' read -r parent_at parent_exe <<<"${parents[$entry]}"
+    [ "$parent_at" -lt $((newest - 2 * CHILD_WINDOW)) ] ||
+      printf '%s\x1f%s\x1f%s\x1f%s\n' "${entry% *}" "${entry#* }" "$parent_at" "$parent_exe"
+  done >"$parents_file.tmp"
+  mv -f "$parents_file.tmp" "$parents_file"
   for module in "${!late[@]}"; do
     echo "$module ${late[$module]}"
   done | sort >"$modules_file.tmp"
