@@ -444,7 +444,8 @@ in
 
   # The vulnix triage: its entries render to a whitelist vulnix itself loads
   # and merges with the host's, a host replaces or drops one, an entry stops
-  # applying on its until date, and a malformed one doesn't evaluate.
+  # applying on its until date, a malformed one doesn't evaluate, and a host
+  # whitelist entry for the same package warns.
   vulnix-triage =
     let
       configWith =
@@ -488,6 +489,19 @@ in
           (configWith [
             { ethpandaops.monitoring.vulnix.triage.example = entry; }
           ]).assertions;
+      # Whether a host whitelist with this section warns that vulnix merges
+      # it with the default perl-5.42.3 entry.
+      mergeWarned =
+        section:
+        lib.any (lib.hasInfix "\"perl-5.42.3\"")
+          (configWith [
+            {
+              ethpandaops.monitoring.vulnix.whitelist = ''
+                ${section}
+                cve = ["CVE-2026-0002"]
+              '';
+            }
+          ]).warnings;
       python = pkgs.python3.withPackages (ps: [ (ps.toPythonModule pkgs.vulnix) ]);
     in
     assert rejected { until = "2027-13-01"; };
@@ -501,6 +515,8 @@ in
     assert rejected { comment = " "; };
     assert rejected { issueUrl = "example.org/issues/1"; };
     assert keyRejected;
+    assert mergeWarned "[\"perl-5.42.3\"]";
+    assert !mergeWarned "[\"perl-5.42.4\"]";
     pkgs.runCommand "vulnix-triage"
       {
         nativeBuildInputs = [ python ];

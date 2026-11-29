@@ -7,7 +7,9 @@
 # vulnix-triage.nix holding the ones about packages as nixpkgs builds them)
 # and the host's own free-form one. vulnix merges entries for the same
 # package across them: their CVEs add up, and the merged entry expires on
-# the later until either of them has.
+# the later until either of them has. So a whitelist entry for a package
+# the triage has would keep the triage's CVEs masked past its until, and
+# the configuration warns about one.
 #
 # vulnix refreshes from NVD's small "modified" feed when its cache is under a
 # week old and otherwise downloads and parses the last six yearly feeds
@@ -106,6 +108,17 @@ let
     lib.attrNames triage
   );
 
+  # The triage's packages the host's whitelist has a ["name"] section for.
+  overlap = lib.intersectLists (lib.attrNames triage) (
+    lib.concatMap (
+      line:
+      let
+        m = builtins.match "[[:space:]]*\\[\"([^\"]+)\"].*" line;
+      in
+      lib.optionals (m != null) m
+    ) (lib.splitString "\n" cfg.whitelist)
+  );
+
   scan = pkgs.writeShellApplication {
     name = "nixhost-vulnix";
     runtimeInputs = [
@@ -144,7 +157,7 @@ in
         cve = ["CVE-2024-0001"]
         comment = "not reachable here: we don't use the affected API"
       '';
-      description = "The host's own vulnix whitelist (TOML, see vulnix-whitelist(5)), beside the triage: triaged CVEs not to report. Pin versions and list CVEs, so a new version or CVE is reported again.";
+      description = "The host's own vulnix whitelist (TOML, see vulnix-whitelist(5)), beside the triage: triaged CVEs not to report. Pin versions and list CVEs, so a new version or CVE is reported again. For a package the triage has, define its triage entry instead: vulnix merges the two.";
     };
     triage = lib.mkOption {
       type = lib.types.attrsOf (lib.types.nullOr entry);
@@ -187,6 +200,11 @@ in
       assertion = builtins.match "[A-Za-z0-9_.-]+-[0-9][^[:space:]\"]*" name != null;
       message = "ethpandaops.monitoring.vulnix.triage.\"${name}\": key it by the package's name and version as vulnix reports it, such as \"zlib-1.3.2\".";
     }) triage;
+
+    warnings = map (
+      name:
+      "ethpandaops.monitoring.vulnix: the whitelist and the triage both have \"${name}\". vulnix merges them into one entry, which masks the CVEs of both until the later of their until dates, so the triage's can stay masked past its own; move the whitelist's CVEs into triage.\"${name}\" instead."
+    ) overlap;
 
     systemd.services.nixhost-vulnix = {
       description = "Scan the running system for known vulnerabilities (vulnix)";
