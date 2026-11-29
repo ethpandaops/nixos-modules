@@ -485,9 +485,10 @@ in
             null
         )).success;
       keyRejected =
+        key:
         lib.any (a: !a.assertion && lib.hasInfix "vulnix.triage" a.message)
           (configWith [
-            { ethpandaops.monitoring.vulnix.triage.example = entry; }
+            { ethpandaops.monitoring.vulnix.triage.${key} = entry; }
           ]).assertions;
       # Whether a host whitelist with this section warns that vulnix merges
       # it with the default perl-5.42.3 entry.
@@ -514,7 +515,9 @@ in
     assert rejected { cve = [ ]; };
     assert rejected { comment = " "; };
     assert rejected { issueUrl = "example.org/issues/1"; };
-    assert keyRejected;
+    assert keyRejected "example";
+    assert keyRejected "example-1.0\\";
+    assert !keyRejected "glibc-2.42-103";
     assert mergeWarned "[\"perl-5.42.3\"]";
     assert !mergeWarned "[\"perl-5.42.4\"]";
     pkgs.runCommand "vulnix-triage"

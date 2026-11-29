@@ -196,8 +196,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # A version, and only the characters a store path's name can have: a
+    # key without a version would cover every version, and one with a
+    # character such as \ would make the expiry metric unreadable.
     assertions = lib.mapAttrsToList (name: _: {
-      assertion = builtins.match "[A-Za-z0-9_.-]+-[0-9][^[:space:]\"]*" name != null;
+      assertion = builtins.match "[A-Za-z0-9_.-]+-[0-9][A-Za-z0-9+._?=-]*" name != null;
       message = "ethpandaops.monitoring.vulnix.triage.\"${name}\": key it by the package's name and version as vulnix reports it, such as \"zlib-1.3.2\".";
     }) triage;
 
