@@ -25,7 +25,8 @@ let
   cfg = config.ethpandaops.monitoring.vulnix;
 
   # The justifications VEX defines for a not_affected status (CISA's
-  # minimum requirements; OpenVEX, CSAF and CycloneDX use the same five).
+  # minimum requirements; OpenVEX, CSAF and SPDX 3 use the same five, and
+  # CycloneDX has its own).
   justifications = [
     "component_not_present"
     "vulnerable_code_not_present"
