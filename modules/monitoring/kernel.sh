@@ -220,7 +220,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       ._PID // "", ._EXE // "", ._COMM // "", ._AUDIT_LOGINUID // "unset",
       ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | tostring),
       ._BOOT_ID // "", (if $kind == "module" then ._AUDIT_FIELD_NAME // "" else "" end),
-      ._AUDIT_FIELD_PPID // ""]
+      ._PPID // ""]
       | map(str) | .[8] |= unquote | join("\u001f")')
   for entry in "${!counts[@]}"; do
     echo "$entry ${counts[$entry]}"
