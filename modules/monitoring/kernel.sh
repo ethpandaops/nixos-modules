@@ -134,11 +134,10 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     parent_exes[$parent]=1
   done < <(jq -r '.knownChildExecutables | to_entries[] | .key as $child | .value[] | [$child, .] | join("\u001f")' "$SETTINGS")
   # Known loads by a listed parent, by boot and PID: its children can come
-  # in a later run. Older than twice the window, no child read later needs it.
+  # in a later run.
   if [ -r "$parents_file" ]; then
     while IFS=$'\x1f' read -r parent_boot parent_pid parent_at parent_exe; do
-      [ "$parent_at" -lt $((now - 2 * CHILD_WINDOW)) ] ||
-        parents["$parent_boot $parent_pid"]=$parent_at$'\x1f'$parent_exe
+      parents["$parent_boot $parent_pid"]=$parent_at$'\x1f'$parent_exe
     done <"$parents_file"
   fi
   counts["systemd true"]=${counts["systemd true"]:-0}
@@ -161,10 +160,12 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     since=(--boot)
   fi
   cursor=""
+  newest=0
   # One line per audit entry: its cursor, its kind (bpf for a successful
   # bpf-key load, module for a module load) and the details.
   while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid; do
     cursor=$entry_cursor
+    [ "$at" -le "$newest" ] || newest=$at
     if [ "$kind" = module ]; then
       # Earlier boots' records (the end of the last one) can't be placed.
       if [ "$entry_boot" = "${boot_id//-/}" ] && [ -n "$booted_at" ] && [ "$at" -gt "$booted_at" ] && [ -n "$module" ]; then
@@ -226,9 +227,13 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     echo "$entry ${counts[$entry]}"
   done | sort >"$counts_file.tmp"
   mv -f "$counts_file.tmp" "$counts_file"
+  # Dropped: entries more than twice the window before the newest record
+  # read, which no child read later can need (later records come after it,
+  # give or take a few out of order). Not counted back from now: runs can
+  # be far apart, and a child read late can still be inside its window.
   for entry in "${!parents[@]}"; do
     IFS=$'\x1f' read -r parent_at parent_exe <<<"${parents[$entry]}"
-    [ "$parent_at" -lt $((now - 2 * CHILD_WINDOW)) ] ||
+    [ "$parent_at" -lt $((newest - 2 * CHILD_WINDOW)) ] ||
       printf '%s\x1f%s\x1f%s\x1f%s\n' "${entry% *}" "${entry#* }" "$parent_at" "$parent_exe"
   done >"$parents_file.tmp"
   mv -f "$parents_file.tmp" "$parents_file"
