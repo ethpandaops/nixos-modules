@@ -4,10 +4,10 @@
 # default branch whose check run passed and that is at least --min-age-hours
 # old; build the hosts, commit and land it (lib.sh), which starts check.
 #
-# nixos-modules' master only takes pull requests whose check (every VM test)
-# passed. A fleet with staging takes it at once (--min-age-hours 0): its
-# rollout runs staging first. A single host with no staging waits a day, so
-# a bad commit can be reverted first.
+# nixos-modules' master only takes pull requests whose check passed, and a
+# master commit's own check runs every VM test. A fleet with staging takes it
+# at once (--min-age-hours 0): its rollout runs staging first. A single host
+# with no staging waits a day, so a bad commit can be reverted first.
 input=nixos-modules repo=ethpandaops/nixos-modules min_age=0 build="" branch=master mode=push
 while [ "$#" -gt 0 ]; do
   case "$1" in

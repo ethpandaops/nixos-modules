@@ -83,6 +83,11 @@ jobs:
   promote:
     runs-on: ${{ (startsWith(inputs.runs-on, '{') || startsWith(inputs.runs-on, '[')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 30
+    # It pushes deploy/<host> and rollout-state and reads check runs, and
+    # nothing more, whatever the caller grants.
+    permissions:
+      contents: write
+      actions: read
     concurrency:
       group: promote-${{ inputs.environment }}
       cancel-in-progress: false
