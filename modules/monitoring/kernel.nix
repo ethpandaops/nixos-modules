@@ -148,15 +148,21 @@ in
       };
       description = ''
         Executables whose BPF loads are expected only when one of the given
-        parents started them, all by exact path as the audit record shows
-        it. For a general tool that a known loader runs: in
-        bpf.knownExecutables it would be known whoever ran it. A load counts
-        as known when the loading process's parent made a known BPF load
-        (systemd, bpf.knownLoaders or bpf.knownExecutables) as one of those
-        parents, in the same boot and at most 10 minutes before, so a
-        process that later reuses the parent's PID doesn't pass. The same
-        executable run any other way, such as by hand in the same container,
-        stays unknown.
+        parents runs them, all by exact path as the audit record shows it.
+        For a general tool that a known loader runs: in bpf.knownExecutables
+        it would be known whoever ran it. A load counts as known when the
+        loading process's parent made a known BPF load (systemd,
+        bpf.knownLoaders or bpf.knownExecutables) as one of those parents,
+        in the same boot and at most 10 minutes before: a parent that loads
+        only when it starts covers its children for 10 minutes, and a
+        process that reuses an exited parent's PID passes only within them.
+        The parent is the process's parent at the load, so the tool run
+        through a shell stays unknown, but an orphan's parent is whatever
+        adopted it: the first process of its PID namespace, or a subreaper.
+        A listed parent that is either, such as a container's entrypoint,
+        also covers the tool when someone runs it by hand in that container
+        and leaves it orphaned. Run any other way, such as by hand in the
+        same container, the same executable stays unknown.
       '';
     };
   };

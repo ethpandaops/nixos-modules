@@ -109,10 +109,12 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   #   restrictions), by a program named in knownLoaders (an executable in the
   #   Nix store) or by an executable in knownExecutables (an exact path, such
   #   as one inside a container's image) is known. So is a load by an
-  #   executable in knownChildExecutables whose parent process made a known
-  #   load as one of its listed parents, in the same boot and at most
-  #   CHILD_WINDOW seconds before: PIDs wrap, and a process that later reuses
-  #   the parent's PID isn't that parent. Any other load is not.
+  #   executable in knownChildExecutables whose parent process (the record's
+  #   ppid: its parent at the load, which for an orphan is whatever adopted
+  #   it) made a known load as one of its listed parents, in the same boot
+  #   and at most CHILD_WINDOW seconds before: PIDs wrap, and the window
+  #   limits how long a process that reuses an exited parent's PID passes
+  #   for it. Any other load is not.
   # - Kernel modules loaded after boot (KERN_MODULE records, from the modules
   #   rule), counting from nixhost-module-lock-point (multi-user.target
   #   reached and udev settled): what security.lockKernelModules would refuse.
