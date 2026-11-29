@@ -517,6 +517,7 @@ in
     assert rejected { issueUrl = "example.org/issues/1"; };
     assert keyRejected "example";
     assert keyRejected "example-1.0\\";
+    assert keyRejected "example++-1.0";
     assert !keyRejected "glibc-2.42-103";
     assert mergeWarned "[\"perl-5.42.3\"]";
     assert !mergeWarned "[\"perl-5.42.4\"]";
