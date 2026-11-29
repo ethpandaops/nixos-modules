@@ -71,6 +71,7 @@ in
         ["zlib-1.3"]
         cve = ["CVE-2026-0005"]
       '';
+      triage."zlib-1.3.2" = pkgs.lib.mkForce null;
     };
   };
 
@@ -101,14 +102,24 @@ in
         assert "CVE-2026-0003" not in out, "only critical and high CVEs are named"
         assert value(out, "nixhost_vulnix_last_run_ok") == 1, out
 
-    with subtest("vulnix scans the running system's closure with the configured whitelist"):
+    with subtest("vulnix scans the running system's closure with the triage and the host's whitelist"):
         args = server.succeed("cat /var/cache/nixhost-vulnix/args").split()
         current = server.succeed("readlink -f /run/current-system").strip()
         assert args[-1] == current, args
         assert "--closure" in args and "--json" in args, args
         assert args[args.index("--cache-dir") + 1] == "/var/cache/nixhost-vulnix", args
-        whitelist = args[args.index("--whitelist") + 1]
+        whitelists = [args[i + 1] for i, a in enumerate(args) if a == "--whitelist"]
+        assert len(whitelists) == 2, args
+        triage, whitelist = whitelists
+        server.succeed(f"grep -qF '[\"brotli-1.2.1\"]' {triage}")
+        server.succeed(f"grep -q 'comment = \"vulnerable_code_not_present: ' {triage}")
+        server.fail(f"grep -q zlib-1.3.2 {triage}")
         server.succeed(f"grep -q CVE-2026-0005 {whitelist}")
+
+    with subtest("each triage entry's expiry is a metric"):
+        out = server.succeed("cat /var/lib/node-exporter/nixhost_vulnix_run.prom")
+        assert value(out, 'nixhost_vulnix_triage_until_timestamp_seconds{package="brotli-1.2.1"}') == 1803686400, out
+        assert "zlib-1.3.2" not in out, out
 
     with subtest("a failed scan keeps the last report and says so"):
         success = value(scan(), "nixhost_vulnix_last_success_timestamp_seconds")
