@@ -134,9 +134,11 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     parent_exes[$parent]=1
   done < <(jq -r '.knownChildExecutables | to_entries[] | .key as $child | .value[] | [$child, .] | join("\u001f")' "$SETTINGS")
   # Known loads by a listed parent, by boot and PID: its children can come
-  # in a later run.
+  # in a later run. A line that isn't one is dropped: the time goes into
+  # arithmetic, which would evaluate anything else as an expression.
   if [ -r "$parents_file" ]; then
     while IFS=$'\x1f' read -r parent_boot parent_pid parent_at parent_exe; do
+      [[ $parent_pid =~ ^[0-9]+$ && $parent_at =~ ^[0-9]+$ ]] || continue
       parents["$parent_boot $parent_pid"]=$parent_at$'\x1f'$parent_exe
     done <"$parents_file"
   fi
@@ -188,7 +190,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       known=true
     elif [ -n "${known_exes[$exe]:-}" ]; then
       known=true
-    elif [ -n "${parents["$entry_boot $ppid"]:-}" ]; then
+    elif [ -n "$ppid" ] && [ -n "${parents["$entry_boot $ppid"]:-}" ]; then
       IFS=$'\x1f' read -r parent_at parent_exe <<<"${parents["$entry_boot $ppid"]}"
       if [ -n "${child_parents["$exe"$'\x1f'"$parent_exe"]:-}" ] && [ $((at - parent_at)) -le "$CHILD_WINDOW" ]; then
         known=true
