@@ -604,6 +604,7 @@ in
       ''
         cd ${self}
         actionlint .github/workflows/*.yaml
+        shellcheck .github/*.sh
         touch $out
       '';
 }

@@ -4,7 +4,14 @@
 # check builds every check, the hosts' systems included. The logic is
 # ci/host-check.sh at the nixos-modules commit the caller's flake.lock pins.
 #
-#   on: { push: {}, pull_request: {}, workflow_dispatch: {} }
+#   # push on master only: a branch with a pull request runs on pull_request,
+#   # and on push too it would run twice.
+#   on: { push: { branches: [master] }, pull_request: {}, workflow_dispatch: {} }
+#   # A push to a pull request cancels its run on the old head; every other
+#   # run is a group of its own, so none on master is cancelled or dropped.
+#   concurrency:
+#     group: check-${{ github.event.pull_request.number || github.run_id }}
+#     cancel-in-progress: true
 #   jobs:
 #     check:
 #       uses: ethpandaops/nixos-modules/.github/workflows/host-check.yaml@<commit>
@@ -39,6 +46,10 @@ jobs:
   check:
     runs-on: ${{ (startsWith(inputs.runs-on, '{') || startsWith(inputs.runs-on, '[')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 60
+    # It builds what the branch holds and pushes nothing: read-only, whatever
+    # the caller grants.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

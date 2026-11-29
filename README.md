@@ -88,7 +88,9 @@ caller's `flake.lock` pins (`nix run --inputs-from . nixos-modules#<script>`),
 so the logic moves with the lock and the workflow pin only carries the job
 wrapper; `GITHUB_TOKEN` can't edit workflow files, so pins move by hand. The
 jobs run with the caller's token and permissions and get only the secrets the
-caller passes. Each workflow's header has a caller example.
+caller passes; host-check, host-deploy and host-promote also narrow the token
+to what they use (read-only for host-check), whatever the caller grants. Each
+workflow's header has a caller example.
 
 Deploying from master takes two paths, because the jobs that commit push
 with `GITHUB_TOKEN`. That push starts no workflow, so they dispatch the
@@ -213,9 +215,11 @@ applies the commit, and kured drains and reboots.
 
 ## Change
 
-Pull requests only: `master` needs a green `check`, which runs every flake
-check (the example server, each VM test, formatting and workflow lint) as
-its own job. `nix flake check -L` runs the same locally on x86_64-linux with
-KVM. A weekly workflow opens a pull request that updates the flake inputs.
-Hosts pick up a change when their repo bumps its `nixos-modules` lock, which
-`host-bump-modules` does on a schedule.
+Pull requests only: `master` needs a green `check`. On master it runs every
+flake check, each VM test as its own job and the rest (the example server,
+formatting, workflow lint and the like) together; on a pull request, the
+ones whose derivation the change alters, since the rest would build what
+master built. `nix flake check -L` runs them all locally on x86_64-linux
+with KVM. A weekly workflow opens a pull request that updates the flake
+inputs. Hosts pick up a change when their repo bumps its `nixos-modules`
+lock, which `host-bump-modules` does on a schedule.

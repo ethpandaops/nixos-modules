@@ -1,49 +1,186 @@
 # Every flake check (the example server build, VM tests, formatting and
-# workflow lint) as its own job, and one `check` job that passes only when
-# all of them pass. Branch rules require `check`, so adding or renaming a
-# flake check needs no change to them.
+# workflow lint), and one `check` job that passes only when all of them
+# pass. Branch rules require `check`, so adding or renaming a flake check
+# needs no change to them.
+#
+# Each VM test is a job of its own; the checks that need no VM build
+# together in one. On master and by hand every check runs, so a master
+# commit's `check` means every check passed, which is what host repos'
+# bump-modules waits for. A pull request runs the checks whose derivation
+# its change alters, compared with the base it merges into
+# (check-derivations.sh). A derivation hashes every file, package and
+# setting its check reads, so a check whose derivation is the same builds
+# exactly what the base built; a change to a module runs every test that
+# imports it, and one to flake.lock runs them all. Whatever the comparison
+# can't settle runs.
 name: check
 on:
   pull_request:
+  # A branch with a pull request runs on pull_request only.
   push:
+    branches: [master]
   # By hand, such as on a branch that has no pull request.
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  # A push to a pull request cancels the run on its old head. Every other run
+  # is a group of its own, so none on master is cancelled or dropped.
+  group: check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 jobs:
   list:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
-      checks: ${{ steps.list.outputs.checks }}
+      vm: ${{ steps.list.outputs.vm }}
+      other: ${{ steps.list.outputs.other }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its first parent, the base.
+          fetch-depth: 2
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - id: base
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(git rev-parse HEAD^1)" >>"$GITHUB_OUTPUT"
+      # The base's derivations, from its own run on master (`derivations`)
+      # if that got so far; otherwise this run evaluates them too.
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/derivations.jsonl
+          key: check-derivations-${{ hashFiles('.github/check-derivations.sh') }}-${{ steps.base.outputs.sha }}
       - id: list
-        run: echo "checks=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Each check, and whether it's a VM test (it has a test driver). One
+          # that doesn't evaluate counts as one, so it fails in a job of its
+          # own; tryEval catches only throw and assert, so for any other
+          # error every check does.
+          if ! nix eval --json .#checks.x86_64-linux \
+            --apply 'builtins.mapAttrs (_: c: let r = builtins.tryEval (c ? driver); in !r.success || r.value)' \
+            >"$RUNNER_TEMP/checks.json"; then
+            echo "::warning::a check doesn't evaluate; every check runs in a job of its own"
+            nix eval --json .#checks.x86_64-linux --apply 'builtins.mapAttrs (_: _: true)' >"$RUNNER_TEMP/checks.json"
+          fi
+          # With no checks every job is skipped, which `check` would pass.
+          if [ "$(jq length "$RUNNER_TEMP/checks.json")" = 0 ]; then
+            echo "::error::the flake has no checks"
+            exit 1
+          fi
 
-  test:
-    needs: list
+          : >"$RUNNER_TEMP/eval.jsonl"
+          if [ "$EVENT" = pull_request ]; then
+            sides=(head=HEAD)
+            if [ ! -s "$RUNNER_TEMP/derivations.jsonl" ]; then sides+=(base=HEAD^1); fi
+            start=$SECONDS
+            # Well inside the job's timeout, so a slow evaluation runs what it
+            # didn't settle instead of failing the job.
+            if ! timeout -k 30 600 .github/check-derivations.sh "${sides[@]}" >"$RUNNER_TEMP/eval.jsonl"; then
+              echo "::warning::evaluating the checks' derivations failed or took too long; every check it didn't settle runs"
+            fi
+            echo "evaluated ${sides[*]} in $((SECONDS - start)) s"
+            jq -r 'select(.error) | "::warning::\(.attrPath | join(".")) failed to evaluate, so it runs"' "$RUNNER_TEMP/eval.jsonl"
+            if [ -s "$RUNNER_TEMP/derivations.jsonl" ]; then
+              echo "the base's derivations are from its run on master"
+              jq -c '.attrPath[0] = "base"' "$RUNNER_TEMP/derivations.jsonl" >>"$RUNNER_TEMP/eval.jsonl"
+            fi
+          fi
+
+          # A check runs unless it's a pull request and both sides have the
+          # same derivation.
+          jq -n --arg event "$EVENT" --slurpfile checks "$RUNNER_TEMP/checks.json" --slurpfile eval "$RUNNER_TEMP/eval.jsonl" '
+            ($eval | map({key: (.attrPath | join(".")), value: .drvPath}) | from_entries) as $drv
+            | $checks[0] | to_entries | map({name: .key, vm: .value,
+                run: ($event != "pull_request" or $drv["head.\(.key)"] == null or $drv["head.\(.key)"] != $drv["base.\(.key)"])})
+          ' >"$RUNNER_TEMP/plan.json"
+          echo "vm=$(jq -c 'map(select(.run and .vm) | .name)' "$RUNNER_TEMP/plan.json")" >>"$GITHUB_OUTPUT"
+          echo "other=$(jq -c 'map(select(.run and (.vm | not)) | .name)' "$RUNNER_TEMP/plan.json")" >>"$GITHUB_OUTPUT"
+          jq -r '
+            "| | Checks |", "| --- | --- |",
+            "| VM tests | \(map(select(.run and .vm) | .name) | join(", ")) |",
+            "| Without a VM | \(map(select(.run and (.vm | not)) | .name) | join(", ")) |",
+            "| Unchanged from the base, not run | \(map(select(.run | not) | .name) | join(", ")) |"
+          ' "$RUNNER_TEMP/plan.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The commit's derivations, for pull requests onto it to compare with,
+  # alongside the checks instead of before them. Saving them is all it does:
+  # when it fails, a pull request evaluates its base itself.
+  derivations:
+    if: github.event_name != 'pull_request'
+    continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - run: .github/check-derivations.sh head=HEAD >"$RUNNER_TEMP/derivations.jsonl"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/derivations.jsonl
+          key: check-derivations-${{ hashFiles('.github/check-derivations.sh') }}-${{ github.sha }}
+
+  vm:
+    needs: list
+    if: needs.list.outputs.vm != '[]'
+    runs-on: ubuntu-latest
+    # The longest VM test takes about 12 minutes. A vmTest fails itself at 20
+    # (globalTimeout, tests/default.nix); the disko-based ones keep the test
+    # driver's hour, so this cancels one that hangs, its log streamed so far.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(needs.list.outputs.checks) }}
-    name: ${{ matrix.check }}
+        check: ${{ fromJSON(needs.list.outputs.vm) }}
+    # Shown as "VM test (<check>)". A name taken from the matrix shows
+    # unexpanded when the job is skipped.
+    name: VM test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
-      - run: nix build -L ".#checks.x86_64-linux.${{ matrix.check }}"
+      - env:
+          CHECK: ${{ matrix.check }}
+        run: nix build -L ".#checks.x86_64-linux.$CHECK"
+
+  other:
+    needs: list
+    if: needs.list.outputs.other != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: checks without a VM
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - env:
+          CHECKS: ${{ needs.list.outputs.other }}
+        run: |
+          mapfile -t checks < <(jq -r '.[] | ".#checks.x86_64-linux.\(.)"' <<<"$CHECKS")
+          nix build -L --keep-going "${checks[@]}"
 
   check:
-    needs: [list, test]
+    needs: [list, vm, other]
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Every check passed
         env:
           LIST: ${{ needs.list.result }}
-          TEST: ${{ needs.test.result }}
+          VM: ${{ needs.vm.result }}
+          OTHER: ${{ needs.other.result }}
+          VM_CHECKS: ${{ needs.list.outputs.vm }}
+          OTHER_CHECKS: ${{ needs.list.outputs.other }}
         run: |
-          echo "list: $LIST, checks: $TEST"
-          [ "$LIST" = success ] && [ "$TEST" = success ]
+          echo "list: $LIST, VM tests: $VM, without a VM: $OTHER"
+          # A job counts as skipped only when it had nothing to run.
+          passed() { [ "$1" = success ] || { [ "$1" = skipped ] && [ "$2" = "[]" ]; }; }
+          [ "$LIST" = success ] && passed "$VM" "$VM_CHECKS" && passed "$OTHER" "$OTHER_CHECKS"
