@@ -32,6 +32,34 @@ let
     "inline_mitigations_already_exist"
   ];
 
+  # A YYYY-MM-DD day that exists: vulnix fails the whole scan on one that
+  # doesn't, such as 2027-02-31.
+  date = lib.types.addCheck (lib.types.strMatching "[0-9]{4}-[0-9]{2}-[0-9]{2}") (
+    s:
+    let
+      ymd = map lib.toIntBase10 (lib.splitString "-" s);
+      y = builtins.elemAt ymd 0;
+      m = builtins.elemAt ymd 1;
+      d = builtins.elemAt ymd 2;
+      leap = lib.mod y 4 == 0 && (lib.mod y 100 != 0 || lib.mod y 400 == 0);
+      days = [
+        31
+        (if leap then 29 else 28)
+        31
+        30
+        31
+        30
+        31
+        31
+        30
+        31
+        30
+        31
+      ];
+    in
+    m >= 1 && m <= 12 && d >= 1 && d <= builtins.elemAt days (m - 1)
+  );
+
   entry = lib.types.submodule {
     options = {
       cve = lib.mkOption {
@@ -47,7 +75,7 @@ let
         description = "The evidence for the justification, in the package as built: a fixed version, the patch that fixes it, the product NVD actually means.";
       };
       until = lib.mkOption {
-        type = lib.types.strMatching "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])";
+        type = date;
         example = "2027-03-01";
         description = "The day vulnix stops applying the entry (YYYY-MM-DD), so the CVE is reported again unless someone has rechecked it and moved the date.";
       };

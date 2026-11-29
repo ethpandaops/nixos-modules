@@ -491,6 +491,9 @@ in
       python = pkgs.python3.withPackages (ps: [ (ps.toPythonModule pkgs.vulnix) ]);
     in
     assert rejected { until = "2027-13-01"; };
+    assert rejected { until = "2027-02-31"; };
+    assert rejected { until = "2027-02-29"; };
+    assert !rejected { until = "2028-02-29"; };
     assert rejected { justification = "not_affected"; };
     assert rejected { cve = [ "2026-0001" ]; };
     assert rejected { cve = [ ]; };
