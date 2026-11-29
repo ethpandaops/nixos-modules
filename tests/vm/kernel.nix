@@ -164,6 +164,22 @@ in
         assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="true"}') == 1, out
         assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="false"}') == 1, out
         assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="true"}') == 3, out
+        # Run by its known parent again, once with the parent's saved load
+        # moved to another boot and once to 11 minutes before.
+        for i, edit in enumerate(['$1 = "00000000000000000000000000000000"', "$3 -= 660"]):
+            server.succeed("rm /run/bpf-go")
+            server.succeed(f"systemd-run --unit=bpf-parent-{i} -E {env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} {child}")
+            retry(lambda _: loads("python3.13", "true") == 4 + i, timeout_seconds=30)
+            pid = server.succeed(f"systemctl show -p MainPID --value bpf-parent-{i}").strip()
+            server.succeed(
+                "cd /var/lib/nixhost-kernel && awk -F '\\037' -v OFS='\\037' -v pid=" + pid
+                + " '$2 == pid { " + edit + "; found = 1 } 1; END { exit !found }' bpf-parents > bpf-parents.new"
+                + " && mv bpf-parents.new bpf-parents"
+            )
+            server.succeed("touch /run/bpf-go")
+            server.wait_until_fails(f"systemctl is-active --quiet bpf-parent-{i}")
+            retry(lambda _: loads("bpf-child", "false") == 2 + i, timeout_seconds=30)
+        assert value(metrics(), 'nixhost_bpf_loads_total{loader="bpf-child",known="true"}') == 1
 
     with subtest("deleting an audit rule or turning auditing off is reported"):
         # The rule check leaves the 2 minutes after a load or activation alone;
