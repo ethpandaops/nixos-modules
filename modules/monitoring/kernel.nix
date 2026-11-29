@@ -12,7 +12,8 @@
 # - nixhost_bpf_loads_total{loader,known}: BPF programs loaded, from the audit
 #   rule with key bpf (monitoring.logs). systemd (PID 1), the programs in
 #   bpf.knownLoaders and the executables in bpf.knownExecutables are known
-#   loaders; any other load is worth a look.
+#   loaders, and so is an executable in bpf.knownChildExecutables when one of
+#   its parents started it; any other load is worth a look.
 # - nixhost_kernel_module_late_loads_total{module}: modules loaded after boot
 #   (once multi-user.target is reached and udev has settled, when the lock
 #   would engage), from the audit rule with key modules (monitoring.logs).
@@ -77,7 +78,7 @@ let
     builtins.toJSON {
       inherit checks;
       audit = auditOn;
-      inherit (cfg.bpf) knownLoaders knownExecutables;
+      inherit (cfg.bpf) knownLoaders knownExecutables knownChildExecutables;
     }
   );
 
@@ -137,6 +138,25 @@ in
         that is the path in its image, such as /usr/bin/falco. Any container
         can put a program at that path, so this quiets an expected loader; it
         doesn't prove which program loaded.
+      '';
+    };
+    bpf.knownChildExecutables = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.nonEmptyListOf lib.types.str);
+      default = { };
+      example = {
+        "/usr/bin/bpftool" = [ "/usr/bin/agent" ];
+      };
+      description = ''
+        Executables whose BPF loads are expected only when one of the given
+        parents started them, all by exact path as the audit record shows
+        it. For a general tool that a known loader runs: in
+        bpf.knownExecutables it would be known whoever ran it. A load counts
+        as known when the loading process's parent made a known BPF load
+        (systemd, bpf.knownLoaders or bpf.knownExecutables) as one of those
+        parents, in the same boot and at most 10 minutes before, so a
+        process that later reuses the parent's PID doesn't pass. The same
+        executable run any other way, such as by hand in the same container,
+        stays unknown.
       '';
     };
   };

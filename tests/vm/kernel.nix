@@ -3,7 +3,8 @@
 # protection the running kernel lacks is tampering, or pending when the
 # booted system never had it; a firewall whose rules a failed reload took
 # out is reported; deleting an audit rule or turning auditing off is
-# reported; systemd's BPF loads are known and another program's aren't.
+# reported; systemd's BPF loads are known and another program's aren't; an
+# executable known only as a known loader's child is known only then.
 { self, pkgs, ... }:
 let
   # bpf(BPF_PROG_LOAD) of a two-instruction socket filter, as in the logs test.
@@ -19,6 +20,15 @@ let
     )
     if libc.syscall(321, 5, attr, 128) < 0:  # bpf(BPF_PROG_LOAD) on x86_64
         raise OSError(ctypes.get_errno(), "bpf")
+  '';
+  # Loads like bpf-load.py, waits for /run/bpf-go, then runs its arguments as a child.
+  bpfParent = pkgs.writeText "bpf-parent.py" ''
+    import os, runpy, subprocess, sys, time
+
+    runpy.run_path("${bpfLoad}")
+    while not os.path.exists("/run/bpf-go"):
+        time.sleep(0.1)
+    subprocess.run(sys.argv[1:], check=True)
   '';
 in
 {
@@ -40,10 +50,14 @@ in
       passwordFile = "${pkgs.writeText "otlp-password" "test"}";
     };
     security.lockKernelModules = true;
-    # A loader outside the Nix store, as in a container's image.
-    ethpandaops.monitoring.kernel.bpf.knownExecutables = [
-      "/run/known-loader/${pkgs.python3.executable}"
-    ];
+    # A loader outside the Nix store, as in a container's image, and a tool
+    # known only when that loader runs it.
+    ethpandaops.monitoring.kernel.bpf = {
+      knownExecutables = [ "/run/known-loader/${pkgs.python3.executable}" ];
+      knownChildExecutables."/run/child-loader/bpf-child" = [
+        "/run/known-loader/${pkgs.python3.executable}"
+      ];
+    };
   };
 
   testScript = ''
@@ -125,6 +139,31 @@ in
         out = metrics()
         assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="true"}') == 1, out
         assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="false"}') == 1, out
+
+    with subtest("a child executable is known only when its known parent runs it"):
+        def loads(loader, known):
+            m = re.search(rf'^nixhost_bpf_loads_total\{{loader="{loader}",known="{known}"\}} (\S+)$', metrics(), re.M)
+            return float(m.group(1)) if m else 0
+
+        env = "PYTHONHOME=${pkgs.python3}"
+        child = "/run/child-loader/bpf-child ${bpfLoad}"
+        server.succeed("install -D ${pkgs.python3}/bin/${pkgs.python3.executable} /run/child-loader/bpf-child")
+        # Run by hand.
+        server.succeed(f"{env} {child}")
+        retry(lambda _: loads("bpf-child", "false") == 1, timeout_seconds=30)
+        # Run by its known parent, whose own load an earlier run read.
+        server.succeed(f"systemd-run --unit=bpf-parent -E {env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} {child}")
+        retry(lambda _: loads("python3.13", "true") == 2, timeout_seconds=30)
+        server.succeed("touch /run/bpf-go")
+        server.wait_until_fails("systemctl is-active --quiet bpf-parent")
+        retry(lambda _: loads("bpf-child", "true") == 1, timeout_seconds=30)
+        # Another executable run by the same parent.
+        server.succeed(f"{env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} ${pkgs.python3.interpreter} ${bpfLoad}")
+        retry(lambda _: loads("python3.13", "false") == 2, timeout_seconds=30)
+        out = metrics()
+        assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="true"}') == 1, out
+        assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="false"}') == 1, out
+        assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="true"}') == 3, out
 
     with subtest("deleting an audit rule or turning auditing off is reported"):
         # The rule check leaves the 2 minutes after a load or activation alone;
