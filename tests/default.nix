@@ -494,6 +494,7 @@ in
     assert rejected { until = "2027-02-31"; };
     assert rejected { until = "2027-02-29"; };
     assert !rejected { until = "2028-02-29"; };
+    assert rejected { until = "0000-01-01"; };
     assert rejected { justification = "not_affected"; };
     assert rejected { cve = [ "2026-0001" ]; };
     assert rejected { cve = [ ]; };

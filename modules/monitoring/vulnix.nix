@@ -33,7 +33,7 @@ let
   ];
 
   # A YYYY-MM-DD day that exists: vulnix fails the whole scan on one that
-  # doesn't, such as 2027-02-31.
+  # doesn't, such as 2027-02-31 or year 0 (Python's dates start at 1).
   date = lib.types.addCheck (lib.types.strMatching "[0-9]{4}-[0-9]{2}-[0-9]{2}") (
     s:
     let
@@ -57,7 +57,7 @@ let
         31
       ];
     in
-    m >= 1 && m <= 12 && d >= 1 && d <= builtins.elemAt days (m - 1)
+    y >= 1 && m >= 1 && m <= 12 && d >= 1 && d <= builtins.elemAt days (m - 1)
   );
 
   entry = lib.types.submodule {
