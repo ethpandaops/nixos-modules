@@ -7,6 +7,7 @@ report=$(mktemp)
 trap 'rm -f "$report"' EXIT
 
 args=(--closure --json --cache-dir "$CACHE_DIRECTORY")
+[ -z "$TRIAGE" ] || args+=(--whitelist "$TRIAGE")
 [ -z "$WHITELIST" ] || args+=(--whitelist "$WHITELIST")
 # 0: nothing found, 2: something found (or an error, which prints no JSON).
 vulnix "${args[@]}" "$(readlink -f /run/current-system)" >"$report" || true
@@ -49,6 +50,11 @@ fi
   echo "# HELP nixhost_vulnix_last_run_timestamp_seconds When vulnix last ran."
   echo "# TYPE nixhost_vulnix_last_run_timestamp_seconds gauge"
   echo "nixhost_vulnix_last_run_timestamp_seconds $now"
+  echo "# HELP nixhost_vulnix_triage_until_timestamp_seconds When each triage entry expires, after which vulnix reports its CVEs again."
+  echo "# TYPE nixhost_vulnix_triage_until_timestamp_seconds gauge"
+  jq -r 'to_entries[] | "\(.key) \(.value)"' "$TRIAGE_UNTIL" | while read -r package until; do
+    echo "nixhost_vulnix_triage_until_timestamp_seconds{package=\"$package\"} $(date -u -d "$until" +%s)"
+  done
 } | write_metrics nixhost_vulnix_run
 # A failed scan (NVD unreachable, say) shows in nixhost_vulnix_last_run_ok,
 # not as a failed unit.

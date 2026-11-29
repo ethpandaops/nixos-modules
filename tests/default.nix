@@ -442,6 +442,145 @@ in
         touch $out
       '';
 
+  # The vulnix triage: its entries render to a whitelist vulnix itself loads
+  # and merges with the host's, a host replaces or drops one, an entry stops
+  # applying on its until date, a malformed one doesn't evaluate, and a host
+  # whitelist entry for the same package warns.
+  vulnix-triage =
+    let
+      configWith =
+        modules:
+        (server.extendModules {
+          modules = [ { ethpandaops.monitoring.vulnix.enable = true; } ] ++ modules;
+        }).config;
+      vulnixOf = modules: (configWith modules).ethpandaops.monitoring.vulnix;
+      entry = {
+        cve = [ "CVE-2026-0001" ];
+        justification = "vulnerable_code_not_in_execute_path";
+        comment = "A made-up reason.";
+        until = "2020-01-01";
+      };
+      changed = vulnixOf [
+        {
+          ethpandaops.monitoring.vulnix.triage = {
+            "zlib-1.3.2" = lib.mkForce null;
+            "glibc-2.42-103" = {
+              cve = [ "CVE-2026-5450" ];
+              justification = "inline_mitigations_already_exist";
+              comment = "A host's own reason.";
+              until = "2027-01-01";
+              issueUrl = "https://example.org/issues/1";
+            };
+            "example-1.0" = entry;
+          };
+        }
+      ];
+      # A malformed entry fails its option type as soon as it's rendered.
+      rejected =
+        attrs:
+        !(builtins.tryEval (
+          builtins.deepSeq
+            (vulnixOf [ { ethpandaops.monitoring.vulnix.triage."example-1.0" = entry // attrs; } ])
+            .triageWhitelist
+            null
+        )).success;
+      keyRejected =
+        key:
+        lib.any (a: !a.assertion && lib.hasInfix "vulnix.triage" a.message)
+          (configWith [
+            { ethpandaops.monitoring.vulnix.triage.${key} = entry; }
+          ]).assertions;
+      # Whether a host whitelist with this section warns that vulnix merges
+      # it with the default perl-5.42.3 entry.
+      mergeWarned =
+        section:
+        lib.any (lib.hasInfix "\"perl-5.42.3\"")
+          (configWith [
+            {
+              ethpandaops.monitoring.vulnix.whitelist = ''
+                ${section}
+                cve = ["CVE-2026-0002"]
+              '';
+            }
+          ]).warnings;
+      python = pkgs.python3.withPackages (ps: [ (ps.toPythonModule pkgs.vulnix) ]);
+    in
+    assert rejected { until = "2027-13-01"; };
+    assert rejected { until = "2027-02-31"; };
+    assert rejected { until = "2027-02-29"; };
+    assert !rejected { until = "2028-02-29"; };
+    assert rejected { until = "0000-01-01"; };
+    assert rejected { justification = "not_affected"; };
+    assert rejected { cve = [ "2026-0001" ]; };
+    assert rejected { cve = [ ]; };
+    assert rejected { comment = " "; };
+    assert rejected { issueUrl = "example.org/issues/1"; };
+    assert keyRejected "example";
+    assert keyRejected "example-1.0\\";
+    assert keyRejected "example++-1.0";
+    assert !keyRejected "glibc-2.42-103";
+    assert mergeWarned "[\"perl-5.42.3\"]";
+    assert !mergeWarned "[\"perl-5.42.4\"]";
+    pkgs.runCommand "vulnix-triage"
+      {
+        nativeBuildInputs = [ python ];
+        defaults = pkgs.writeText "defaults.toml" (vulnixOf [ ]).triageWhitelist;
+        changed = pkgs.writeText "changed.toml" changed.triageWhitelist;
+        host = pkgs.writeText "host.toml" ''
+          ["perl-5.42.3"]
+          cve = ["CVE-2026-0002"]
+        '';
+      }
+      ''
+        python3 - <<'EOF'
+        import collections, logging, os, types
+        from vulnix.whitelist import Whitelist
+
+        warnings = []
+        logging.getLogger("vulnix.whitelist").addHandler(
+            type("H", (logging.Handler,), {"emit": lambda self, r: warnings.append(r.getMessage())})()
+        )
+
+        def load(*names):
+            w = Whitelist()
+            for name in names:
+                with open(os.environ[name]) as f:
+                    w.merge(Whitelist.load(f))
+            return w
+
+        Vuln = collections.namedtuple("Vuln", "cve_id")
+
+        def covers(w, name, version, cve):
+            """Whether vulnix's filter masks the CVE for the package."""
+            return not w.find(types.SimpleNamespace(pname=name, version=version), {Vuln(cve)}).report
+
+        justifications = {"component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
+                          "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"}
+        w = load("defaults")
+        assert sorted(w.entries) == ["brotli-1.2.1", "glibc-2.42-103", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2"], list(w.entries)
+        for name, rule in w.entries.items():
+            assert rule.until is not None, name
+            assert rule.comment[0].split(": ", 1)[0] in justifications, (name, rule.comment)
+        assert covers(w, "brotli", "1.2.1", "CVE-2026-111497")
+        assert not covers(w, "brotli", "1.2.2", "CVE-2026-111497"), "an entry covers another version"
+        assert not covers(w, "brotli", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
+
+        merged = load("defaults", "host")
+        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
+        assert merged["perl-5.42.3"].until == w["perl-5.42.3"].until
+
+        c = load("changed")
+        assert "zlib-1.3.2" not in c.entries, list(c.entries)
+        assert c["glibc-2.42-103"].comment == ["inline_mitigations_already_exist: A host's own reason."], c["glibc-2.42-103"].comment
+        assert c["glibc-2.42-103"].issue_url == {"https://example.org/issues/1"}
+        assert covers(c, "glibc", "2.42-103", "CVE-2026-5450")
+        assert not covers(c, "example", "1.0", "CVE-2026-0001"), "an entry past its until still applies"
+
+        assert not warnings, warnings
+        EOF
+        touch $out
+      '';
+
   # The CI scripts build, which shellchecks them.
   ci = pkgs.symlinkJoin {
     name = "ci";
