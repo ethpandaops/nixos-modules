@@ -300,17 +300,32 @@ in
             }
           ];
         };
+      hosts = {
+        s-small-1 = host "s-small-1" "staging" "small" { };
+        s-server = host "s-server" "staging" "server" { };
+        p-large-1 = host "p-large-1" "production" "large" { canary = true; };
+        p-small-1 = host "p-small-1" "production" "small" { canary = true; };
+        p-small-2 = host "p-small-2" "production" "small" { };
+        p-small-3 = host "p-small-3" "production" "small" { lead = true; };
+        p-server = host "p-server" "production" "server" { };
+        p-precious = host "p-precious" "production" "precious" { };
+      };
+      alarms = [
+        "smart"
+        "raid-degraded"
+        "disk-full"
+      ];
+      # Alarms are kinds the Node reporter writes, in a list.
+      refused =
+        a:
+        !(builtins.tryEval
+          (self.lib.rolloutPlan {
+            inherit hosts;
+            alarms = a;
+          }).fleet
+        ).success;
       plan = self.lib.rolloutPlan {
-        hosts = {
-          s-small-1 = host "s-small-1" "staging" "small" { };
-          s-server = host "s-server" "staging" "server" { };
-          p-large-1 = host "p-large-1" "production" "large" { canary = true; };
-          p-small-1 = host "p-small-1" "production" "small" { canary = true; };
-          p-small-2 = host "p-small-2" "production" "small" { };
-          p-small-3 = host "p-small-3" "production" "small" { lead = true; };
-          p-server = host "p-server" "production" "server" { };
-          p-precious = host "p-precious" "production" "precious" { };
-        };
+        inherit hosts alarms;
         groups = [
           "small"
           "large"
@@ -359,7 +374,11 @@ in
         waves "staging" == expected.staging
         && waves "production" == expected.production
         && plan.hosts.p-small-2.deployBranch == "deploy/p-small-2"
-        && plan.windows.production.start == 420;
+        && plan.windows.production.start == 420
+        && plan.alarms == alarms
+        && refused true
+        && refused [ "smart:sda" ]
+        && !refused [ "failed-unit" ];
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg ok
@@ -371,6 +390,8 @@ in
         }";
       builtins.toJSON plan
     );
+
+  node-alarms = import ./node-alarms.nix { inherit pkgs; };
 
   # The promoter's tests: its decisions, and promote.py against a real git
   # remote with SSH-signed commits and fake nix, kubectl and gh.

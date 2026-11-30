@@ -23,20 +23,26 @@
 #                     or empty: what a rollout shouldn't move it onto (below)
 #   reported-at       when it last wrote, UTC (2026-11-25T10:00:00Z)
 #
-# alarms, each name[:detail], from the host's own textfile metrics and state:
+# alarms, each kind[:detail], from the host's own textfile metrics and state
+# (node-alarms.sh); lib.rolloutPlan's `alarms` names the kinds a rollout
+# gates on:
 #   drift:<check>         a drift finding (monitoring.drift)
 #   ssh-unknown-key       a login with an unpinned key in the last 30 min
 #   kernel:<check>        a kernel, firewall or audit protection off, audit
 #                         rules changed, or auditd not running
 #   bpf-unknown-loader    a BPF load by an unknown program in the last 30 min
-#   audit-lost            audit records lost in the last 30 min, 30 min after boot
+#   audit-lost            audit records lost in the last 30 min, counting
+#                         only rises after the first 30 min of a boot
 #   smart:<device>        a drive failing or unreadable, not in smart.acceptedSerials
 #   raid-degraded:<md>    an md array missing a member
-#   disk-full:<mount>     a local filesystem 97 % full or more
+#   disk-full:<mount>     /, /nix, /boot or /var's filesystem 97 % full or more
 #   failed-unit:<unit>    a systemd unit in the failed state
 #   logs-not-shipping     fluent-bit not answering (monitoring.logs)
 #   banlist-not-ready     the ban list's chain not in place (banlist)
-#   stale:<source>        a source's metrics older than it allows, or missing
+#   <kind>:stale          the metrics a kind is read from missing, older than
+#                         about five of their writer's periods, or written
+#                         before this boot
+#   <kind>:check-failed   the command a kind is read from failing (df, systemctl)
 # A source counts only when its module is on, so a missing file is an alarm,
 # not silence.
 #
@@ -54,44 +60,56 @@ let
   banlist = lib.attrByPath [ "ethpandaops" "banlist" ] { } config;
 
   # The textfile sources the alarms read, each only when its module is on,
-  # with the age past which its file counts as stale (several of its
-  # periods). smart doesn't run in a virtual machine, so it counts only on
-  # bare metal.
+  # with the alarm kinds it feeds and the age past which its file counts as
+  # stale (about five of its writer's periods). smart doesn't run in a
+  # virtual machine, so it counts only on bare metal.
   alarmSettings = pkgs.writeText "nixhost-alarms.json" (
     builtins.toJSON {
-      sources = lib.filterAttrs (_: s: s.enable) {
-        drift = {
-          enable = monitoring "drift";
-          file = "nixhost_drift";
-          maxAge = 1800;
-        };
-        ssh = {
-          enable = monitoring "drift";
-          file = "nixhost_ssh";
-          maxAge = 1800;
-        };
-        kernel = {
-          enable = monitoring "kernel";
-          file = "nixhost_kernel";
-          maxAge = 1800;
-        };
-        smart = {
-          enable = monitoring "smart";
-          file = "smart";
-          maxAge = 3600;
-          bareMetal = true;
-        };
-        logs = {
-          enable = monitoring "logs";
-          file = "nixhost_logs";
-          maxAge = 1800;
-        };
-        banlist = {
-          enable = (banlist.mode or "off") != "off";
-          file = "nixhost_banlist";
-          maxAge = lib.max 1800 (3 * (banlist.interval or 30));
-        };
-      };
+      sources = lib.mapAttrs (_: s: removeAttrs s [ "enable" ]) (
+        lib.filterAttrs (_: s: s.enable) {
+          drift = {
+            enable = monitoring "drift";
+            file = "nixhost_drift";
+            kinds = [ "drift" ];
+            maxAge = 1500;
+          };
+          ssh = {
+            enable = monitoring "drift";
+            file = "nixhost_ssh";
+            kinds = [ "ssh-unknown-key" ];
+            maxAge = 300;
+          };
+          kernel = {
+            enable = monitoring "kernel";
+            file = "nixhost_kernel";
+            kinds = [
+              "kernel"
+              "bpf-unknown-loader"
+              "audit-lost"
+            ];
+            maxAge = 300;
+          };
+          smart = {
+            enable = monitoring "smart";
+            file = "smart";
+            kinds = [ "smart" ];
+            maxAge = 3000;
+            bareMetal = true;
+          };
+          logs = {
+            enable = monitoring "logs";
+            file = "nixhost_logs";
+            kinds = [ "logs-not-shipping" ];
+            maxAge = 300;
+          };
+          banlist = {
+            enable = (banlist.mode or "off") != "off";
+            file = "nixhost_banlist";
+            kinds = [ "banlist-not-ready" ];
+            maxAge = lib.max 300 (5 * (banlist.interval or 30));
+          };
+        }
+      );
       auditd = config.security.auditd.enable;
     }
   );
@@ -112,6 +130,7 @@ let
       ALARMS=${alarmSettings}
       ${config.ethpandaops.lib.shell}
       ${config.ethpandaops.lib.bootDefault}
+      ${builtins.readFile ./node-alarms.sh}
       ${builtins.readFile ./node-report.sh}
     '';
   };

@@ -192,16 +192,15 @@ applies the commit, and kured drains and reboots.
   signed by a listed key (without it, write access is the trust line). The
   host's readiness checks pass, no PodDisruptionBudget blocks its drain, its
   workloads are ready, nothing in the cluster is worse than when the roll
-  started, and, with `alarms`, the host's own recent report lists no alarms
-  (drift, a protection off, an unknown SSH key or BPF loader, a failing
-  drive, a degraded array, a full disk, a failed unit, logs or the ban list
-  down, a check that stopped writing). The host tells the promoter about
+  started, and, with `alarms`, the host's own recent report lists none of
+  the alarms of the kinds listed (below). The host tells the promoter about
   itself on its Node; nothing outside the cluster is asked.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot
-  confirmed; then a canary soaks for its change class. Every moved host stays
-  watched until the environment converges.
+  confirmed, and still none of those alarms; then a canary soaks for its
+  change class. Every moved host stays watched until the environment
+  converges.
 - **What stops it:** among others, a rollback or trial revert, a host past its
   time budget in a state (deploy, kured's lock, drain, boot, readiness), a
   failed readiness check, a health check failing with the rollback breaker
@@ -216,6 +215,67 @@ applies the commit, and kured drains and reboots.
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll.
+
+### Alarms
+
+`node-report` writes what the host finds wrong with itself as
+`nixos.ethpandaops.io/alarms`, each `kind[:detail]`
+([modules/rollout/node-report.nix](modules/rollout/node-report.nix) lists
+them): drift, a protection off, an unknown SSH key or BPF loader, lost audit
+records, a failing drive, a degraded array, a full system disk, a failed
+unit, logs or the ban list down, and `<kind>:stale` or `<kind>:check-failed`
+when what a kind is read from stopped writing or failed. `rolloutPlan`'s
+`alarms` lists the kinds a host must not report to move or settle. Gate on
+what makes a move unsafe and a deploy can't fix, such as
+`[ "smart" "raid-degraded" "disk-full" ]`: drift, a failed unit or logs down
+are often what the next commit fixes, and the gate would hold that commit.
+Leave those to alerting. With any kind listed, a report that's missing,
+more than 15 minutes old or dated in the future blocks too. A canary with
+alarms waits; other hosts are deferred behind the rest of the roll.
+
+Turn it on in two steps: bump nixos-modules with `alarms` empty and let
+every environment converge, then list the kinds. Listed earlier, every host
+waits for a report that only the roll it blocks would bring.
+
+The kubelet writes the report with its own credential, which can patch only
+its own Node. Anything else allowed to patch Nodes (kured's service account,
+an admin) could write a clean report for another host. A
+ValidatingAdmissionPolicy like this one keeps the annotations to each Node's
+own kubelet:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: nixos-node-report
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes", "nodes/status"]
+  variables:
+    - name: new
+      expression: "object.metadata.?annotations.orValue({})"
+    - name: old
+      expression: "oldObject.metadata.?annotations.orValue({})"
+  validations:
+    - expression: >-
+        request.userInfo.username == 'system:node:' + object.metadata.name ||
+        (variables.new.all(k, !k.startsWith('nixos.ethpandaops.io/') || (k in variables.old && variables.old[k] == variables.new[k])) &&
+         variables.old.all(k, !k.startsWith('nixos.ethpandaops.io/') || k in variables.new))
+      message: only a Node's own kubelet may change its nixos.ethpandaops.io/ annotations
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: nixos-node-report
+spec:
+  policyName: nixos-node-report
+  validationActions: [Deny]
+```
 
 ## Change
 

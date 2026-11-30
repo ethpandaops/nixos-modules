@@ -508,6 +508,9 @@ class Promoter:
                     if error:
                         action = logic.Action("halt", action.host, error)
                     else:
+                        # Classifying can take minutes, so decide on what the hosts report now.
+                        self.cluster.nodes = {n["metadata"]["name"]: n for n in kubectl_get(self.args.context, "nodes")["nodes"]}
+                        self.nodes.update(views(self.plan, self.cluster, self.hosts))
                         continue
                 elif need == "provenance":
                     snap.provenance[action.host] = self.provenance(action.host, snap)

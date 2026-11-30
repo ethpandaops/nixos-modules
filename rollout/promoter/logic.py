@@ -32,6 +32,11 @@ REBOOTING_LABEL = ("ethpandaops.io/kured", "rebooting")
 # alarms): the Node reporter writes every 10 minutes even when nothing
 # changed, so an older one means it stopped.
 ALARMS_MAX_AGE = 15 * 60
+# How far ahead of the promoter's clock a report may be dated: the host
+# dates it, and a clock running ahead would keep a stopped reporter's last
+# report fresh.
+CLOCK_SKEW = 120
+NOT_REPORTED = "alarms: not reported"
 TESTING_BRANCHES = "testing-*"
 
 # Fingerprint fields compared whole when a class names them in `fields`;
@@ -235,7 +240,10 @@ def parse_time(value: str | None) -> int:
 class NodeView:
     """A host's Node: the annotations its reporter wrote, counted only when
     their boot ID and kernel match what the kubelet reports in
-    status.nodeInfo, which nothing but the kubelet can write."""
+    status.nodeInfo. That shows the report is from the host's current boot,
+    not who wrote it: anyone allowed to patch the Node or its status can
+    write both (the README has an admission policy that limits the
+    annotations to the Node's own kubelet)."""
 
     name: str
     obj: dict
@@ -243,6 +251,9 @@ class NodeView:
 
     def ann(self, key: str, default: str = "") -> str:
         return (self.obj["metadata"].get("annotations") or {}).get(ANNOTATION + key, default)
+
+    def has(self, key: str) -> bool:
+        return ANNOTATION + key in (self.obj["metadata"].get("annotations") or {})
 
     @property
     def info(self) -> dict:
@@ -288,25 +299,33 @@ class NodeView:
             return 0
 
 
-def alarm_problem(view: NodeView | None, now: int) -> str:
-    """Why a host's own alarms keep it from moving (rolloutPlan alarms);
-    empty when it reported none recently. A report that's missing, stale or
-    not from the kubelet's boot counts against it."""
+def alarm_problem(view: NodeView | None, now: int, gated) -> str:
+    """Why a host's own alarms keep it from moving or settling: those of the
+    kinds gated on (rolloutPlan alarms; a kind is what comes before the
+    first colon). Empty when its recent report lists none, or nothing is
+    gated. With any kind gated, a report that's missing, stale, dated in the
+    future or not from the kubelet's boot counts against it."""
+    if not gated:
+        return ""
     if view is None or not view.trusted:
         return "alarms: no trusted report"
-    if ANNOTATION + "alarms" not in (view.obj["metadata"].get("annotations") or {}):
-        return "alarms: not reported"
+    if not view.has("alarms") or not view.reported_at:
+        return NOT_REPORTED
+    if view.reported_at > now + CLOCK_SKEW:
+        return f"alarms: report dated {(view.reported_at - now) // 60} min in the future by the host's clock"
     age = now - view.reported_at
     if age > ALARMS_MAX_AGE:
         return f"alarms: report {age // 60} min old"
-    alarms = [a for a in view.ann("alarms").split(",") if a]
+    alarms = [a for a in view.ann("alarms").split(",") if a.split(":", 1)[0] in gated]
     if alarms:
         return "alarms: " + ", ".join(alarms[:5]) + (f" (+{len(alarms) - 5})" if len(alarms) > 5 else "")
     return ""
 
 
-def host_problems(view: NodeView | None, target: str, since: int) -> list[str]:
-    """Why a moved host isn't settled on the target; empty when it is."""
+def host_problems(view: NodeView | None, target: str, since: int, gated=(), now: int = 0) -> list[str]:
+    """Why a moved host isn't settled on the target; empty when it is. With
+    alarm kinds gated, a host that moved without them must not report them
+    now either."""
     if view is None:
         return ["no Node"]
     if not view.trusted:
@@ -335,6 +354,9 @@ def host_problems(view: NodeView | None, target: str, since: int) -> list[str]:
     if view.ann("readiness") != "ok":
         failing = view.ann("readiness-failing")
         out.append(f"readiness {view.ann('readiness', 'unknown')}" + (f" ({failing})" if failing else ""))
+    alarm = alarm_problem(view, now, gated)
+    if alarm:
+        out.append(alarm)
     return out
 
 
@@ -534,6 +556,7 @@ def plan_step(s: Snapshot) -> Action:
     """The next thing the promoter does for one environment."""
     plan, env, target = s.plan, s.env, s.target
     waves = waves_of(plan, env)
+    gated = set(plan.get("alarms") or ())
     hosts_state = s.state.setdefault("hosts", {})
     migrated = [h for w in waves for h in w["hosts"] if s.refs.get(h)]
 
@@ -565,7 +588,7 @@ def plan_step(s: Snapshot) -> Action:
         if view is not None and view.trusted and view.ann("readiness") == "failed":
             return Action("halt", host, f"readiness failed: {view.ann('readiness-failing')}", {"state": "ready"})
         if hs.get("settledAt"):
-            why = host_problems(view, target, hs["advancedAt"])
+            why = host_problems(view, target, hs["advancedAt"], () if host in s.lane else gated, s.now)
             if why:
                 since = hs.get("watchSince") or s.now
                 if s.now - since >= 60 * plan["budgets"]["watchGrace"]:
@@ -578,7 +601,7 @@ def plan_step(s: Snapshot) -> Action:
     for host in in_flight:
         hs = hosts_state[host]
         view = s.nodes.get(host)
-        why = host_problems(view, target, hs["advancedAt"])
+        why = host_problems(view, target, hs["advancedAt"], () if host in s.lane else gated, s.now)
         node = plan["hosts"][host]["node"]
         if not why:
             why = unsettled(node, s.cluster, hs.get("workloads", []), s.state.get("baseline", {}).get("unready", []))
@@ -646,18 +669,22 @@ def plan_step(s: Snapshot) -> Action:
     view = s.nodes.get(host)
     node = plan["hosts"][host]["node"]
     blockers = []
+    alarm = ""
     if rank(plan, cls) >= rank(plan, "reboot"):
         blockers += pdb_blockers(node, s.cluster)
     if not lane:
         if view is None or not view.trusted or view.ann("readiness") != "ok":
             blockers.append("not ready: " + (view.ann("readiness-failing") or view.ann("readiness", "unknown") if view else "no Node"))
         blockers += [f"not ready: {w}" for w in workloads_not_ready_on(node, s.cluster)]
-        if plan.get("alarms"):
-            why = alarm_problem(view, s.now)
-            if why:
-                blockers.append(why)
+        alarm = alarm_problem(view, s.now, gated)
+        if alarm == NOT_REPORTED and not any(v is not None and v.has("alarms") for v in (s.nodes.get(h) for h in migrated)):
+            alarm += f" by any host of {env}: empty rolloutPlan alarms until every environment runs a Node reporter that writes them"
+        if alarm:
+            blockers.append(alarm)
     if blockers:
-        if host in deferred:
+        # A canary with alarms waits for them to clear: deferred, it would
+        # give its place, and the canary soak, to a host that isn't one.
+        if host in deferred or (alarm and (wave_of(waves, host) or {}).get("name") == "canary"):
             return Action("wait", host, "; ".join(blockers))
         return Action("defer", host, "; ".join(blockers))
     if not lane:

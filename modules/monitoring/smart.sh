@@ -4,6 +4,19 @@
 
 accepted=$(jq -c '.acceptedSerials' "$SETTINGS")
 
+# serial <device>: the drive's serial from sysfs, for one smartctl can't
+# read: an NVMe controller's, or a block device's. Empty for a drive behind
+# a RAID controller.
+serial() {
+  local s=""
+  if [ -r "/sys/class/nvme/${1#/dev/}/serial" ]; then
+    read -r s <"/sys/class/nvme/${1#/dev/}/serial" || true
+  else
+    s=$(timeout 10 lsblk -dno SERIAL "$1" 2>/dev/null || true)
+  fi
+  echo "$s"
+}
+
 # The scan smartd's DEVICESCAN uses: SATA, SAS, NVMe and drives behind
 # MegaRAID controllers, each with a type (scsi, nvme, megaraid,N, a USB
 # bridge's). It reads sysfs and doesn't open the drives. Before any output,
@@ -45,11 +58,11 @@ devices=$(timeout 60 smartctl --scan -j | jq -r '.devices[]? | [.name, .type] | 
     # failing drive can hang it, so each drive gets a minute.
     detect=$type
     [ "$detect" != scsi ] || detect=auto
+    # One it couldn't read reads as {}: read_ok 0, and accepted by the serial
+    # sysfs has.
     json=$(timeout 60 smartctl -j -a -d "$detect" "$name" 2>/dev/null || true)
-    if ! jq -e '.smartctl' >/dev/null 2>&1 <<<"$json"; then
-      printf 'nixhost_smart_read_ok{device="%s",type="%s",serial="",model=""} 0\n' "${name#/dev/}" "$type"
-      continue
-    fi
-    jq -r --arg d "${name#/dev/}" --arg t "$type" --argjson accepted "$accepted" -f "$METRICS_JQ" <<<"$json"
+    jq -e '.smartctl' >/dev/null 2>&1 <<<"$json" || json='{}'
+    jq -r --arg d "${name#/dev/}" --arg t "$type" --arg s "$(serial "$name")" --argjson accepted "$accepted" \
+      -f "$METRICS_JQ" <<<"$json"
   done <<<"$devices"
 } | write_metrics smart

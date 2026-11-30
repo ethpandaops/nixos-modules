@@ -6,7 +6,8 @@
 #   open or read the drive, or it hung for a minute. A device without SMART
 #   (a RAID controller's logical drive, an iSCSI disk) has no series.
 # - nixhost_smart_healthy: 1 while the overall SMART health passes.
-# - nixhost_smart_accepted: 1 for a drive in smart.acceptedSerials.
+# - nixhost_smart_accepted: 1 for a drive in smart.acceptedSerials, by the
+#   serial smartctl reads or, for a drive it can't read, sysfs has.
 # - NVMe: nixhost_smart_nvme_critical_warning, _percentage_used,
 #   _available_spare_percent, _available_spare_threshold_percent,
 #   _media_errors_total. ATA: nixhost_smart_ata_reallocated_sectors,
@@ -60,6 +61,7 @@ let
       pkgs.coreutils
       pkgs.jq
       pkgs.smartmontools
+      pkgs.util-linux
     ];
     text = ''
       SETTINGS=${settings}

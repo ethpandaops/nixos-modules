@@ -36,7 +36,7 @@ let
   host-promote = pkgs.writeShellApplication {
     name = "host-promote";
     runtimeInputs = with pkgs; [
-      python3 # urllib with TLS, for Discord and Grafana
+      python3 # urllib with TLS, for Discord
       kubectl
       gh
       openssh

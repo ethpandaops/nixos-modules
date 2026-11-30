@@ -71,12 +71,20 @@
   # kured's flags, in minutes, for the lock and drain budgets.
   kured ? { },
   budgets ? { },
-  # Move a host only while it reports no alarms of its own (the
-  # nixos.ethpandaops.io/alarms annotation the Node reporter writes, from
-  # the host's drift, kernel, SSH, SMART, RAID, disk, unit, log and ban-list
-  # state) in a report under 15 minutes old. A missing or stale report
-  # counts as an alarm.
-  alarms ? false,
+  # The kinds of alarm a host must not report to move (the
+  # nixos.ethpandaops.io/alarms annotation the Node reporter writes; its
+  # kinds are in alarmKinds below and modules/rollout/node-report.nix),
+  # such as [ "smart" "raid-degraded" "disk-full" ]: what makes a move unsafe
+  # and a deploy can't fix. A kind's `stale` and `check-failed` alarms count,
+  # and with any kind listed, so does a report that's missing, more than 15
+  # minutes old or from the future. A host that moved must keep reporting
+  # none of them to settle. Empty, the default, turns the gate off.
+  #
+  # Turn it on in two steps: first let every environment converge on a
+  # nixos-modules whose Node reporter writes alarms, with this still empty,
+  # then list the kinds. Listed any earlier, every host waits for an alarms
+  # report only the roll it's blocking would bring.
+  alarms ? [ ],
   sourceBranch ? "master",
   stateBranch ? "rollout-state",
   holdFile ? "rollout/hold",
@@ -216,6 +224,20 @@ let
     in
     lib.toIntBase10 (builtins.elemAt m 0) * 60 + lib.toIntBase10 (builtins.elemAt m 1);
 
+  alarmKinds = [
+    "drift"
+    "ssh-unknown-key"
+    "kernel"
+    "bpf-unknown-loader"
+    "audit-lost"
+    "smart"
+    "raid-degraded"
+    "disk-full"
+    "failed-unit"
+    "logs-not-shipping"
+    "banlist-not-ready"
+  ];
+
   signers = lib.unique (lib.mapAttrsToList (_: h: h.signers) info);
   fleets = lib.unique (lib.mapAttrsToList (_: h: h.fleet) info);
 
@@ -257,6 +279,8 @@ assert lib.assertMsg (
   builtins.length signers <= 1
 ) "rolloutPlan: every host must deploy with the same allowedSignersFile";
 assert lib.assertMsg (builtins.length fleets <= 1) "rolloutPlan: every host must be in one fleet";
+assert lib.assertMsg (lib.isList alarms && lib.all (k: lib.elem k alarmKinds) alarms)
+  "rolloutPlan: alarms is a list of the kinds of alarm to gate on, each one of ${toString alarmKinds}";
 {
   fleet = lib.head (fleets ++ [ "fleet" ]);
   environmentOrder = environments;
