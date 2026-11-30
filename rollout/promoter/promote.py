@@ -12,7 +12,7 @@ One run, for one environment, in a checkout of the fleet repo:
      it converged on whose promote soak (and every earlier one's) is over;
   3. asks logic.plan_step what to do and repeats until it has to wait,
      filling in what the step needs (a class from fingerprints, a commit
-     range's provenance, firing alerts);
+     range's provenance);
   4. with --apply, records a move in rollout-state before it pushes the
      host's branch, so a failed push is retried and never lost.
 
@@ -239,29 +239,6 @@ def load_cluster(context: str | None) -> logic.Cluster:
         deployments=got["deployments"],
         statefulsets=got["statefulsets"],
     )
-
-
-def firing_alerts(plan: dict, hosts: list[str]) -> dict[str, list[str]]:
-    """Grafana-managed alerts firing for each host or its fleet and
-    environment, read with a viewer token (GRAFANA_URL, GRAFANA_TOKEN)."""
-    url, token = os.environ.get("GRAFANA_URL"), os.environ.get("GRAFANA_TOKEN")
-    if not url or not token:
-        raise RuntimeError("the alert gate is on but GRAFANA_URL or GRAFANA_TOKEN is missing")
-    req = urllib.request.Request(url.rstrip("/") + "/api/prometheus/grafana/api/v1/alerts", headers={"Authorization": f"Bearer {token}"})
-    alerts = json.load(urllib.request.urlopen(req, timeout=30)).get("data", {}).get("alerts", [])
-    out = {}
-    for host in hosts:
-        info = plan["hosts"][host]
-        out[host] = sorted(
-            a["labels"].get("alertname", "?")
-            for a in alerts
-            if a.get("state") == "firing"
-            and (
-                a["labels"].get("nixhost") == host
-                or ("nixhost" not in a["labels"] and a["labels"].get("fleet") == info["fleet"] and a["labels"].get("environment") == info["env"])
-            )
-        )
-    return out
 
 
 def notify(message: str, apply: bool) -> None:
@@ -531,17 +508,13 @@ class Promoter:
                     if error:
                         action = logic.Action("halt", action.host, error)
                     else:
+                        # Classifying can take minutes, so decide on what the hosts report now.
+                        self.cluster.nodes = {n["metadata"]["name"]: n for n in kubectl_get(self.args.context, "nodes")["nodes"]}
+                        self.nodes.update(views(self.plan, self.cluster, self.hosts))
                         continue
                 elif need == "provenance":
                     snap.provenance[action.host] = self.provenance(action.host, snap)
                     continue
-                elif need == "alerts":
-                    try:
-                        snap.alerts = firing_alerts(self.plan, self.hosts)
-                    except (OSError, RuntimeError, ValueError) as err:
-                        action = logic.Action("wait", action.host, f"can't read alerts: {err}")
-                    else:
-                        continue
             if action.kind == "push":
                 self.push(action.host, target)
                 refs[action.host] = target

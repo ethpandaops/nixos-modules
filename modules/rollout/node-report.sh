@@ -35,6 +35,7 @@ metric() {
 }
 
 boot_id=$(</proc/sys/kernel/random/boot_id)
+now=$(date +%s)
 # comin switches with its own profile, so the bootloader's default entry is
 # what boots, not /nix/var/nix/profiles/system.
 boot=$(boot_default 2>/dev/null || true)
@@ -59,14 +60,17 @@ annotations=(
   "${PREFIX}kernel=$(uname -r)"
   "${PREFIX}trial=$trial"
   "${PREFIX}boot-check=$check"
+  # Commas separate alarms, so none may carry one.
+  "${PREFIX}alarms=$(alarms "$now" | tr ',' '_' | sort -u | paste -sd, -)"
 )
 
 # Write when something changed, and every 10 minutes so reported-at shows
 # the host is alive.
-now=$(date +%s)
 values=$(printf '%s\n' "${annotations[@]}")
-if [ -r "$LAST" ] && [ "$(tail -n +2 "$LAST")" = "$values" ] &&
-  [ $((now - $(head -n1 "$LAST"))) -lt 600 ]; then
+# A clock that stepped back since the last write writes now too.
+last=$(head -n1 "$LAST" 2>/dev/null || echo 0)
+if [ "$(tail -n +2 "$LAST" 2>/dev/null)" = "$values" ] &&
+  [ "$now" -ge "$last" ] && [ $((now - last)) -lt 600 ]; then
   exit 0
 fi
 

@@ -191,5 +191,13 @@ in
         # Unchanged values aren't written again within 10 minutes.
         machine.succeed("systemctl start nixhost-node-report.service")
         assert annotations()["reported-at"] == a["reported-at"]
+
+    with subtest("the host's own alarms: none on a clean host, and a failed unit is one until it's reset"):
+        assert annotations()["alarms"] == "", annotations()
+        machine.fail("systemd-run --unit=alarm-test --wait false")
+        machine.succeed("systemctl is-failed alarm-test.service", "systemctl start nixhost-node-report.service")
+        assert "failed-unit:alarm-test.service" in annotations()["alarms"].split(","), annotations()
+        machine.succeed("systemctl reset-failed alarm-test.service", "systemctl start nixhost-node-report.service")
+        assert "failed-unit:alarm-test.service" not in annotations()["alarms"].split(","), annotations()
   '';
 }

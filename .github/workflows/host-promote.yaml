@@ -62,10 +62,6 @@ on:
         description: Push branches and state (otherwise a dry run)
         type: boolean
         default: false
-      grafana-url:
-        description: For the alert gate (rolloutPlan alerts = true)
-        type: string
-        default: ""
       runs-on:
         description: 'The runner: a label, or JSON for labels or a runner group, such as {"group": "my-hosts", "labels": ["my-hosts"]} (README: Self-hosted runners)'
         type: string
@@ -75,9 +71,6 @@ on:
         description: A read-only kubeconfig for the environment's cluster
         required: true
       discord-webhook:
-        required: false
-      grafana-token:
-        description: A Grafana viewer token, for the alert gate
         required: false
 jobs:
   promote:
@@ -121,8 +114,6 @@ jobs:
           COMMIT: ${{ inputs.commit }}
           APPLY: ${{ inputs.apply }}
           ROLLOUT_DISCORD_WEBHOOK: ${{ secrets.discord-webhook }}
-          GRAFANA_URL: ${{ inputs.grafana-url }}
-          GRAFANA_TOKEN: ${{ secrets.grafana-token }}
         run: |
           git config user.name "promoter"
           git config user.email "promoter@users.noreply.github.com"

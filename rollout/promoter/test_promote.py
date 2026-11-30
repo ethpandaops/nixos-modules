@@ -218,7 +218,7 @@ class Fleet(unittest.TestCase):
             "urgent": {"soak": 10, "promote": 60},
             "budgets": {"deploy": 20, "lock": 125, "drain": 20, "boot": 20, "readyMargin": 5, "regression": 30, "watchGrace": 10, "waitNotice": 120},
             "windows": {},
-            "alerts": False,
+            "alarms": [],
             "sourceBranch": "master",
             "stateBranch": "rollout-state",
             "holdFile": "rollout/hold",
