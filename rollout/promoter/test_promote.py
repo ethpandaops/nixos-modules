@@ -47,6 +47,11 @@ print(json.dumps({"items": json.load(open(os.environ["FAKE"] + "/cluster.json"))
 """
 
 GH = r"""import json, os, re, sys
+if os.path.exists(os.environ["FAKE"] + "/gh-fails"):
+    # As gh does: an HTTP error's response body on stdout, even with --jq.
+    print('{"message":"Not Found","status":"404"}')
+    print("gh: Not Found (HTTP 404)", file=sys.stderr)
+    sys.exit(1)
 m = re.search(r"head_sha=([0-9a-f]+)", " ".join(sys.argv))
 print(1 if m and m.group(1) in json.load(open(os.environ["FAKE"] + "/passed.json")) else 0)
 """
@@ -289,6 +294,14 @@ class Promote(Fleet):
         self.assertEqual(code, 1)
         self.assertIn("not signed by an allowed key", out)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def test_a_check_lookup_that_fails_stops_the_run_before_anything_moves(self):
+        self.write("passed.json", [self.c0])
+        (self.fake / "gh-fails").write_text("")
+        with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+            self.run_env("staging")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        self.assertEqual(self.state("staging"), {})
 
     def test_without_allowed_signers_an_unsigned_commit_moves(self):
         # A fleet with no allowedSignersFile: write access is the trust line.
