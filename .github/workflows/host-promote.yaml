@@ -36,7 +36,7 @@
 #         # Each environment's own only: `a && b || c` gives staging
 #         # production's kubeconfig when KUBECONFIG_STAGING is empty.
 #         kubeconfig: ${{ matrix.environment == 'staging' && secrets.KUBECONFIG_STAGING || matrix.environment == 'production' && secrets.KUBECONFIG_PRODUCTION || '' }}
-#         discord-webhook: ${{ secrets.ROLLOUT_DISCORD_WEBHOOK }}
+#         discord-webhook: ${{ secrets.CI_WEBHOOK }}
 #
 # Runs of one environment never overlap (the concurrency group), which
 # rollout-state's writes rely on. GitHub cancels a run that is waiting in the
