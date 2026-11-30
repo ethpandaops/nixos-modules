@@ -71,8 +71,12 @@
   # kured's flags, in minutes, for the lock and drain budgets.
   kured ? { },
   budgets ? { },
-  # Wait while a Grafana-managed alert fires for a host or its fleet and environment.
-  alerts ? false,
+  # Move a host only while it reports no alarms of its own (the
+  # nixos.ethpandaops.io/alarms annotation the Node reporter writes, from
+  # the host's drift, kernel, SSH, SMART, RAID, disk, unit, log and ban-list
+  # state) in a report under 15 minutes old. A missing or stale report
+  # counts as an alarm.
+  alarms ? false,
   sourceBranch ? "master",
   stateBranch ? "rollout-state",
   holdFile ? "rollout/hold",
@@ -267,7 +271,7 @@ assert lib.assertMsg (builtins.length fleets <= 1) "rolloutPlan: every host must
   inherit
     classes
     groupCanaries
-    alerts
+    alarms
     sourceBranch
     stateBranch
     holdFile

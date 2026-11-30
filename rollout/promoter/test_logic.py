@@ -93,7 +93,7 @@ PLAN = {
     "urgent": {"soak": 10, "promote": 60},
     "budgets": {"deploy": 20, "lock": 125, "drain": 20, "boot": 35, "readyMargin": 5, "regression": 30, "watchGrace": 10, "waitNotice": 120},
     "windows": {},
-    "alerts": False,
+    "alarms": False,
     "holdFile": "rollout/hold",
     "sourceBranch": "master",
 }
@@ -119,6 +119,7 @@ def node(
     info_boot=None,
     info_kernel=None,
     labels=None,
+    alarms="",
 ):
     ann = {
         "revision": revision,
@@ -135,6 +136,8 @@ def node(
         "boot-check": boot_check,
         "reported-at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reported)),
     }
+    if alarms is not None:
+        ann["alarms"] = alarms
     return {
         "metadata": {"name": name, "annotations": {logic.ANNOTATION + k: v for k, v in ann.items()}, "labels": labels or {}},
         "spec": {"unschedulable": unschedulable},
@@ -569,12 +572,33 @@ class Step(unittest.TestCase):
         s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, statefulsets=[sts("geth", ready=0)], state={"regressionSince": NOW - 31 * 60})
         self.assertEqual(logic.plan_step(s).kind, "halt")
 
-    def test_a_firing_alert_waits(self):
-        plan = {**PLAN, "alerts": True}
-        s = snapshot(plan=plan, classes={"p-server": "reboot", "p-small-1": "switch"})
-        self.assertEqual(logic.plan_step(s).data, {"need": "alerts"})
-        s.alerts = {"p-small-1": ["DiskFull"]}
-        self.assertEqual(logic.plan_step(s).kind, "wait")
+    def test_a_host_moves_only_on_a_recent_report_without_alarms(self):
+        plan = {**PLAN, "alarms": True}
+        classes = {"p-server": "reboot", "p-small-1": "switch"}
+
+        def step(**small):
+            return logic.plan_step(snapshot(plan=plan, classes=classes, nodes=nodes_on(OLD, **{"small-1": small})))
+
+        self.assertEqual((step().kind, step().host), ("advance", "p-small-1"))
+        # Without the gate, alarms don't matter.
+        self.assertEqual(logic.plan_step(snapshot(classes=classes, nodes=nodes_on(OLD, **{"small-1": dict(alarms="disk-full:/")}))).kind, "advance")
+        for small, why in (
+            (dict(alarms="drift:unexpected_listeners,smart:/dev/sda"), "alarms: drift:unexpected_listeners, smart:/dev/sda"),
+            (dict(alarms=None), "alarms: not reported"),
+            (dict(reported=NOW - 16 * 60), "alarms: report 16 min old"),
+            (dict(info_boot="boot-2"), "alarms: no trusted report"),
+        ):
+            a = step(**small)
+            self.assertEqual((a.kind, a.host), ("defer", "p-small-1"), small)
+            self.assertIn(why, a.reason, small)
+        # A report from 14 minutes ago still counts.
+        self.assertEqual(step(reported=NOW - 14 * 60).kind, "advance")
+
+    def test_the_revert_lane_skips_alarms(self):
+        plan = {**PLAN, "alarms": True}
+        nodes = nodes_on(OLD, **{"small-1": dict(alarms="failed-unit:broken.service")})
+        s = snapshot(plan=plan, classes={"p-server": "reboot", "p-small-1": "switch"}, nodes=nodes, lane={"p-small-1"})
+        self.assertEqual(logic.plan_step(s).kind, "advance")
 
     def test_a_reboot_outside_the_promotion_window_waits(self):
         plan = {**PLAN, "windows": {"production": {"days": [1, 2, 3, 4, 5], "start": 0, "end": 8 * 60, "fromClass": "reboot"}}}
@@ -607,7 +631,7 @@ class GeneratedPlan(unittest.TestCase):
             s = logic.Snapshot(
                 env=env, plan=plan, target=TARGET, state={"target": TARGET, "hosts": {}}, now=NOW,
                 refs={h: OLD for h in hosts}, nodes=nodes, cluster=logic.Cluster(nodes={}),
-                classes={h: "reboot" for h in hosts}, provenance={h: "" for h in hosts}, alerts={},
+                classes={h: "reboot" for h in hosts}, provenance={h: "" for h in hosts},
             )  # fmt: skip
             a = logic.plan_step(s)
             self.assertEqual((a.kind, a.host), ("advance", logic.waves_of(plan, env)[0]["hosts"][0]))

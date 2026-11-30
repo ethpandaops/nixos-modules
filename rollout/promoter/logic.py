@@ -1,7 +1,7 @@
 """The promoter's decisions, as pure functions over plain data.
 
 promote.py gathers the facts (git refs and commits, `kubectl get -o json`,
-the plan, fingerprints from `nix eval`, the check workflow's runs, alerts) and carries
+the plan, fingerprints from `nix eval`, the check workflow's runs) and carries
 out the action plan_step returns. Nothing here does I/O, so every rule has a
 unit test in test_logic.py.
 
@@ -28,6 +28,10 @@ ANNOTATION = "nixos.ethpandaops.io/"
 # (--pre-reboot-node-labels), and comin's testing branches, which a fleet the
 # promoter moves must not have.
 REBOOTING_LABEL = ("ethpandaops.io/kured", "rebooting")
+# How old a host's report may be for its alarms to count (rolloutPlan
+# alarms): the Node reporter writes every 10 minutes even when nothing
+# changed, so an older one means it stopped.
+ALARMS_MAX_AGE = 15 * 60
 TESTING_BRANCHES = "testing-*"
 
 # Fingerprint fields compared whole when a class names them in `fields`;
@@ -284,6 +288,23 @@ class NodeView:
             return 0
 
 
+def alarm_problem(view: NodeView | None, now: int) -> str:
+    """Why a host's own alarms keep it from moving (rolloutPlan alarms);
+    empty when it reported none recently. A report that's missing, stale or
+    not from the kubelet's boot counts against it."""
+    if view is None or not view.trusted:
+        return "alarms: no trusted report"
+    if ANNOTATION + "alarms" not in (view.obj["metadata"].get("annotations") or {}):
+        return "alarms: not reported"
+    age = now - view.reported_at
+    if age > ALARMS_MAX_AGE:
+        return f"alarms: report {age // 60} min old"
+    alarms = [a for a in view.ann("alarms").split(",") if a]
+    if alarms:
+        return "alarms: " + ", ".join(alarms[:5]) + (f" (+{len(alarms) - 5})" if len(alarms) > 5 else "")
+    return ""
+
+
 def host_problems(view: NodeView | None, target: str, since: int) -> list[str]:
     """Why a moved host isn't settled on the target; empty when it is."""
     if view is None:
@@ -500,7 +521,6 @@ class Snapshot:
     classes: dict[str, str] = field(default_factory=dict)  # host -> class, from what it runs
     mixed: dict[str, list[str]] = field(default_factory=dict)
     provenance: dict[str, str] = field(default_factory=dict)  # host -> "" when good, else why not
-    alerts: dict[str, list[str]] | None = None  # host -> firing alerts; None while not read
 
 
 def moved(s: Snapshot, host: str) -> dict | None:
@@ -632,6 +652,10 @@ def plan_step(s: Snapshot) -> Action:
         if view is None or not view.trusted or view.ann("readiness") != "ok":
             blockers.append("not ready: " + (view.ann("readiness-failing") or view.ann("readiness", "unknown") if view else "no Node"))
         blockers += [f"not ready: {w}" for w in workloads_not_ready_on(node, s.cluster)]
+        if plan.get("alarms"):
+            why = alarm_problem(view, s.now)
+            if why:
+                blockers.append(why)
     if blockers:
         if host in deferred:
             return Action("wait", host, "; ".join(blockers))
@@ -643,11 +667,6 @@ def plan_step(s: Snapshot) -> Action:
             if s.now - since >= 60 * plan["budgets"]["regression"]:
                 return Action("halt", host, "the cluster stayed worse than when the roll started: " + "; ".join(regress), {"state": "regression"})
             return Action("wait", host, "; ".join(regress), {"regressionSince": since})
-    if s.alerts is None and plan.get("alerts"):
-        return Action("need", host, "alerts", {"need": "alerts"})
-    firing = (s.alerts or {}).get(host, [])
-    if firing:
-        return Action("wait", host, "alerts firing: " + ", ".join(firing[:5]))
     if not in_window(plan, env, cls, s.now):
         return Action("wait", host, f"a {cls} move waits for the promotion window")
     workloads = sorted(s.cluster.workloads_on(node))
