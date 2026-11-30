@@ -9,7 +9,7 @@
 #       permissions: { contents: write, actions: write }
 #       uses: ethpandaops/nixos-modules/.github/workflows/host-refresh-keys.yaml@<commit>
 #       with: { host: myhost }
-#       secrets: { webhook: "${{ secrets.KEYS_WEBHOOK }}" }
+#       secrets: { webhook: "${{ secrets.CI_WEBHOOK }}" }
 name: host-refresh-keys
 on:
   workflow_call:

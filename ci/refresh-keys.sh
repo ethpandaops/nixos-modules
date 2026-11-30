@@ -36,7 +36,7 @@ if [ -z "$host" ]; then
   exit 2
 fi
 if [ -z "${WEBHOOK:-}" ]; then
-  echo "::error::Set the KEYS_WEBHOOK secret: key changes aren't deployed without a notice."
+  echo "::error::No webhook: pass one as host-refresh-keys' webhook secret (CI_WEBHOOK in its example). Key changes aren't deployed without a notice."
   exit 1
 fi
 # A pull request lands nothing; a push to the branch deploys.
