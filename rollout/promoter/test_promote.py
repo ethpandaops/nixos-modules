@@ -6,6 +6,7 @@ PATH that answer from JSON files. Run: python3 -m unittest (in this directory).
 import argparse
 import contextlib
 import copy
+import http.server
 import io
 import json
 import os
@@ -13,10 +14,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import promote
 
@@ -422,6 +425,75 @@ class Promote(Fleet):
         with contextlib.redirect_stdout(io.StringIO()):
             p.converge(self.c1, types.SimpleNamespace(urgent=False))
         self.assertNotIn("staged", p.state)
+
+
+class Notify(Fleet):
+    """A notice goes in the form of the webhook it's posted to, and one the
+    webhook refuses fails the run, once its state is saved."""
+
+    def setUp(self):
+        super().setUp()
+        self.posts = []
+        posts = self.posts
+
+        class Webhook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                # Like Discord: a webhook that was deleted answers 404.
+                code, reply = (404, b'{"message": "Unknown Webhook", "code": 10015}') if "gone" in self.path else (204, b"")
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Webhook)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        promote.NOTIFY_FAILED.clear()
+
+    def url(self, path):
+        return f"http://127.0.0.1:{self.server.server_port}{path}"
+
+    def main(self, env):
+        argv = ["host-promote", "--env", env, "--repo", str(self.work), "--apply"]
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = promote.main()
+        return code, err.getvalue()
+
+    def test_a_slack_url_gets_slack_json_and_a_plain_one_discord_json(self):
+        for path in ("/api/webhooks/1/tok/slack", "/api/webhooks/1/tok/slack?thread_id=2", "/api/webhooks/1/tok"):
+            os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url(path)
+            promote.notify("fleet staging: moved s1", True)
+        self.assertEqual(
+            self.posts,
+            [
+                ("/api/webhooks/1/tok/slack", {"text": "fleet staging: moved s1"}),
+                ("/api/webhooks/1/tok/slack?thread_id=2", {"text": "fleet staging: moved s1"}),
+                ("/api/webhooks/1/tok", {"content": "fleet staging: moved s1"}),
+            ],
+        )
+        self.assertEqual(promote.webhook_body("https://hooks.slack.com/services/T/B/x", "m"), {"text": "m"})
+        self.assertEqual(promote.NOTIFY_FAILED, [])
+
+    def test_a_run_whose_notice_posts_succeeds(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok/slack")
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        self.assertIn("moved s1", self.posts[-1][1]["text"])
+
+    def test_a_refused_notice_fails_the_run_after_the_move_is_saved(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone/slack")
+        code, err = self.main("staging")
+        self.assertEqual(code, 1)
+        self.assertIn("::error::", err)
+        self.assertIn("HTTP 404", err)
+        self.assertNotIn("gone", err)
+        self.assertEqual(self.state("staging")["hosts"]["s1"]["target"], self.c1)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
 
 
 class Urgency(Fleet):

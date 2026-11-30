@@ -35,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -241,17 +243,35 @@ def load_cluster(context: str | None) -> logic.Cluster:
     )
 
 
+# Notices the webhook refused or never got; main fails the run on them once
+# its state is saved.
+NOTIFY_FAILED: list[str] = []
+
+
+def webhook_body(url: str, message: str) -> dict:
+    """The message in the form the webhook URL takes: Discord's own for a
+    Discord webhook, Slack's for one ending in /slack (Discord's
+    Slack-compatible endpoint) or a Slack incoming webhook."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.path.rstrip("/").endswith("/slack") or parts.hostname == "hooks.slack.com":
+        return {"text": message[:3900]}
+    return {"content": message[:1900]}
+
+
 def notify(message: str, apply: bool) -> None:
-    """Print, and with --apply post to Discord too."""
+    """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK)."""
     print(message if apply else f"(dry run) {message}")
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
     if not url or not apply:
         return
-    req = urllib.request.Request(url, data=json.dumps({"content": message[:1900]}).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=json.dumps(webhook_body(url, message)).encode(), headers={"Content-Type": "application/json"})
     try:
         urllib.request.urlopen(req, timeout=10).read()
+    except urllib.error.HTTPError as err:
+        # Neither error's text holds the URL, which is a secret.
+        NOTIFY_FAILED.append(f"HTTP {err.code}: {err.read()[:300].decode(errors='replace')}")
     except OSError as err:
-        print(f"notify failed: {err}", file=sys.stderr)
+        NOTIFY_FAILED.append(str(err))
 
 
 def views(plan: dict, cluster: logic.Cluster, hosts: list[str]) -> dict[str, logic.NodeView | None]:
@@ -624,7 +644,10 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="push branches and state; without it, only print")
     ap.add_argument("--max-steps", type=int, default=60)
     args = ap.parse_args()
-    return Promoter(args).step()
+    status = Promoter(args).step()
+    for err in NOTIFY_FAILED:
+        print(f"::error::A notice didn't post to the webhook (discord-webhook), so nobody saw it: {err}", file=sys.stderr)
+    return status or (1 if NOTIFY_FAILED else 0)
 
 
 if __name__ == "__main__":
