@@ -147,11 +147,16 @@ class Fingerprints:
 
 
 def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
+    """Whether the check workflow passed on the commit. A lookup that fails
+    raises, and the run stops before it moves anything: gh prints an HTTP
+    error's response body to stdout, which must not read as a pass, and
+    taking it for a failed check would halt the roll on a commit that
+    passed."""
     if sha not in cache:
-        out = run(
-            "gh", "api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&status=success&per_page=1", "--jq", ".total_count", check=False
-        )
-        cache[sha] = out.strip() not in ("", "0")
+        out = run("gh", "api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&status=success&per_page=1", "--jq", ".total_count").strip()
+        if not out.isdigit():
+            raise RuntimeError(f"can't tell whether {workflow} passed on {sha[:12]}: gh answered {out[:200]!r}")
+        cache[sha] = int(out) > 0
     return cache[sha]
 
 
