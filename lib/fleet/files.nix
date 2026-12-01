@@ -6,7 +6,8 @@
 #   runners, mode, which jobs). GitHub reads workflows from the repository
 #   itself and GITHUB_TOKEN can't change them, so they can't come from the
 #   flake input; their logic does (`nix run --inputs-from .`), so a pin only
-#   has to move when the reusable workflows themselves change.
+#   has to move when the reusable workflows themselves change. With
+#   ci.writer = "external" it's check alone, and it only reads.
 # - .github/actionlint.yaml: the runner labels fleet.nix names.
 # - AGENTS.md's block between its markers: the rules every fleet shares.
 {
@@ -101,32 +102,67 @@ let
   # A GitHub expression, ${{ e }}.
   expr = e: "\${{ " + e + " }}";
 
-  render =
+  # ci.writer "external": branches and the daily updates move from outside
+  # GitHub Actions, so nothing generated may push: check without its deploy
+  # job, and actionlint's labels. Every other workflow here pushes.
+  external = ci.writer == "external";
+  readOnly = [
+    ".github/workflows/check.yaml"
+    ".github/actionlint.yaml"
+  ];
+
+  # Each line of a block of jobs, indented under `jobs:`.
+  underJobs =
+    text: lib.concatMapStrings (l: "  ${l}\n") (lib.splitString "\n" (lib.removeSuffix "\n" text));
+
+  render = args: if external then lib.getAttrs readOnly (renderAll args) else renderAll args;
+
+  renderAll =
     { rev, hash }:
     {
-      ".github/workflows/check.yaml" = header rev hash + ''
-        # Every pull request and master commit: host-check holds the
-        # repository to exactly the hosts below (each host can read all of it),
-        # then `nix flake check` builds every check lib.mkFleet defines. On
-        # master, a pushed or dispatched check then deploys each installed host
-        # of an "auto" environment.
-        name: check
-        on:
-          push:
-            branches: [master]
-          pull_request:
-          workflow_dispatch:
-        permissions:
-          contents: read
-        concurrency:
-          group: check-''${{ github.event.pull_request.number || github.run_id }}
-          cancel-in-progress: true
-        jobs:
-          check:
-            uses: ${source}/.github/workflows/host-check.yaml@${rev}
-            with:
-              hosts: ${lib.concatStringsSep " " all}
-              runs-on: ${large}
+      ".github/workflows/check.yaml" =
+        header rev hash
+        + (
+          if external then
+            ''
+              # Every pull request and master commit: host-check holds the
+              # repository to exactly the hosts below (each host can read all of it),
+              # then `nix flake check` builds every check lib.mkFleet defines. It only
+              # reads: something outside GitHub Actions with credentials of its own
+              # moves the deploy branches and lands the daily updates (`fleet
+              # deploy`, behind the same gates), so no workflow here pushes or reads
+              # a secret, and checks.workflows-read-only holds every workflow in the
+              # repository to that.
+            ''
+          else
+            ''
+              # Every pull request and master commit: host-check holds the
+              # repository to exactly the hosts below (each host can read all of it),
+              # then `nix flake check` builds every check lib.mkFleet defines. On
+              # master, a pushed or dispatched check then deploys each installed host
+              # of an "auto" environment.
+            ''
+        )
+        + ''
+          name: check
+          on:
+            push:
+              branches: [master]
+            pull_request:
+            workflow_dispatch:
+          permissions:
+            contents: read
+          concurrency:
+            group: check-''${{ github.event.pull_request.number || github.run_id }}
+            cancel-in-progress: true
+          jobs:
+            check:
+              uses: ${source}/.github/workflows/host-check.yaml@${rev}
+              with:
+                hosts: ${lib.concatStringsSep " " all}
+                runs-on: ${large}
+        ''
+        + lib.optionalString (!external) (underJobs ''
           plan:
             needs: check
             if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
@@ -148,7 +184,7 @@ let
               branch: ''${{ matrix.target.branch }}
               sha: ''${{ github.sha }}
               runs-on: ${large}
-      '';
+        '');
     }
     # Only for environments a person deploys: a choice with no options is a
     # workflow GitHub refuses.

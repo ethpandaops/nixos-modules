@@ -59,13 +59,14 @@ checkout.
    the runner labels. Until none is left, the flake refuses to evaluate and
    lists them. Choose the environments (an enabled one needs a host, a
    disabled one none) and how each deploys: `auto` once check passes on
-   master, `manual` when a person dispatches the deploy workflow (once
-   every host of the environment before has the commit), or `promoter` for
-   Kubernetes nodes rolled node by node (`rollout/plan.nix`; the promoter
-   runs every 10 minutes once such an environment has an installed host,
-   unless `ci.jobs.promote = false`). Add the people who log in to
-   `users.nix` and `keys/`; one account at least has sudo, or no host
-   evaluates.
+   master, `manual` when a person dispatches the deploy workflow or runs
+   `fleet deploy` (once every host of the environment before has the
+   commit), or `promoter` for Kubernetes nodes rolled node by node
+   (`rollout/plan.nix`; the promoter runs every 10 minutes once such an
+   environment has an installed host, unless `ci.jobs.promote = false`).
+   Choose what moves the branches (`ci.writer`, [below](#when-nothing-in-github-actions-may-push)).
+   Add the people who log in to `users.nix` and `keys/`; one account at
+   least has sudo, or no host evaluates.
 3. **Hosts.** `fleet new-host <env> <node> --address <ip>` writes the
    host's directory, its SSH host key under `install-files/` (gitignored,
    copied on at install, so secrets can be encrypted to it before it
@@ -111,8 +112,8 @@ checkout.
    configuration names) and waits for the host to come back healthy. The
    attempt goes on the `records` branch (`fleet record show <config>`).
    Then set `"installed": true` in its `host.json` in a pull request: from
-   then on the deploy workflow moves its branch and the daily jobs build
-   it.
+   then on the deploy workflow (or `fleet deploy`) moves its branch and the
+   daily jobs build it.
 8. **Check it all.** `fleet doctor --live`: the repository, the secrets
    (decrypted with your key, never printed), GitHub (private, no forking,
    `CI_WEBHOOK`, a deploy key per host, deploy branches), each webhook's
@@ -157,6 +158,32 @@ bump-modules job proposes a newer nixos-modules; when it changes what's
 generated, `checks.workflows` and `checks.agents` fail until `fleet
 upgrade` is run and committed with it. A revision that moves files bumps
 `layout`, and `mkFleet` refuses a fleet.nix written for another.
+
+## When nothing in GitHub Actions may push
+
+By default (`ci.writer = "workflows"`) the generated workflows push with
+`GITHUB_TOKEN`'s `contents: write`: check's deploy job and the deploy
+workflow move deploy branches, the daily jobs land their commits, and the
+promoter moves its environments. Whoever can change what a runner runs can
+then move a host. A fleet that doesn't trust its runners with that sets
+`ci.writer = "external"`, and an external writer does the pushing instead:
+a person running `fleet deploy` from their own checkout, or a service
+outside GitHub Actions that holds its own credentials.
+
+- `fleet upgrade` generates only `check.yaml` (its check job alone, with
+  top-level `permissions: contents: read`) and `actionlint.yaml`, and
+  deletes the deploy, daily and promote workflows it generated before.
+- Nothing deploys once check passes: an `auto` environment's hosts move
+  when the external writer moves them (`fleet deploy` takes `auto`
+  environments as well as `manual` ones).
+- `checks.workflows-read-only` fails on any workflow in `.github/workflows`,
+  hand-written ones too, that doesn't parse, has no top-level
+  `permissions` (the repository's default token permissions would apply),
+  grants `write` or `write-all` anywhere, or names a secret, and on a
+  repository with no workflow at all.
+- `nix eval .#ci` still gives `mode`, `minAgeHours` and `jobs`: they're the
+  fleet's request to whatever lands the daily updates and runs the
+  promoter.
 
 ## Checks that pass without running
 
@@ -212,3 +239,22 @@ passing case and each failing input.
 Exit statuses of those that change something: 0 done, 1 failed part way
 (the output says where), 2 refused before changing anything, 3 waiting on
 something else, 4 needs a person's go.
+
+`fleet deploy <env> [--sha <commit>] [--break-glass]` does what the deploy
+workflow does, from a person's own checkout and with their git credentials.
+It refuses an environment that's unknown, off or the promoter's, and a
+checkout that isn't clean at the commit (master's tip by default: it's what
+host-deploy builds). It runs the deploy workflow's gates
+(`fleet-deploy-plan`: the commit is on master, its check passed, and for a
+`manual` environment every installed host of the environment before has
+it; `--break-glass` skips the last two and says so). It refuses a host whose
+deploy branch wouldn't fast-forward, or whose comin takes only signed
+commits (`ethpandaops.deploy.allowedSignersFile`) when the commit isn't
+SSH-signed by a key on the list that host runs, since comin would refuse
+the tip and stay where it is. That list is read at the host's deploy branch
+as it is now, as comin checks it, so a key the commit adds itself doesn't
+count (a host that rolled back runs an older list than its branch's).
+comin checks only the tip, so it shows the commits each branch takes with
+it. Then, with a person's go, `host-deploy` builds each host's
+system and fast-forwards its branch, and the run names any host that
+failed.

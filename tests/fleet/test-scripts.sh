@@ -153,6 +153,115 @@ case_ "fleet-plan: a fleet that doesn't evaluate fails"
 rm -f "$STUB/ci.json"
 expect_exit 1 env GITHUB_REPOSITORY=example/nixos-this fleet-plan
 
+# ---------------------------------------------------------------- workflows-read-only
+
+# What lib.mkFleet generates for ci.writer = "external", and a workflow of
+# the fleet's own that reads only.
+ok=$WORK/read-only
+mkdir -p "$ok/.github/workflows"
+cat >"$ok/.github/workflows/check.yaml" <<'YAML'
+# nixos-modules-rev: 0123456789abcdef0123456789abcdef01234567
+name: check
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: example/nixos-modules/.github/workflows/host-check.yaml@0123456789abcdef0123456789abcdef01234567
+    with:
+      hosts: staging-a
+YAML
+cat >"$ok/.github/workflows/lint.yml" <<'YAML'
+name: lint
+on: pull_request
+permissions: read-all
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: none
+    steps:
+      - run: echo "reads the checkout only"
+YAML
+# read_only_with <file> <text>: the passing set and one more workflow.
+read_only_with() {
+  rm -rf "$WORK/wf" && cp -r "$ok" "$WORK/wf"
+  printf '%s\n' "$2" >"$WORK/wf/.github/workflows/$1"
+  workflows-read-only "$WORK/wf"
+}
+job='jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make'
+
+case_ "workflows-read-only: workflows that only read pass, and it says how many it read"
+expect_exit 0 workflows-read-only "$ok" && expect_out '^2 workflows, each read-only'
+
+case_ "workflows-read-only: no top-level permissions fails: the repository's default may be write"
+expect_exit 1 read_only_with extra.yaml "on: push
+$job" && expect_out 'FAIL .github/workflows/extra.yaml: has no top-level permissions'
+
+case_ "workflows-read-only: write at the top, write in a job, or write-all fails"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: write
+$job" && expect_out 'extra.yaml: permissions.contents is write'
+expect_exit 1 read_only_with extra.yml "on: push
+permissions: {}
+$job
+    permissions:
+      contents: read
+      id-token: write" && expect_out 'extra.yml: jobs.build.permissions.id-token is write'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions: write-all
+$job" && expect_out 'extra.yaml: permissions is write-all'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions: read-all
+$job
+    permissions: write-all" && expect_out 'jobs.build.permissions is write-all'
+
+case_ "workflows-read-only: a write behind a YAML anchor counts where it's used"
+expect_exit 1 read_only_with extra.yaml "on: push
+x-grant: &grant
+  contents: write
+permissions: *grant
+$job" && expect_out 'extra.yaml: permissions.contents is write'
+
+case_ "workflows-read-only: each way of naming a secret fails"
+for ref in '${{ secrets.CI_WEBHOOK }}' "\${{ secrets['CI_WEBHOOK'] }}" '${{ toJSON(secrets) }}' '${{ secrets }}' '${{secrets}}'; do
+  expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: $ref" && expect_out 'extra.yaml: names a secret on line 10'
+done
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: example/other/.github/workflows/x.yaml@main
+    secrets: inherit' && expect_out 'extra.yaml: names a secret on line 7: secrets: inherit'
+
+case_ "workflows-read-only: a workflow that doesn't parse fails"
+expect_exit 1 read_only_with extra.yaml 'on: [push
+permissions: {}' && expect_out "extra.yaml: doesn't parse as YAML"
+expect_exit 1 read_only_with extra.yaml '- just
+- a list' && expect_out 'extra.yaml: is no workflow: array at its top level'
+expect_exit 1 read_only_with extra.yaml '' && expect_out 'extra.yaml: is no workflow: null at its top level'
+
+case_ "workflows-read-only: no workflows, or no directory, is a failure, not a pass"
+mkdir -p "$WORK/empty/.github/workflows"
+expect_exit 1 workflows-read-only "$WORK/empty" && expect_out 'no workflows in'
+expect_exit 1 workflows-read-only "$WORK/nothing" && expect_out 'nothing to check'
+expect_exit 2 workflows-read-only && expect_out 'usage'
+
 # ---------------------------------------------------------------- fleet eval-hosts
 
 case_ "eval-hosts: every host evaluates"
