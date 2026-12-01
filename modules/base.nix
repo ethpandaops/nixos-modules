@@ -7,7 +7,7 @@
 # srvos also makes @wheel a trusted Nix user. That is kept: wheel is root
 # through sudo anyway, and it lets an admin use `nixos-rebuild --target-host`
 # as a break-glass deploy.
-{ lib, ... }:
+{ lib, options, ... }:
 {
   services.openssh = {
     authorizedKeysInHomedir = false;
@@ -57,14 +57,30 @@
   boot.loader.grub.configurationLimit = 10;
   boot.loader.systemd-boot.configurationLimit = 10;
 
-  services.journald.storage = "persistent";
-  services.journald.extraConfig = lib.mkDefault ''
-    SystemMaxUse=2G
-  '';
+  # NixOS 26.11 replaced storage and extraConfig with settings.Journal, and
+  # fails evaluation on extraConfig; 26.05 has no settings. A host sets
+  # SystemMaxUse the same way to override it.
+  services.journald =
+    if options.services.journald ? settings then
+      {
+        settings.Journal = {
+          Storage = "persistent";
+          SystemMaxUse = lib.mkDefault "2G";
+        };
+      }
+    else
+      {
+        storage = "persistent";
+        extraConfig = lib.mkDefault "SystemMaxUse=2G\n";
+      };
 
   # srvos enables the firewall; openssh opens 22. Everything else stays closed
   # unless a host opens it, and monitoring opens its ports on tailscale0 only.
   networking.firewall.enable = true;
+  # Strict reverse-path filtering, as NixOS defaulted to before 26.11, whose
+  # default is loose. A host whose routing is asymmetric (a CNI's tunnels)
+  # sets "loose" itself.
+  networking.firewall.checkReversePath = lib.mkDefault "strict";
 
   # Hardening beyond the defaults, which already cover most of the usual list:
   # the kernel is built with init_on_alloc, stack offset randomisation, freelist
