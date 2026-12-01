@@ -452,8 +452,14 @@ class Notify(Fleet):
         class Webhook(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 posts.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
-                # Like Discord: a webhook that was deleted answers 404.
-                code, reply = (404, b'{"message": "Unknown Webhook", "code": 10015}') if "gone" in self.path else (204, b"")
+                # Like Discord: its Cloudflare refuses urllib's own User-Agent,
+                # and a webhook that was deleted answers 404.
+                if self.headers["User-Agent"].startswith("Python-urllib"):
+                    code, reply = 403, b"error code: 1010"
+                elif "gone" in self.path:
+                    code, reply = 404, b'{"message": "Unknown Webhook", "code": 10015}'
+                else:
+                    code, reply = 204, b""
                 self.send_response(code)
                 self.end_headers()
                 self.wfile.write(reply)
