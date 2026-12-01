@@ -97,11 +97,9 @@ let
       );
   upstreamCheck = script "nixhost-deploy-lag" (builtins.readFile ./upstream-check.sh) (
     common
-    ++ [
-      pkgs.gawk
-      # comin status: whether the tip it selected is signed.
-      config.services.comin.package
-    ]
+    ++ [ pkgs.gawk ]
+    # comin status: whether the tip it selected is signed.
+    ++ lib.optional (cfg.allowedSignersFile != null) config.services.comin.package
   );
 
   # The built-in health checks' commands.
