@@ -603,7 +603,8 @@ in
 diskoLib.testLib.makeDiskoTest {
   inherit pkgs efi;
   name = "reboot-trial-${scenario}-${if efi then "uefi" else "bios"}";
-  disko-config = if mdBoot then mdBootLayout else import ../../modules/raid1-layout.nix disks;
+  disko-config =
+    if mdBoot then mdBootLayout else import ../../modules/raid1-layout.nix { inherit disks; };
   extraInstallerConfig.boot.kernelPackages = pkgs.linuxPackages_latest;
   extraSystemConfig =
     { lib, ... }:
