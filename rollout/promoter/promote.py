@@ -252,6 +252,11 @@ def load_cluster(context: str | None) -> logic.Cluster:
 # its state is saved.
 NOTIFY_FAILED: list[str] = []
 
+# Discord's Cloudflare refuses urllib's default User-Agent (Python-urllib/x.y)
+# with a 403, "error code: 1010", before the request reaches the webhook.
+# This is the form Discord's API documentation asks clients to send.
+USER_AGENT = "DiscordBot (https://github.com/ethpandaops/nixos-modules, 1)"
+
 
 def webhook_body(url: str, message: str) -> dict:
     """The message in the form the webhook URL takes: Discord's own for a
@@ -269,7 +274,9 @@ def notify(message: str, apply: bool) -> None:
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
     if not url or not apply:
         return
-    req = urllib.request.Request(url, data=json.dumps(webhook_body(url, message)).encode(), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(
+        url, data=json.dumps(webhook_body(url, message)).encode(), headers={"Content-Type": "application/json", "User-Agent": USER_AGENT}
+    )
     try:
         urllib.request.urlopen(req, timeout=10).read()
     except urllib.error.HTTPError as err:
