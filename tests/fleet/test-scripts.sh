@@ -225,6 +225,15 @@ expect_exit 1 leak "like example/nixos-otherfleet does" && expect_out 'nixos-oth
 expect_exit 1 leak "generic" $'a change\n\nAgent-Thread-''ID: T-1' && expect_out 'commit messages'
 expect_exit 1 leak "see https://agent.example.org/threads/T-""0123abcd-0000" && expect_out 'threads/T-0123abcd'
 
+case_ "leak-check: the special-purpose ranges a deny list names are clean, a public neighbour still blocks"
+expect_exit 0 leak "refuses 0.0.0.0/8, 192.0.0.0/24, 224.0.0.0/4 and 240.0.0.0/4" && expect_out '^clean'
+expect_exit 0 leak "the anycast relays 192.31.196.7, 192.52.193.9, 192.88.99.2 and 192.175.48.1" && expect_out '^clean'
+# Two public neighbours of allowed blocks, put together so this file holds none.
+below=$(printf "%s.%s.%s.%s" 223 255 255 6)
+between=$(printf "%s.%s.%s.%s" 192 0 1 5)
+expect_exit 1 leak "seen from $below" && expect_out "$below"
+expect_exit 1 leak "seen from $between" && expect_out "$between"
+
 case_ "leak-check: a pool named by a word fleet.nix allows doesn't block prose; another pool, or a host on the same line, does"
 expect_exit 0 leak "the loginServer of a server's resolvers" && expect_out '^clean'
 expect_exit 1 leak "for the gpu-orion pool" && expect_out 'gpu-orion'

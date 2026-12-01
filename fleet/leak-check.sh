@@ -60,7 +60,12 @@ ipv4='\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
 # An agent's thread trailer or a link to a thread. ([D] keeps this file
 # from matching itself.)
 agent='[A-Za-z-]*Thread-I[D]:|/threads/T-[0-9a-f]{8}'
-ip_ok='^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|0\.0\.0\.0|169\.254\.|255\.)'
+# An address a fleet host can never have, so its appearance is never a
+# leak: loopback, the private, shared and link-local ranges, the IANA IPv4
+# special-purpose registry (RFC 6890, which a deny list or an example may
+# legitimately name) and multicast (RFC 5771). Every other address still
+# flags, and a block joining this list is a reviewed change.
+ip_ok='^(0\.|10\.|127\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|192\.0\.0\.|192\.0\.2\.|192\.31\.196\.|192\.52\.193\.|192\.88\.99\.|192\.168\.|192\.175\.48\.|198\.1[89]\.|198\.51\.100\.|203\.0\.113\.|2(2[4-9]|3[0-9]|4[0-9]|5[0-9])\.)'
 
 # allowed [-i]: drops the "<line>:<match>" hits whose match is exactly an
 # entry of fleet.nix leakCheck.allow (with -i, ignoring case), such as a
