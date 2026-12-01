@@ -662,7 +662,9 @@ in
           gnused
           hostname
           jq
+          openssh
           procps
+          ssh-to-age
           util-linux
           yq-go
         ];

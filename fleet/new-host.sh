@@ -45,6 +45,10 @@ fleet=$(nix eval --json .#fleet) || die "the fleet doesn't evaluate: fix that fi
 jq -e --arg e "$env" '.environments[] | select(.name == $e)' <<<"$fleet" >/dev/null ||
   die "fleet.nix has no environment $env ($(jq -r '[.environments[].name] | join(", ")' <<<"$fleet"))"
 if [ "$(jq -r '.naming' <<<"$fleet")" = node ]; then config=$node; else config=$env-$node; fi
+# A new host's stateVersion is the release it's installed with: the locked
+# nixpkgs's, never a fixed one or another host's.
+release=$(jq -er '.nixosRelease | select(type == "string" and test("^[0-9]{2}\\.[0-9]{2}$"))' <<<"$fleet") ||
+  die "the fleet doesn't say its NixOS release (nix eval .#fleet.nixosRelease): bump nixos-modules, or say which release in the host's default.nix yourself"
 dir=clusters/$env/hosts/$node
 # A host directory written before its key (installed false, no age
 # recipient) gets only the key and its recipient: the rest is there already.
@@ -56,6 +60,24 @@ if [ -e "$dir" ]; then
   existing=1
 elif [ "$(jq -r 'any(.hosts[][]; . == $c)' --arg c "$config" <<<"$fleet")" = true ]; then
   die "the fleet has a host $config already"
+fi
+
+if [ -n "$from" ]; then
+  src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
+    die "no host $from to copy (nix eval .#inventory lists them)"
+  copy=$(sed -E -e "1s/^# [^:]*:/# $node:/" \
+    -e "s/^( *system\.stateVersion = )\"[^\"]*\";/\1\"$release\";/" "$src/default.nix") ||
+    die "couldn't read $src/default.nix"
+  # The sed only rewrites the template's form. A source that writes its
+  # stateVersion any other way (nested, mkDefault, a second line, one in a
+  # comment) would keep its own release in the copy while this reports the
+  # fleet's, so the copy has to have exactly one uncommented line naming
+  # stateVersion, and that line is the assignment. Checked before the key
+  # and the directory exist, so a refusal leaves nothing to clean up.
+  if [ "$(grep -cE '^[^#]*stateVersion' <<<"$copy")" != 1 ] ||
+    ! grep -qxE " *system\.stateVersion = \"${release//./\\.}\"; *(#.*)?" <<<"$copy"; then
+    die "$src/default.nix doesn't set its stateVersion on one line of the form system.stateVersion = \"...\";, so the copy can't be given $release. Nothing was written: put it in that form there, or run this without --from and copy what differs by hand"
+  fi
 fi
 
 key=install-files/$config/etc/ssh/ssh_host_ed25519_key
@@ -73,11 +95,8 @@ if [ "$existing" = 1 ]; then
 else
   mkdir -p "$dir"
   if [ -n "$from" ]; then
-    src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
-      die "no host $from to copy (nix eval .#inventory lists them)"
-    cp "$src/default.nix" "$dir/default.nix"
-    sed -i "1s/^# [^:]*:/# $node:/" "$dir/default.nix"
-    echo "$dir/default.nix: copied from $from; change what differs"
+    printf '%s\n' "$copy" >"$dir/default.nix"
+    echo "$dir/default.nix: copied from $from, stateVersion $release; change what differs"
   else
     modules=$(jq -r '.modules | join(" ")' <<<"$fleet")
     {
@@ -89,7 +108,7 @@ else
       echo "  # imports = [ ../../pools/<pool>.nix ];"
       echo
       echo "  # The NixOS release the host was installed with. Never change it."
-      echo "  system.stateVersion = \"26.05\";"
+      echo "  system.stateVersion = \"$release\";"
       if [[ " $modules " == *" raid1-disks "* ]] || [[ " $modules " == *" static-network "* ]]; then
         echo
         echo "  # nixos-anywhere --generate-hardware-config nixos-facter writes it at"

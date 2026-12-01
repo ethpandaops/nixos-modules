@@ -260,6 +260,8 @@ let
     # can add the first host of an environment that can't evaluate without
     # one; everything that reads .#inventory still needs a sound layout.
     hosts = lib.genAttrs envNames (env: lib.sort lib.lessThan (map (configName env) (hostsIn env)));
+    # The NixOS release of the locked nixpkgs: a new host's stateVersion.
+    nixosRelease = lib.trivial.release;
     inherit problems;
   };
 
