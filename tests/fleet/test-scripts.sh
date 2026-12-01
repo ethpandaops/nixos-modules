@@ -312,6 +312,45 @@ fleet_json null
 expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
 [ ! -e clusters/staging/hosts/d ] && [ ! -e install-files/staging-d ] || fail_case "it wrote host d anyway"
 
+# ---------------------------------------------------------------- fleet doctor
+
+cd "$repo" || exit 1
+cat >"$WORK/doctor-fleet.json" <<'JSON'
+{"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
+ "environments": [{"name": "production", "enable": true}]}
+JSON
+cat >"$WORK/doctor-inventory.json" <<'JSON'
+{"blue-1": {"name": "blue-1", "env": "production", "installed": true, "address": "192.0.2.10",
+  "deployKey": "file", "deployKeyFile": "/var/lib/comin/deploy_key", "deployBranch": "deploy/blue-1"}}
+JSON
+key=ssh-ed25519' AAAAC3NzaC1lZDI1NTE5AAAAIBlueOneKeyNotARealKeyAAAAAAAAAAAAAAAAAA'
+stub gh 'case "$*" in *"/keys"*) cat "$STUB/keys.json" ;; *) echo "{}" ;; esac'
+# The host answers ssh-keygen -y with its deploy key's public half, unless
+# it can't be reached; anything else it's asked fails.
+stub ssh 'case "$*" in *"ssh-keygen -y"*) [ -e "$STUB/host-down" ] && exit 255; cat "$STUB/host-pub" ;; *) exit 1 ;; esac'
+echo "$key root@blue-1" >"$STUB/host-pub"
+doctor() { env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/doctor-inventory.json" FLEET_SSH_USER=admin fleet-doctor "$@"; }
+
+case_ "doctor: a deploy key that's a file on the host isn't passed in the github section without comparing it"
+echo "[{\"title\": \"comin blue-1\", \"read_only\": true, \"key\": \"$key\"}]" >"$STUB/keys.json"
+expect_exit nonzero doctor --only github && expect_no_out 'deploy-key-blue-1'
+
+case_ "doctor --live: GitHub's comin <config> is the key the host holds"
+expect_exit nonzero doctor --only live && expect_out 'PASS +deploy-key-blue-1' &&
+  expect_out 'read-only "comin blue-1" is the key in /var/lib/comin/deploy_key on the host'
+
+case_ "doctor --live: the host's key under another title, or a key that can write, fails"
+echo "[{\"title\": \"comin on blue-1 (read-only)\", \"read_only\": true, \"key\": \"$key\"}]" >"$STUB/keys.json"
+expect_exit nonzero doctor --only live && expect_out 'FAIL +blue +deploy-key-blue-1' && expect_out 'no read-only "comin blue-1"'
+echo "[{\"title\": \"comin blue-1\", \"read_only\": false, \"key\": \"$key\"}]" >"$STUB/keys.json"
+expect_exit nonzero doctor --only live && expect_out 'FAIL +blue +deploy-key-blue-1'
+
+case_ "doctor --live: a host it can't read the key from is unread, not a pass"
+echo "[{\"title\": \"comin blue-1\", \"read_only\": true, \"key\": \"$key\"}]" >"$STUB/keys.json"
+touch "$STUB/host-down"
+expect_exit nonzero doctor --only live && expect_out 'FAIL +blue +deploy-key-blue-1.*couldn.t read it' && expect_no_out 'PASS +deploy-key-blue-1'
+rm -f "$STUB/host-down"
+
 # ---------------------------------------------------------------- fleet init
 
 stub nix '[ "$1 $2" = "flake lock" ] && [ ! -e "$STUB/lock-fails" ] && echo "{}" >flake.lock'
