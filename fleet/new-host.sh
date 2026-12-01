@@ -62,6 +62,24 @@ elif [ "$(jq -r 'any(.hosts[][]; . == $c)' --arg c "$config" <<<"$fleet")" = tru
   die "the fleet has a host $config already"
 fi
 
+if [ -n "$from" ]; then
+  src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
+    die "no host $from to copy (nix eval .#inventory lists them)"
+  copy=$(sed -E -e "1s/^# [^:]*:/# $node:/" \
+    -e "s/^( *system\.stateVersion = )\"[^\"]*\";/\1\"$release\";/" "$src/default.nix") ||
+    die "couldn't read $src/default.nix"
+  # The sed only rewrites the template's form. A source that writes its
+  # stateVersion any other way (nested, mkDefault, a second line, one in a
+  # comment) would keep its own release in the copy while this reports the
+  # fleet's, so the copy has to have exactly one uncommented line naming
+  # stateVersion, and that line is the assignment. Checked before the key
+  # and the directory exist, so a refusal leaves nothing to clean up.
+  if [ "$(grep -cE '^[^#]*stateVersion' <<<"$copy")" != 1 ] ||
+    ! grep -qxE " *system\.stateVersion = \"${release//./\\.}\"; *(#.*)?" <<<"$copy"; then
+    die "$src/default.nix doesn't set its stateVersion on one line of the form system.stateVersion = \"...\";, so the copy can't be given $release. Nothing was written: put it in that form there, or run this without --from and copy what differs by hand"
+  fi
+fi
+
 key=install-files/$config/etc/ssh/ssh_host_ed25519_key
 [ ! -e "$key" ] || die "$key exists: a host key is made once. Move it aside if it belongs to nothing."
 mkdir -p "$(dirname "$key")"
@@ -77,16 +95,7 @@ if [ "$existing" = 1 ]; then
 else
   mkdir -p "$dir"
   if [ -n "$from" ]; then
-    src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
-      die "no host $from to copy (nix eval .#inventory lists them)"
-    cp "$src/default.nix" "$dir/default.nix"
-    sed -i "1s/^# [^:]*:/# $node:/" "$dir/default.nix"
-    sed -i -E "s/^( *system\.stateVersion = )\"[^\"]*\";/\1\"$release\";/" "$dir/default.nix"
-    # The sed only rewrites the template's line: a copy from a host that
-    # writes its stateVersion another way keeps the source's release, and
-    # must not be reported as this fleet's.
-    grep -qF "stateVersion = \"$release\"" "$dir/default.nix" ||
-      die "$src/default.nix sets its stateVersion in a form the copy can't rewrite; set $dir/default.nix's to \"$release\" by hand"
+    printf '%s\n' "$copy" >"$dir/default.nix"
     echo "$dir/default.nix: copied from $from, stateVersion $release; change what differs"
   else
     modules=$(jq -r '.modules | join(" ")' <<<"$fleet")
