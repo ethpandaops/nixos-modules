@@ -263,6 +263,7 @@ if [ "$facter" = 0 ]; then
   check check-passed "check passed for this commit" check_passed
   check deploy-branch "its deploy branch can point at this commit" deploy_branch
   n=$(jq '.externalChecks | length' "$FLEET_FLEET") || die "couldn't read fleet.nix externalChecks"
+  [ "$n" != 0 ] || check external "the systems outside this repository $cfg reports to" no_external_checks
   for i in $(seq 0 $((n - 1))); do
     check "$(jq -r ".externalChecks[$i].name" "$FLEET_FLEET")" "$(jq -r ".externalChecks[$i].description" "$FLEET_FLEET")" external "$i"
   done

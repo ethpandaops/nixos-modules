@@ -106,6 +106,28 @@ require_some() {
   [ "$2" -gt 0 ] || die "nothing to check: no $1. That's a failure, not a pass."
 }
 
+# no_external_checks: the gate check that stands in for fleet.nix's
+# externalChecks when it lists none. A fleet whose hosts ship logs or join a
+# tailnet relies on users and keys outside this repository, and with
+# nothing checking them a host would install and then fail to report
+# without a word, so that's unread (2), not a pass.
+no_external_checks() {
+  # jq -e: 0 true, 1 false, anything else couldn't read.
+  local status=0
+  jq -e '.logs != null or .tailnet != null' "${FLEET_FLEET:?call fleet_load first}" >/dev/null || status=$?
+  case "$status" in
+  0)
+    echo "fleet.nix sends logs or joins a tailnet, and no externalChecks entry confirms the other side has each host's user and key: add one"
+    return 2
+    ;;
+  1) echo "fleet.nix lists no external checks, and its hosts report nowhere outside it (logs and tailnet are null)" ;;
+  *)
+    echo "couldn't read fleet.nix's logs and tailnet"
+    return 2
+    ;;
+  esac
+}
+
 # Every ssh, scp and nix copy: nothing prompts, a dead connection ends
 # within a minute, and each call has a deadline, FLEET_SSH_TIMEOUT seconds
 # (600).

@@ -320,10 +320,7 @@ external() {
 
 if on external; then
   n=$(jq '.externalChecks | length' "$FLEET_FLEET") || die "couldn't read fleet.nix externalChecks"
-  if [ "$n" = 0 ]; then
-    none() { echo "fleet.nix lists no external checks"; }
-    check external "the systems outside this repository the fleet relies on" none
-  fi
+  [ "$n" != 0 ] || check external "the systems outside this repository the fleet relies on" no_external_checks
   for i in $(seq 0 $((n - 1))); do
     check "$(jq -r ".externalChecks[$i].name" "$FLEET_FLEET")" "$(jq -r ".externalChecks[$i].description" "$FLEET_FLEET")" external "$i"
   done
