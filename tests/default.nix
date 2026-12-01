@@ -1024,6 +1024,7 @@ in
           git
           gnugrep
           gnused
+          gnupg # a GPG-signed commit fleet deploy must refuse
           hostname
           jq
           openssh
@@ -1118,6 +1119,18 @@ in
         rev = "0123456789abcdef0123456789abcdef01234567";
         hash = "0";
       };
+      # A fleet whose deploy branches move from outside GitHub Actions gets
+      # only the check workflow, which can't push or read a secret.
+      external = self.lib.mkFleet {
+        self = { };
+        inherit nixpkgs;
+        root = ./fleet/fixtures/external;
+      };
+      externalFiles = external.fleetRender {
+        rev = "0123456789abcdef0123456789abcdef01234567";
+        hash = "0";
+      };
+      externalCheck = externalFiles.".github/workflows/check.yaml";
       # A fleet whose environments all deploy with the promoter has no deploy
       # workflow: its environment choice would have no options.
       promoterFiles =
@@ -1150,10 +1163,27 @@ in
           && lib.hasInfix "schedule:" promoterFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
+          && example.ci.writer == "workflows"
+          && !(example.checks.x86_64-linux ? workflows-read-only)
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {
           inherit (example) inventory ci;
         };
+      externalViews =
+        assert lib.assertMsg (
+          external.fleetProblems == [ ]
+          && external.ci.writer == "external"
+          &&
+            lib.attrNames externalFiles == [
+              ".github/actionlint.yaml"
+              ".github/workflows/check.yaml"
+            ]
+          && !lib.hasInfix "write" externalCheck
+          && !lib.hasInfix "secrets" externalCheck
+          && !lib.hasInfix "host-deploy" externalCheck
+          && external.checks.x86_64-linux ? workflows-read-only
+        ) "a fleet with ci.writer = \"external\" generates more than a check that only reads";
+        builtins.toJSON (lib.attrNames externalFiles);
     in
     pkgs.runCommand "fleet-example"
       {
@@ -1168,12 +1198,14 @@ in
         systems = lib.mapAttrsToList (
           _: h: builtins.unsafeDiscardStringContext h.config.system.build.toplevel.drvPath
         ) example.nixosConfigurations;
-        inherit views;
+        inherit views externalViews;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
+        externalFiles = builtins.toJSON externalFiles;
         passAsFile = [
           "files"
           "promoterFiles"
+          "externalFiles"
         ];
       }
       ''
@@ -1195,6 +1227,15 @@ in
         }
         write "$filesPath" repo
         write "$promoterFilesPath" promoter
+        write "$externalFilesPath" external
+        # checks.workflows-read-only passes what an external fleet
+        # generates, and fails what a fleet whose workflows push generates.
+        ${lib.getExe self.packages.x86_64-linux.workflows-read-only} external
+        if ${lib.getExe self.packages.x86_64-linux.workflows-read-only} repo >read-only.out; then
+          echo "workflows-read-only passed workflows that push"; exit 1
+        fi
+        grep -q 'contents is write' read-only.out || { cat read-only.out; exit 1; }
+        echo "workflows-read-only refuses the workflows that push: $(grep -c '^FAIL' read-only.out) problems"
         n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out

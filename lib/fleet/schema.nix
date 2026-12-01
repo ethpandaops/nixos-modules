@@ -199,6 +199,25 @@ in
       };
     };
     ci = {
+      writer = mkOption {
+        type = types.enum [
+          "workflows"
+          "external"
+        ];
+        default = "workflows";
+        description = ''
+          What moves the deploy branches and lands the daily jobs' commits.
+          workflows: the generated workflows, with GITHUB_TOKEN's contents:
+          write. external: something outside GitHub Actions that holds its
+          own credentials, such as a person running `fleet deploy` from
+          their checkout or a service of the fleet's; then no generated
+          workflow can write or read a secret (only check is generated, and
+          checks.workflows-read-only holds every workflow in the repository
+          to that), so nothing a runner does can move a host. mode,
+          minAgeHours and jobs stay the fleet's request either way, which
+          `nix eval .#ci` gives whatever does the work.
+        '';
+      };
       mode = mkOption {
         type = types.enum [
           "push"

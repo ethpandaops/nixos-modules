@@ -276,6 +276,18 @@ let
       touch $out
     '';
   }
+  // lib.optionalAttrs (fleet.ci.writer == "external") {
+    # Something outside GitHub Actions moves this fleet's deploy branches
+    # (ci.writer "external"), so no workflow may: every one the repository
+    # holds, generated or written by hand, has top-level permissions, grants
+    # no write and names no secret. checks.workflows holds only the
+    # generated ones to fleet.nix, and a hand-written one that can push
+    # would move hosts all the same.
+    workflows-read-only = pkgs.runCommand "workflows-read-only" { } ''
+      ${lib.getExe nixos-modules.packages.${pkgs.stdenv.hostPlatform.system}.workflows-read-only} ${src}
+      touch $out
+    '';
+  }
   # Only a fleet with shell scripts of its own gets the check that lints
   # them, so it never passes on an empty list.
   // lib.optionalAttrs (shellScripts != [ ]) {

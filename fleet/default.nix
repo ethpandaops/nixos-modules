@@ -19,6 +19,10 @@ let
     yq-go
   ];
 
+  # The CI scripts `fleet deploy` runs from a person's checkout, so a
+  # deploy by hand takes the deploy workflow's gates and builds as it does.
+  ci = import ../ci { inherit pkgs lib; };
+
   # The nixpkgs branch this nixos-modules is locked to, which `fleet init`
   # starts a new fleet on.
   nixpkgsRef = (lib.importJSON ../flake.lock).nodes.nixpkgs.original.ref;
@@ -78,6 +82,11 @@ let
         ssh-to-age
       ]
     );
+    deploy = command "deploy" [
+      ci.fleet-deploy-plan
+      ci.host-deploy
+      pkgs.openssh # ssh-keygen, for git verify-commit
+    ];
     doctor = command "doctor" (
       with pkgs;
       [
