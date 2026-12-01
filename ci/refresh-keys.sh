@@ -46,6 +46,7 @@ if ! discord_webhook "$WEBHOOK"; then
 fi
 # A pull request lands nothing; a push to the branch deploys.
 [ "$mode" = pr ] || placeholders error
+gh_token
 
 work=$(mktemp -d)
 : >"$work/changes"
@@ -104,8 +105,11 @@ landed=""
 if [ -s "$work/changes" ]; then
   cat "$work/changes"
   { echo "keys: refresh from GitHub"; echo; cat "$work/changes"; } >"$work/message"
+  # Under the updater a proposal is named by the keys it proposes.
+  keys=$(for f in keys/*.keys; do echo "$f" && cat "$f"; done | sha256sum)
+  pr_branch=$(proposal_branch refresh-keys "$keys")
   if build_hosts "$host" && git add keys && commit_as_bot "$work/message" &&
-    land "$mode" "$branch" "$work/message" refresh-keys; then
+    land "$mode" "$branch" "$work/message" "$pr_branch"; then
     landed=1
   fi
 fi
@@ -113,7 +117,9 @@ fi
 if [ -s "$work/changes" ] || [ -s "$work/problems" ]; then
   text=""
   if [ -s "$work/changes" ]; then
-    if [ -n "$landed" ]; then
+    if [ -n "$landed" ] && [ -n "${dry_run:-}" ]; then
+      text+=$'Changed on GitHub; a dry run, so nothing was pushed (the updater doesn\'t apply this repository):\n'"$(cat "$work/changes")"$'\n'
+    elif [ -n "$landed" ]; then
       if [ "$mode" = pr ]; then
         text+=$'Changed in a pull request; they deploy once a person lands it:\n'"$(cat "$work/changes")"$'\n'
       else

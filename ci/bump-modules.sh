@@ -8,6 +8,19 @@
 # master commit's own check runs every VM test. A fleet with staging takes it
 # at once (--min-age-hours 0): its rollout runs staging first. A single host
 # with no staging waits a day, so a bad commit can be reverted first.
+#
+# In a fleet repository (lib.mkFleet's, with fleet.nix at its root), a
+# nixos-modules that generates other files than the repository holds (its
+# workflows or AGENTS.md's block) fails the fleet's checks.workflows or
+# checks.agents, so a push of the bump would fail check, and neither
+# GITHUB_TOKEN nor the updater's App may push workflow files anyway. Then the
+# bump is proposed instead, in either mode, for a person to run
+# `fleet upgrade` on its branch and merge it.
+#
+# UPDATER_NOW (epoch seconds) is the clock the age is measured at, and
+# UPDATER_PIN_MODULES the commit to take instead of looking for one (it has
+# to be on the repo's default branch), so a run can be replayed at its
+# inputs.
 input=nixos-modules repo=ethpandaops/nixos-modules min_age=0 build="" branch=master mode=push
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -45,19 +58,24 @@ read -r -a hosts <<<"$build"
 
 # A pull request lands nothing; a push to the branch deploys.
 [ "$mode" = pr ] || placeholders error
+gh_token
 old_rev=$(jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.rev' flake.lock)
 old_modified=$(jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.lastModified' flake.lock)
-cutoff=$(date -u -d "-$min_age hours" +%Y-%m-%dT%H:%M:%SZ)
+cutoff=$(utc +%Y-%m-%dT%H:%M:%SZ "-$min_age hours")
 default=$(gh api "repos/$repo" --jq .default_branch)
 new_rev=""
-while read -r sha committed; do
-  [[ $committed < "$cutoff" || $committed == "$cutoff" ]] || continue
-  if [ "$(gh api "repos/$repo/commits/$sha/check-runs?check_name=check" \
-    --jq '[.check_runs[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
-    new_rev=$sha
-    break
-  fi
-done < <(gh api "repos/$repo/commits?sha=$default&until=$cutoff&per_page=30" --jq '.[] | "\(.sha) \(.commit.committer.date)"')
+if [ -n "${UPDATER_PIN_MODULES:-}" ]; then
+  new_rev=$(pinned UPDATER_PIN_MODULES "$repo" "$default")
+else
+  while read -r sha committed; do
+    [[ $committed < "$cutoff" || $committed == "$cutoff" ]] || continue
+    if [ "$(gh api "repos/$repo/commits/$sha/check-runs?check_name=check" \
+      --jq '[.check_runs[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
+      new_rev=$sha
+      break
+    fi
+  done < <(gh api "repos/$repo/commits?sha=$default&until=$cutoff&per_page=30" --jq '.[] | "\(.sha) \(.commit.committer.date)"')
+fi
 if [ -z "$new_rev" ]; then
   echo "::warning::no commit on $repo $default with a passing check among the last 30 that are $min_age hours old or more"
   exit 0
@@ -66,9 +84,13 @@ if [ "$new_rev" = "$old_rev" ]; then
   echo "$input ${old_rev:0:12} is the newest $repo commit with a passing check and $min_age hours old or more"
   exit 0
 fi
-if [ "$mode" = pr ] && git fetch -q origin "refs/heads/bump-$input" 2>/dev/null &&
-  [ "$(git show FETCH_HEAD:flake.lock | jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.rev')" = "$new_rev" ]; then
-  echo "the bump-$input pull request already has ${new_rev:0:12}"
+pr_branch=$(proposal_branch "bump-$input" "$new_rev")
+# proposes <revision>: whether the bump's branch has the new commit already.
+proposes() {
+  [ "$(git show "$1:flake.lock" | jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.rev')" = "$new_rev" ]
+}
+if [ "$mode" = pr ] && rev=$(fetched "$pr_branch" 2>/dev/null) && proposes "$rev"; then
+  echo "the $pr_branch pull request already has ${new_rev:0:12}"
   exit 0
 fi
 nix flake lock --override-input "$input" "github:$repo/$new_rev"
@@ -77,6 +99,31 @@ if [ "$(jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.la
   git checkout -- flake.lock
   exit 0
 fi
+
+# A fleet's generated files, held to the bumped nixos-modules by the fleet's
+# own checks: evaluating each check's derivation runs its comparison. One
+# that fails for anything but generated files out of step (its message says
+# to run fleet upgrade) stops the run, as it would stop check.
+stale=()
+if [ -f fleet.nix ]; then
+  system=$(nix eval --raw .#fleet.system)
+  for check in workflows agents; do
+    if ! out=$(nix eval --raw ".#checks.$system.$check.drvPath" 2>&1); then
+      if [[ $out != *"fleet -- upgrade"* ]]; then
+        printf '%s\n' "$out"
+        echo "::error::the fleet's checks.$check doesn't evaluate with $input ${new_rev:0:12}"
+        exit 1
+      fi
+      stale+=("checks.$check")
+    fi
+  done
+fi
+# A person may have run fleet upgrade on the proposal already: it stays.
+if [ "${#stale[@]}" -gt 0 ] && [ "$mode" != pr ] && rev=$(fetched "$pr_branch" 2>/dev/null) && proposes "$rev"; then
+  echo "$pr_branch already has ${new_rev:0:12}, for a person to run fleet upgrade on and merge"
+  exit 0
+fi
+
 message=$(mktemp)
 {
   echo "flake.lock: $input ${old_rev:0:12}..${new_rev:0:12}"
@@ -84,8 +131,19 @@ message=$(mktemp)
   echo "https://github.com/$repo/compare/$old_rev...$new_rev"
   echo
   gh api "repos/$repo/compare/$old_rev...$new_rev" --jq '.commits[] | "- \(.commit.message | split("\n")[0])"'
+  if [ "${#stale[@]}" -gt 0 ]; then
+    echo
+    echo "This $input generates other files than the repository holds (${stale[*]}"
+    echo "fail without them), and this job may not push workflow files, so it proposes"
+    echo "the bump instead of landing it. A person runs \`nix run .#fleet -- upgrade\` on"
+    echo "$pr_branch, commits what it writes, and merges once check passes."
+  fi
 } >"$message"
 cat "$message"
 build_hosts "${hosts[@]}"
 commit_as_bot "$message" flake.lock
-land "$mode" "$branch" "$message" "bump-$input"
+if [ "${#stale[@]}" -gt 0 ]; then
+  propose "$mode" "$branch" "$message" "$pr_branch"
+else
+  land "$mode" "$branch" "$message" "$pr_branch"
+fi

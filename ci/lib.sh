@@ -1,6 +1,111 @@
 # Shared by the host repo CI scripts (ci/*.sh). They run in a checkout of the
 # host repo, from the reusable workflows in .github/workflows/host-*.yaml and
 # friends, with the runner's nix and git, and GH_TOKEN and GH_REPO set.
+#
+# The daily jobs also run as tasks of nixosModules.updater, which sets
+# UPDATER_TASK. A task holds no credential, so there:
+# - gh reads with a token the pusher gives, which only gh's own environment
+#   gets (gh below), and pull requests and issues aren't read at all: a
+#   proposal's branch, named by its target, is the proposal
+#   (proposal_branch);
+# - nothing fetches: the run fetched every branch before it started;
+# - every write goes through the pusher: updater-push for refs (land,
+#   propose), updater-propose for pull requests and issues. An App's push
+#   starts workflows by itself, so nothing dispatches check.
+# Without UPDATER_TASK each of these does exactly what it did before.
+#
+# Inputs a run can be replayed at, in either place: UPDATER_NOW (epoch
+# seconds) is the clock (utc), and UPDATER_PIN_NIXPKGS and
+# UPDATER_PIN_MODULES the upstream revision a job would pick (pinned).
+
+# gh: gh, and under the updater gh with a read token for the task's
+# repository (contents, metadata and actions; any token reads public
+# repositories). The token stays in this shell, unexported, and only gh's
+# own environment gets it; it's asked for again with under 10 minutes left,
+# since a run can outlast the hour a token lasts.
+gh() {
+  if [ -z "${UPDATER_TASK:-}" ]; then
+    command gh "$@"
+    return
+  fi
+  if [ "$(date -u +%s)" -ge "${updater_token_until:-0}" ]; then
+    updater_read_token || return 1
+  fi
+  GH_TOKEN=$updater_token command gh "$@"
+}
+
+# gh_token: under the updater, take gh's read token now, in the script's own
+# shell, so the gh calls it makes in subshells ($( ), < <( )) share it
+# instead of each asking the pusher for one. Nothing in GitHub Actions.
+gh_token() {
+  [ -z "${UPDATER_TASK:-}" ] || updater_read_token
+}
+
+# updater_read_token: a read token from the pusher, in updater_token. The
+# answer goes through jq on stdin, never argv, a file or the log.
+updater_read_token() {
+  local answer expires
+  if ! answer=$(updater-read-token); then
+    echo "::error::the updater's pusher gave no read token: $(printf '%s' "$answer" | jq -c '{result, reasons}' 2>/dev/null)" >&2
+    return 1
+  fi
+  if ! updater_token=$(printf '%s' "$answer" | jq -er .token); then
+    echo "::error::the updater's pusher answered without a token" >&2
+    return 1
+  fi
+  expires=$(printf '%s' "$answer" | jq -r '.expires_at // ""')
+  if [ -n "$expires" ] && updater_token_until=$(date -u -d "$expires" +%s 2>/dev/null); then
+    updater_token_until=$((updater_token_until - 600))
+  else
+    # No expiry to go by: a new token for each call.
+    updater_token_until=0
+  fi
+}
+
+# utc <format> [relative]: date -u, now or at the relative time from now
+# ("-24 hours"). Now is UPDATER_NOW (epoch seconds) when it's set: a run's
+# clock is one of its inputs, so it can be replayed later as it ran.
+utc() {
+  local format=$1 relative=${2:-} base
+  if [ -z "${UPDATER_NOW:-}" ]; then
+    if [ -n "$relative" ]; then
+      date -u -d "$relative" "$format"
+    else
+      date -u "$format"
+    fi
+    return
+  fi
+  if ! [[ $UPDATER_NOW =~ ^[0-9]+$ ]]; then
+    echo "::error::UPDATER_NOW is \"$UPDATER_NOW\", not epoch seconds" >&2
+    return 2
+  fi
+  base=$(date -u -d "@$UPDATER_NOW" '+%Y-%m-%d %H:%M:%S UTC')
+  date -u -d "$base $relative" "$format"
+}
+
+# pinned <variable> <owner/repo> <branch>: the commit the variable pins,
+# once GitHub says it's on the repository's branch. A pin stands in for the
+# upstream revision the job would pick, so a run can be replayed later at
+# the inputs it had; one that isn't a commit of that branch stops the run
+# rather than lock something the branch never had.
+pinned() {
+  local name=$1 repo=$2 branch=$3 pin=${!1:-} status
+  if ! [[ $pin =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error::$name is \"$pin\", not a full commit id" >&2
+    return 1
+  fi
+  if ! status=$(gh api "repos/$repo/compare/$branch...$pin" --jq .status); then
+    echo "::error::GitHub couldn't compare $name=$pin with $repo's $branch" >&2
+    return 1
+  fi
+  case "$status" in
+  identical | behind) echo "$pin" ;;
+  *)
+    echo "::error::$name=$pin isn't a commit of $repo's $branch (GitHub says it's $status)" >&2
+    return 1
+    ;;
+  esac
+}
 
 # placeholders <warn|error>: REPLACE markers left in *.nix or .sops.yaml. The
 # workflows whose push leads to a deploy refuse to run while one is left.
@@ -32,10 +137,19 @@ build_hosts() {
 #   person lands as their own signed commit: for a repo whose nodes deploy
 #   only commits signed by an allowed key, which neither this bot's commit
 #   nor GitHub's merge button has.
+#
+# Under the updater, push asks the pusher to move the branch from the tip
+# this run read to HEAD; the App's push starts check itself.
 land() {
-  local mode=$1 branch=$2 message=$3 pr_branch=${4:-}
+  local mode=$1 branch=$2 message=$3 pr_branch=${4:-} old new
   case "$mode" in
   push)
+    if [ -n "${UPDATER_TASK:-}" ]; then
+      old=$(git rev-parse --verify "refs/remotes/origin/$branch") || return 1
+      new=$(git rev-parse --verify HEAD) || return 1
+      updater_push "refs/heads/$branch" "$old" "$new"
+      return
+    fi
     git push origin "HEAD:refs/heads/$branch"
     gh workflow run check.yaml --ref "$branch"
     ;;
@@ -61,6 +175,9 @@ land() {
 # to create and approve pull requests" off). There an issue proposes the
 # branch instead, with the same text, its check and how to land it; issues
 # need no such setting.
+#
+# Under the updater the pr branch is proposal_branch's, one per target, and
+# updater_propose proposes it.
 propose() {
   local mode=$1 branch=$2 message=$3 pr_branch=$4 title open body out
   case "$mode" in
@@ -70,6 +187,10 @@ propose() {
     exit 2
     ;;
   esac
+  if [ -n "${UPDATER_TASK:-}" ]; then
+    updater_propose "$mode" "$branch" "$message" "$pr_branch"
+    return
+  fi
   git push --force origin "HEAD:refs/heads/$pr_branch"
   gh workflow run check.yaml --ref "$pr_branch"
   title=$(head -n1 "$message")
@@ -102,7 +223,8 @@ propose() {
 # proposal_body <mode> <branch> <message file> <pr branch> <pr|issue>: the
 # text of the pull request or issue that proposes the pr branch.
 proposal_body() {
-  local mode=$1 branch=$2 message=$3 pr_branch=$4 kind=$5 server=${GITHUB_SERVER_URL:-https://github.com}
+  local mode=$1 branch=$2 message=$3 pr_branch=$4 kind=$5 server=${GITHUB_SERVER_URL:-${UPDATER_GIT_URL:-https://github.com}}
+  server=${server%/}
   if [ "$kind" = issue ]; then
     proposal_marker "$pr_branch" "$branch"
   fi
@@ -148,8 +270,18 @@ proposal_marker() {
 # proposal <pr branch> <branch>: the open pull request from the pr branch into
 # the branch ("pull request #12"), or else the open issue that proposes it
 # ("issue #12"), or nothing.
+#
+# Under the updater, the pr branch is named by what it proposes, and reading
+# its pull request would take a token the task doesn't have: the branch
+# being there, as the run fetched it, is the proposal.
 proposal() {
   local number
+  if [ -n "${UPDATER_TASK:-}" ]; then
+    if git rev-parse --verify -q "refs/remotes/origin/$1" >/dev/null; then
+      echo "the proposal $1"
+    fi
+    return 0
+  fi
   number=$(gh pr list --head "$1" --base "$2" --state open --json number --jq '.[0].number // empty')
   if [ -n "$number" ]; then
     echo "pull request #$number"
@@ -161,14 +293,145 @@ proposal() {
 }
 
 # close_proposal <pr branch> <branch> <comment>: close the pull request or
-# issue that proposes the pr branch, if one is open.
+# issue that proposes the pr branch, if one is open. Under the updater the
+# pr branch is the job's name, and every proposal of the job is closed and
+# its branch deleted (updater_retire).
 close_proposal() {
   local open
+  if [ -n "${UPDATER_TASK:-}" ]; then
+    updater_retire "$1" "$2" "$3"
+    return
+  fi
   open=$(proposal "$1" "$2")
   case "$open" in
   "pull request #"*) gh pr close "${open##*#}" --comment "$3" ;;
   "issue #"*) gh issue close "${open##*#}" --comment "$3" ;;
   esac
+}
+
+# fetched <branch>: a revision to read the remote's branch at, or a failure
+# when the remote has no such branch. In GitHub Actions it fetches it
+# (FETCH_HEAD); under the updater the run's own fetch brought every branch
+# already, and the task has no credential to fetch with.
+fetched() {
+  if [ -n "${UPDATER_TASK:-}" ]; then
+    git rev-parse --verify -q "refs/remotes/origin/$1"
+  else
+    git fetch -q origin "refs/heads/$1" && echo FETCH_HEAD
+  fi
+}
+
+# proposal_branch <job> <target>: the branch that proposes the job's change
+# to target (a revision, a kernel series, a release, or a hash of what it
+# proposes). In GitHub Actions it's the job's own branch, which each run
+# force-pushes. Under the updater it's one branch per proposal,
+# <proposal prefix><job>-<target, to 12 characters>: a run creates it once,
+# never rewrites what a person may have added to it, and deletes it when a
+# later target supersedes it.
+proposal_branch() {
+  local job=$1 target=${2:0:12} prefix=${UPDATER_PROPOSAL_PREFIX:-}
+  if [ -z "${UPDATER_TASK:-}" ]; then
+    echo "$job"
+  elif [[ $target =~ ^[0-9A-Za-z._]+$ ]]; then
+    echo "${prefix#refs/heads/}$job-$target"
+  else
+    echo "::error::$job: \"$2\" can't name a proposal's branch" >&2
+    return 1
+  fi
+}
+
+# updater_push <ref> <old> <new, or nothing to delete>: ask the pusher to
+# move one of the task's refs from where this run saw it, and print its
+# answer. Fails unless it pushed or, with the repository's apply off, would
+# have (a dry run: nothing changes, and dry_run is set). A push moves the
+# checkout's origin/<branch> as git push would, so a later step (cve-scan's
+# whitelist after its fast path) starts from what was pushed.
+updater_push() {
+  local ref=$1 old=$2 new=$3 answer args tracking=refs/remotes/origin/${1#refs/heads/}
+  args=(--task "$UPDATER_TASK" --ref "$ref" --old "$old")
+  if [ -n "$new" ]; then
+    args+=(--new "$new")
+  else
+    args+=(--delete)
+  fi
+  if ! answer=$(updater-push "${args[@]}" </dev/null); then
+    echo "::error::the updater's pusher didn't move $ref: ${answer:-no answer}"
+    return 1
+  fi
+  echo "updater-push $ref: $answer"
+  case "$(jq -r .result <<<"$answer")" in
+  pushed)
+    if [ -n "$new" ]; then
+      git update-ref "$tracking" "$new"
+    else
+      git update-ref -d "$tracking"
+    fi
+    ;;
+  dry-run)
+    # shellcheck disable=SC2034 # refresh-keys' notice says so
+    dry_run=1
+    ;;
+  *)
+    echo "::error::the updater's pusher answered neither pushed nor dry-run for $ref"
+    return 1
+    ;;
+  esac
+}
+
+# updater_propose <mode> <branch> <message file> <pr branch>: propose under
+# the updater. The pr branch (proposal_branch's) is created at HEAD unless
+# it's there already, in which case it proposes this same target and stays
+# as it is; the pusher then opens or updates its pull request (or the issue
+# where pull requests can't be opened, with proposal_body's texts), and the
+# job's proposals for other targets, which this one supersedes, are closed
+# and their branches deleted.
+updater_propose() {
+  local mode=$1 branch=$2 message=$3 pr_branch=$4 prefix=${UPDATER_PROPOSAL_PREFIX:-} old new body issue job
+  if [ -z "$prefix" ]; then
+    echo "::error::the updater's task $UPDATER_TASK has no proposalPrefix, which every proposal's branch is under"
+    return 1
+  fi
+  if [[ refs/heads/$pr_branch != "$prefix"?* ]]; then
+    echo "::error::$pr_branch isn't under the task's proposalPrefix $prefix"
+    return 1
+  fi
+  if [ "$branch" != "${UPDATER_DEFAULT_BRANCH:-}" ]; then
+    echo "::error::a proposal is against the repository's default branch, ${UPDATER_DEFAULT_BRANCH:-unknown}, not $branch"
+    return 1
+  fi
+  if old=$(git rev-parse --verify -q "refs/remotes/origin/$pr_branch"); then
+    echo "$pr_branch is there already, at ${old:0:12}: it proposes this target, so it stays as it is"
+  else
+    new=$(git rev-parse --verify HEAD) || return 1
+    updater_push "refs/heads/$pr_branch" 0000000000000000000000000000000000000000 "$new" || return 1
+  fi
+  body=$(mktemp)
+  issue=$(mktemp)
+  proposal_body "$mode" "$branch" "$message" "$pr_branch" pr >"$body"
+  proposal_body "$mode" "$branch" "$message" "$pr_branch" issue >"$issue"
+  updater-propose --task "$UPDATER_TASK" --head "refs/heads/$pr_branch" --base "$branch" \
+    --title "$(head -n1 "$message")" --body-file "$body" --issue-body-file "$issue" </dev/null || return 1
+  job=${pr_branch#"${prefix#refs/heads/}"}
+  updater_retire "${job%-*}" "$branch" "Superseded by $pr_branch." "$pr_branch"
+}
+
+# updater_retire <job> <branch> <comment> [keep]: close the pull request or
+# issue of each of the job's proposals (<proposal prefix><job>-<target>, as
+# the run fetched them) but keep's, with the comment, and delete its branch:
+# deleted, not force-pushed, so nothing of it is rewritten.
+updater_retire() {
+  local job=$1 branch=$2 comment=$3 keep=${4:-} prefix=${UPDATER_PROPOSAL_PREFIX:-} refs ref sha short
+  # A task without proposals has none to close.
+  [ -n "$prefix" ] || return 0
+  prefix=${prefix#refs/heads/}
+  refs=$(git for-each-ref --format='%(refname) %(objectname)' "refs/remotes/origin/$prefix$job-*") || return 1
+  while read -r ref sha <&3; do
+    short=${ref#refs/remotes/origin/}
+    # Another job's whose name starts with this one's (bump-nixos, bump-nixos-modules) isn't this job's.
+    [[ ${short#"$prefix$job-"} =~ ^[0-9A-Za-z._]+$ ]] && [ "$short" != "$keep" ] || continue
+    updater-propose --task "$UPDATER_TASK" --close --head "refs/heads/$short" --base "$branch" --comment "$comment" </dev/null || return 1
+    updater_push "refs/heads/$short" "$sha" "" || return 1
+  done 3<<<"$refs"
 }
 
 # commit_as_bot <message file> [paths...]: commit as github-actions[bot].

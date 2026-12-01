@@ -687,6 +687,24 @@ in
         "a missed run runs at boot" = good.systemd.timers.updater-a-bump.timerConfig.Persistent;
         "a task is dry-run by default" =
           good.systemd.services.updater-a-bump.environment.UPDATER_APPLY == "0";
+        "a task without proposals has no proposal prefix" =
+          good.systemd.services.updater-a-bump.environment.UPDATER_PROPOSAL_PREFIX == "";
+        "a task's proposal prefix reaches it" =
+          (configWith {
+            a = a // {
+              tasks.bump = task // {
+                proposalPrefix = "refs/heads/update/";
+              };
+            };
+          }).systemd.services.updater-a-bump.environment.UPDATER_PROPOSAL_PREFIX == "refs/heads/update/";
+        "a task's gh reads its own repository" =
+          good.systemd.services.updater-a-bump.environment.GH_REPO == "example/fleet-a";
+        "a task can ask the pusher to push, propose and read" =
+          lib.subtractLists (map (p: p.name or "") good.systemd.services.updater-a-bump.path) [
+            "updater-push"
+            "updater-propose"
+            "updater-read-token"
+          ] == [ ];
         "a task's limit stops it" = unit.TimeoutStartSec == "1h" && unit.MemoryMax == "4G";
         "the updater's users may use the daemon" =
           lib.subtractLists good.nix.settings.allowed-users [
@@ -712,7 +730,10 @@ in
           pusher.ExecStart
           pusher.ExecStopPost
           socket.ExecStartPost
-        ];
+        ]
+        ++ lib.filter (
+          p: lib.hasPrefix "updater-" (p.name or "")
+        ) good.systemd.services.updater-a-bump.path;
       }
       ''
         if [ -n "$failed" ]; then
@@ -929,7 +950,9 @@ in
 
   # The fleet commands' and plans' own tests (tests/fleet): the gate runner,
   # lib.sh, and the commands that decide what CI deploys or passes, each
-  # against the inputs that must stop it.
+  # against the inputs that must stop it; and the daily jobs (ci/), which
+  # issue the same git and gh commands in GitHub Actions as before and
+  # write only through the pusher as updater tasks.
   fleet-scripts =
     pkgs.runCommand "fleet-scripts"
       {
@@ -946,6 +969,8 @@ in
           jq
           openssh
           procps
+          # cve-scan reads TOML with it.
+          python3
           ssh-to-age
           util-linux
           yq-go

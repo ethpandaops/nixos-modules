@@ -8,7 +8,8 @@
 #     no credential. updater-run fetches the repository with a read token
 #     the pusher gives it, holds while the hold file is on the default
 #     branch's tip, and otherwise runs the task's command at that tip. The
-#     command calls updater-push for each ref it wants moved.
+#     command calls updater-push for each ref it wants moved, and
+#     updater-propose for the pull request of each proposal it pushed.
 #   - the pusher (updater/pusher.py), one instance per connection on
 #     /run/updater/pusher.sock, which only the deciders' group `updater`
 #     may open. It's the only process with the keys: the caller's uid says
@@ -18,8 +19,10 @@
 #     depends on the ref's class (the default branch, a proposal, a deploy
 #     branch or a state branch), which this module works out for each of a
 #     task's refs, refusing a configuration that leaves one in no class or
-#     in two. A repository whose apply is false only says what it would
-#     push.
+#     in two. Likewise it opens, updates and closes the pull request (or
+#     issue) proposing one of the task's proposal branches into the default
+#     branch, with a token for that repository's pull requests and issues.
+#     A repository whose apply is false only says what it would do.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
 #     outcome, and the pusher's turns the refusals it counted into
@@ -56,16 +59,24 @@ let
   };
   python = pkgs.python3;
 
-  push = pkgs.writeShellApplication {
-    name = "updater-push";
-    runtimeInputs = [
-      pkgs.git
-      python
-    ];
-    text = ''
-      exec python3 ${src}/client.py push "$@"
-    '';
-  };
+  # The client's commands on each task's PATH: updater-push and
+  # updater-propose ask the pusher to write, updater-read-token for a token
+  # to read the repository with (as ci/lib.sh's gh does).
+  client =
+    name: op:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        pkgs.git
+        python
+      ];
+      text = ''
+        exec python3 ${src}/client.py ${op} "$@"
+      '';
+    };
+  push = client "updater-push" "push";
+  propose = client "updater-propose" "propose";
+  readToken = client "updater-read-token" "read-token";
   run = pkgs.writeShellApplication {
     name = "updater-run";
     runtimeInputs = with pkgs; [
@@ -294,7 +305,7 @@ let
           "run"
           ".#update"
         ];
-        description = "What to run in the checkout, at the default branch's tip, as the repository's user. It calls `updater-push` for each ref it wants moved, and sees UPDATER_REPOSITORY, UPDATER_TASK and UPDATER_APPLY (1 or 0).";
+        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary) and GH_REPO (the slug).";
       };
       schedule = lib.mkOption {
         type = lib.types.str;
@@ -580,6 +591,8 @@ in
           startLimitIntervalSec = 0;
           path = [
             push
+            propose
+            readToken
             pkgs.bash
             pkgs.coreutils
             pkgs.git
@@ -599,7 +612,11 @@ in
             UPDATER_GIT_URL = cfg.gitUrl;
             UPDATER_DEFAULT_BRANCH = r.defaultBranch;
             UPDATER_HOLD_FILE = toString r.holdFile;
+            # Empty for a task without proposals.
+            UPDATER_PROPOSAL_PREFIX = toString t.proposalPrefix;
             UPDATER_SOCKET = socketPath;
+            # The repository gh reads, with updater-read-token's token.
+            GH_REPO = r.slug;
           };
           serviceConfig = sandbox // {
             # One run at a time: starting a oneshot that's running waits for it.
