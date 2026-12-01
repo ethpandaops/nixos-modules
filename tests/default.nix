@@ -365,7 +365,28 @@ in
       # reads (a whole system per variant would cost minutes), each with
       # nixos-modules' fingerprint keys plus the ones it's given. A class of
       # a fleet's own has its minutes, so only the class can refuse a plan.
-      standIn = keys: name: {
+      standIn = keys: standInWith (fingerprintOf (lib.genAttrs keys (_: "x")));
+      # A fingerprint as the real option merges it: nixos-modules' own keys
+      # and the definitions given.
+      fingerprintOf =
+        defs:
+        (lib.evalModules {
+          modules = [
+            {
+              options.ethpandaops.fingerprint =
+                (import ../modules/fingerprint.nix {
+                  inherit lib;
+                  config = { };
+                  extendModules = null;
+                }).options.ethpandaops.fingerprint;
+            }
+            {
+              config.ethpandaops.fingerprint =
+                lib.genAttrs (lib.attrNames hosts.p-small-1.config.ethpandaops.fingerprint) (_: "x") // defs;
+            }
+          ];
+        }).config.ethpandaops.fingerprint;
+      standInWith = fingerprint: name: {
         config.ethpandaops = {
           host = {
             fleet = "example";
@@ -382,9 +403,7 @@ in
             allowedSignersFile = null;
           };
           checks = { };
-          fingerprint = lib.genAttrs (lib.attrNames hosts.p-small-1.config.ethpandaops.fingerprint ++ keys) (
-            _: "x"
-          );
+          inherit fingerprint;
         };
       };
       every = [
@@ -438,7 +457,26 @@ in
           }
         )
         && !withClass (withKey every) { name = "k3s-minor"; }
-        && !withClass (withKey every) (minor // { alone = [ "kernal" ]; });
+        && !withClass (withKey every) (minor // { alone = [ "kernal" ]; })
+        # A fleet's key whose only definition is a mkIf that's false: the
+        # option lists it, reading it throws, and the promoter couldn't read
+        # the fingerprint. Refused whether a class names it or not.
+        && !withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = lib.mkIf false "1.35.10+k3s1";
+          })
+        )) minor
+        && !withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = "1.35.10+k3s1";
+            k3sUnit = lib.mkIf false "x";
+          })
+        )) minor
+        && withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = lib.mkIf true "1.35.10+k3s1";
+          })
+        )) minor;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -498,7 +536,7 @@ in
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg classesChecked
-        "rolloutPlan let a class through that never fires (a fingerprint key no host or not every host has, a misspelt attribute, or nothing to compare), or refused one that fires";
+        "rolloutPlan let a class through that never fires (a fingerprint key no host or not every host has, a misspelt attribute, or nothing to compare) or a fingerprint key with no value (a mkIf that's false), or refused one that's fine";
       assert lib.assertMsg ok
         "rolloutPlan: ${
           builtins.toJSON {

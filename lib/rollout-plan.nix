@@ -266,6 +266,38 @@ let
   fingerprintKeys = lib.mapAttrs (
     _: host: lib.attrNames (host.config.ethpandaops.fingerprint or { })
   ) hosts;
+  # The fingerprint is a lazyAttrsOf, so listing its keys doesn't evaluate
+  # them (toplevel is a second evaluation of the system). It also lists a
+  # key whose only definition is a mkIf that's false, and reading that key
+  # throws, as the promoter's evaluation of the whole fingerprint then
+  # would. So every key a fleet adds has to read. The ones
+  # modules/fingerprint.nix defines are unconditional, and reading them
+  # would cost a derivation each (the whole system, for toplevel), so they
+  # aren't read here.
+  ownKeys = [
+    "toplevel"
+    "kernel"
+    "kernelVersion"
+    "initrd"
+    "systemd"
+    "kernelParams"
+    "kernelModules"
+    "nixosRelease"
+    "inhibitors"
+  ];
+  unreadable = lib.concatLists (
+    lib.mapAttrsToList (
+      name: host:
+      let
+        fp = host.config.ethpandaops.fingerprint or { };
+      in
+      map (k: "${name}'s ethpandaops.fingerprint.${k}") (
+        lib.filter (k: !(builtins.tryEval (builtins.deepSeq fp.${k} true)).success) (
+          lib.subtractLists ownKeys (lib.attrNames fp)
+        )
+      )
+    ) hosts
+  );
   classProblems = lib.concatLists (
     lib.imap0 (
       i: c:
@@ -312,6 +344,11 @@ let
 in
 assert lib.assertMsg (lib.all (h: h.node != null) (lib.attrValues info))
   "rolloutPlan: every host must set ethpandaops.kubernetes.nodeName; the promoter reads each host's state from its Node";
+assert lib.assertMsg (unreadable == [ ]) (
+  "rolloutPlan: these fingerprint keys are listed but have no value (a definition under a mkIf that's false?), and the promoter can't read a fingerprint with one:\n  - "
+  + lib.concatStringsSep "\n  - " unreadable
+  + "\ndefine each key on every host, unconditionally"
+);
 assert lib.assertMsg (classProblems == [ ]) (
   "rolloutPlan: these classes would never fire:\n  - "
   + lib.concatStringsSep "\n  - " classProblems
