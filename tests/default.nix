@@ -361,6 +361,84 @@ in
             alarms = a;
           }).fleet
         ).success;
+      # Classes checked on stand-in hosts, which have just what rolloutPlan
+      # reads (a whole system per variant would cost minutes), each with
+      # nixos-modules' fingerprint keys plus the ones it's given. A class of
+      # a fleet's own has its minutes, so only the class can refuse a plan.
+      standIn = keys: name: {
+        config.ethpandaops = {
+          host = {
+            fleet = "example";
+            environment = "production";
+          };
+          rollout = {
+            group = "small";
+            canary = false;
+            lead = false;
+          };
+          kubernetes.nodeName = name;
+          deploy = {
+            branch = "deploy/${name}";
+            allowedSignersFile = null;
+          };
+          checks = { };
+          fingerprint = lib.genAttrs (lib.attrNames hosts.p-small-1.config.ethpandaops.fingerprint ++ keys) (
+            _: "x"
+          );
+        };
+      };
+      every = [
+        "a"
+        "b"
+        "c"
+      ];
+      withKey = names: lib.genAttrs every (n: standIn (lib.optional (lib.elem n names) "k3sVersion") n);
+      withClass =
+        hs: class:
+        (builtins.tryEval
+          (self.lib.rolloutPlan {
+            hosts = hs;
+            environments = [ "production" ];
+            groups = [ "small" ];
+            classes = [
+              { name = "switch"; }
+              {
+                name = "reboot";
+                fields = [
+                  "kernel"
+                  "initrd"
+                  "systemd"
+                  "kernelParams"
+                  "kernelModules"
+                  "inhibitors"
+                ];
+              }
+              class
+            ];
+            soak.production.${class.name} = 10;
+            canaryExtra.${class.name} = 10;
+            promote.${class.name} = 10;
+          }).fleet
+        ).success;
+      minor = {
+        name = "k3s-minor";
+        series = [ "k3sVersion" ];
+      };
+      classesChecked =
+        withClass (withKey every) minor
+        && !withClass (withKey [ ]) minor
+        && !withClass (withKey [
+          "a"
+          "b"
+        ]) minor
+        && !withClass (withKey every) (
+          removeAttrs minor [ "series" ]
+          // {
+            serie = [ "k3sVersion" ];
+          }
+        )
+        && !withClass (withKey every) { name = "k3s-minor"; }
+        && !withClass (withKey every) (minor // { alone = [ "kernal" ]; });
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -415,9 +493,12 @@ in
         && plan.alarms == alarms
         && refused true
         && refused [ "smart:sda" ]
-        && !refused [ "failed-unit" ];
+        && !refused [ "failed-unit" ]
+        && classesChecked;
     in
     pkgs.writeText "rollout-plan.json" (
+      assert lib.assertMsg classesChecked
+        "rolloutPlan let a class through that never fires (a fingerprint key no host or not every host has, a misspelt attribute, or nothing to compare), or refused one that fires";
       assert lib.assertMsg ok
         "rolloutPlan: ${
           builtins.toJSON {

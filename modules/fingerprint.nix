@@ -17,7 +17,9 @@
 }:
 {
   options.ethpandaops.fingerprint = lib.mkOption {
-    type = lib.types.attrsOf lib.types.unspecified;
+    # Lazy: listing the keys (lib.rolloutPlan checks every class's) mustn't
+    # evaluate toplevel, a second evaluation of the whole system.
+    type = lib.types.lazyAttrsOf lib.types.unspecified;
     description = "Store paths and values a rollout compares between two commits to classify a change. Fleets may add keys.";
   };
 
