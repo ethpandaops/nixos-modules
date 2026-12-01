@@ -8,9 +8,9 @@
 # top-level permissions (the repository's default token permissions apply
 # then, which may be write), when a permissions value anywhere is write-all
 # or grants write (or anything other than read or none) to a scope, or when
-# its text names a secret: secrets.<name>, secrets[...], secrets: inherit,
-# or the whole secrets context, as in toJSON(secrets) or ${{ secrets }}. No workflow at all
-# fails too: there'd be nothing checked. On a pass it says how many it read.
+# it reads a secret: the secrets context in any expression, however it's
+# spaced or cased, or a secrets key (below). No workflow at all fails too:
+# there'd be nothing checked. On a pass it says how many it read.
 usage() {
   echo "usage: workflows-read-only <repository root>" >&2
   exit 2
@@ -59,6 +59,29 @@ permissions='
           end)
   end'
 
+# Where one workflow reads a secret, a line each. GitHub's expression syntax
+# ignores whitespace between tokens and the case of context names, so this
+# reads the parsed values, not lines of text: the secrets context named
+# anywhere inside a ${{ }} expression (which may span lines, as in a run
+# block) or in an if condition, which is an expression without one, and any
+# secrets key (secrets: inherit, secrets handed to a reusable workflow, or a
+# workflow_call's own). A property that happens to be called secrets
+# (inputs.secrets) isn't the context; a context name inside a string literal
+# counts anyway, which only ever fails a workflow that could have passed.
+# shellcheck disable=SC2016 # jq's $p, $s and $at
+secrets='
+  def context: test("(^|[^A-Za-z0-9_.-])secrets([^A-Za-z0-9_-]|$)"; "i");
+  select(length == 1 and (.[0] | type) == "object")
+  | .[0]
+  | (paths(strings) as $p
+      | getpath($p) as $s
+      | ($p | map(tostring) | join(".")) as $at
+      | ([$s | scan("\\$\\{\\{(.*?)\\}\\}"; "gp") | .[0] | select(context)]
+          + (if $p[-1] == "if" and ($s | context) then [$s] else [] end))[]
+      | "names a secret in \($at): \(gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ") | .[0:80])"),
+    (paths | select(.[-1] == "secrets")
+      | "\(map(tostring) | join(".")) is a secrets key: it hands secrets to a workflow or declares them")'
+
 err=$(mktemp)
 failed=0
 for f in "${files[@]}"; do
@@ -76,20 +99,12 @@ for f in "${files[@]}"; do
     continue
   fi
   [ -z "$found" ] || mapfile -t problems <<<"$found"
-  # The text, comments included: a reference anywhere is one to look at.
-  # grep exits 1 when nothing matches and 2 when it couldn't read.
-  status=0
-  refs=$(grep -nE 'secrets[[:space:]]*[.[),}]|secrets:[[:space:]]*inherit' "$f") || status=$?
-  case "$status" in
-  0)
-    while IFS= read -r line; do
-      text=${line#*:}
-      problems+=("names a secret on line ${line%%:*}: ${text#"${text%%[![:space:]]*}"}")
-    done <<<"$refs"
-    ;;
-  1) ;;
-  *) problems+=("couldn't read its text") ;;
-  esac
+  if ! found=$(jq -rs "$secrets" <<<"$doc"); then
+    echo "FAIL $name: couldn't read its expressions"
+    failed=1
+    continue
+  fi
+  [ -z "$found" ] || mapfile -t -O "${#problems[@]}" problems <<<"$found"
   for p in "${problems[@]}"; do
     echo "FAIL $name: $p"
     failed=1

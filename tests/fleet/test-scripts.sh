@@ -233,13 +233,14 @@ permissions: *grant
 $job" && expect_out 'extra.yaml: permissions.contents is write'
 
 case_ "workflows-read-only: each way of naming a secret fails"
-for ref in '${{ secrets.CI_WEBHOOK }}' "\${{ secrets['CI_WEBHOOK'] }}" '${{ toJSON(secrets) }}' '${{ secrets }}' '${{secrets}}'; do
+for ref in '${{ secrets.CI_WEBHOOK }}' "\${{ secrets['CI_WEBHOOK'] }}" '${{ toJSON(secrets) }}' '${{ secrets }}' '${{secrets}}' \
+  '${{ Secrets.CI_WEBHOOK }}' '${{ SECRETS }}' "\${{ format('{0}', secrets.CI_WEBHOOK) }}"; do
   expect_exit 1 read_only_with extra.yaml "on: push
 permissions:
   contents: read
 $job
         env:
-          X: $ref" && expect_out 'extra.yaml: names a secret on line 10'
+          X: $ref" && expect_out 'extra.yaml: names a secret in jobs.build.steps.0.env.X'
 done
 expect_exit 1 read_only_with extra.yaml 'on: push
 permissions:
@@ -247,7 +248,50 @@ permissions:
 jobs:
   call:
     uses: example/other/.github/workflows/x.yaml@main
-    secrets: inherit' && expect_out 'extra.yaml: names a secret on line 7: secrets: inherit'
+    secrets: inherit' && expect_out 'extra.yaml: jobs.call.secrets is a secrets key'
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: example/other/.github/workflows/x.yaml@main
+    secrets:
+      token: ${{ github.token }}' && expect_out 'extra.yaml: jobs.call.secrets is a secrets key'
+
+case_ "workflows-read-only: a secret named across lines, or in an if condition, fails"
+# The expression syntax ignores whitespace between tokens: no one line of
+# these names the secret the way a text search looks for it.
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "${{ secrets
+            .DEPLOY_KEY }}"
+      - run: echo "${{ toJSON(
+          secrets
+          ) }}"' && expect_out 'names a secret in jobs.build.steps.0.run: secrets .DEPLOY_KEY' &&
+  expect_out 'names a secret in jobs.build.steps.1.run: toJSON\( secrets \)'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        if: SECRETS.DEPLOY_KEY != ''" && expect_out 'names a secret in jobs.build.steps.0.if'
+
+case_ "workflows-read-only: the word outside an expression, or a property called secrets, passes"
+expect_exit 0 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # A comment about secrets.CI_WEBHOOK is no reference.
+      - run: echo "this job reads no secrets. ${{ inputs.secrets }} ${{ env.SECRETS_DIR }}"' &&
+  expect_out '^3 workflows, each read-only'
 
 case_ "workflows-read-only: a workflow that doesn't parse fails"
 expect_exit 1 read_only_with extra.yaml 'on: [push
