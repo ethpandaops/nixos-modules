@@ -230,10 +230,16 @@ moving one `deploy` branch for all: environment by environment (staging, then
 production), canaries first, then groups in order, with `last` groups at the
 end. Each host pulls its own `deploy/<host>` branch, and the promoter
 (`rollout/promoter`, run by `host-promote.yaml`) is the only writer of those
-branches and of `rollout-state`, where it keeps what it did. It reads each
-host's state from the annotations `node-report` writes on its Node, so every
-host sets `ethpandaops.kubernetes`. It never writes to a cluster: comin
-applies the commit, and kured drains and reboots.
+branches and of `rollout-state`, where it keeps what it did. A run that
+finds its environment's `rollout-state` changed since it read it (another
+run of the same environment, by hand or on a second runner) stops without
+pushing. It reads each host's state from the annotations `node-report`
+writes on its Node, so every host sets `ethpandaops.kubernetes`. It never
+writes to a cluster: comin applies the commit, and kured drains and reboots.
+A run that moves anything (`--apply`) needs a webhook for its notices
+(`ROLLOUT_DISCORD_WEBHOOK`, host-promote's `discord-webhook`) and refuses to
+start without one; `ROLLOUT_RUN_URL` gives the notices a link to the run's
+log where it isn't a GitHub Actions run.
 
 - **Where a host stands:** `ethpandaops.rollout.{group,canary,lead}` and
   `ethpandaops.host.environment`. The fleet's flake exports
@@ -258,13 +264,24 @@ applies the commit, and kured drains and reboots.
   time budget in a state (deploy, kured's lock, drain, boot, readiness), a
   failed readiness check, a health check failing with the rollback breaker
   open, the cluster staying worse than when the roll started, a target that
-  fails provenance or doesn't evaluate, and a `testing-*` branch. A person
-  resumes, abandons the target, or lands a fix; `rollout/hold` on the source
-  branch pauses it.
+  fails provenance or doesn't evaluate, and a `testing-*` branch. A cluster
+  API that doesn't answer (a single server rebooting) counts as the host in
+  flight not being back: it waits on the budget of the state the host was
+  last seen in, then halts. A person resumes, abandons the target, or lands
+  a fix; `rollout/hold` on the source branch pauses it. A halt posts again
+  every `budgets.repost` minutes (240) until a person acts, and so does a
+  wait past `waitNotice` while it lasts.
+- **What fails a run without moving anything:** a cluster API that doesn't
+  answer with no host in flight, and an environment whose installed hosts in
+  the plan have none of their deploy branches on the remote (the wrong
+  remote, the branches deleted, a token that can't read them). A
+  `lib.mkFleet` host that isn't installed yet (its `host.json`) has no
+  branch to look for; any other host counts as installed.
 - **Between environments:** a later one takes a commit only after the one
   before converged on it and its promote soak passed for the worst class
   across both; a commit that changes it more than the one before saw waits
-  for `approve`. Only a range of `Urgency:` commits with evidence (a
+  for `approve`, and so does every commit for an environment listed in
+  `approveEvery`. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll.

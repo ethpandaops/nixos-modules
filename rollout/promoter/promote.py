@@ -14,7 +14,9 @@ One run, for one environment, in a checkout of the fleet repo:
      filling in what the step needs (a class from fingerprints, a commit
      range's provenance);
   4. with --apply, records a move in rollout-state before it pushes the
-     host's branch, so a failed push is retried and never lost.
+     host's branch, so a failed push is retried and never lost, and stops
+     without pushing when another run of the environment wrote its state
+     since this one read it.
 
 It never writes to a cluster. comin on the host applies the commit; kured
 drains and reboots. Every host is a Kubernetes node: the promoter reads what
@@ -24,6 +26,14 @@ a host runs and how it is from the annotations on its Node.
   host-promote --env production --action resume|abandon [--apply]
   host-promote --env production --action approve --commit <sha> [--apply]
   host-promote gate --node <node> pre|post [--target <sha>]
+
+From the environment:
+  ROLLOUT_DISCORD_WEBHOOK  a plain Discord webhook URL for the notices; a run
+                           with --apply (a run or any action) refuses to start
+                           without one, as nobody would hear of what it did.
+  ROLLOUT_RUN_URL          a link to this run's log, for the notices; without
+                           it they link the GitHub Actions run, when there is
+                           one (GITHUB_RUN_ID).
 """
 
 from __future__ import annotations
@@ -56,6 +66,9 @@ def run(*cmd: str, check: bool = True, input: str | None = None) -> str:
 class Repo:
     def __init__(self, path: str, remote: str):
         self.path, self.remote = path, remote
+        # Each environment's state file as this run read it or last wrote it
+        # (its blob, None for no file), which write_state expects to find.
+        self.seen: dict[str, str | None] = {}
 
     def git(self, *args: str, check: bool = True, input: str | None = None) -> str:
         return run("git", "-C", self.path, *args, check=check, input=input).strip()
@@ -88,7 +101,14 @@ class Repo:
         spec = f"{old}..{new}" if old else new
         return self.git("rev-list", "--reverse", spec).split()
 
+    def blob(self, rev: str | None, path: str) -> str | None:
+        """The file's blob in the commit; None when there's no such file."""
+        if not rev:
+            return None
+        return self.git("rev-parse", "--verify", "--quiet", f"{rev}:{path}", check=False) or None
+
     def read_state(self, branch: str, env: str) -> dict:
+        self.seen[env] = self.blob(self.ref(branch), f"{env}.json")
         out = self.file(f"{self.remote}/{branch}", f"{env}.json")
         return json.loads(out) if out else {}
 
@@ -97,17 +117,23 @@ class Repo:
 
         Each environment writes only its own file, so when another
         environment's run pushed first, the commit is rebuilt on the new
-        parent and pushed again. Runs of one environment never overlap (the
-        workflow's concurrency group), so nothing of this one is lost."""
+        parent and pushed again. When the environment's own file isn't what
+        this run read (or last wrote), another run of the same environment
+        wrote it, by hand or on a second runner, though the workflow's
+        concurrency group keeps its own runs apart: rebuilding would drop
+        that run's move, so this one stops without pushing."""
         blob = self.git("hash-object", "-w", "--stdin", input=json.dumps(state, indent=2, sort_keys=True) + "\n")
         for attempt in range(attempts):
             parent = self.ref(branch)
+            if self.blob(parent, f"{env}.json") != self.seen.get(env):
+                raise RuntimeError(f"{env}.json on {branch} changed since this run read it: another run of {env} wrote it, so this one stops without pushing")
             entries = self.git("ls-tree", parent).splitlines() if parent else []
             entries = [e for e in entries if not e.endswith(f"\t{env}.json")] + [f"100644 blob {blob}\t{env}.json"]
             tree = self.git("mktree", input="\n".join(entries) + "\n")
             commit = self.git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)
             if self.ok("push", "--quiet", self.remote, f"{commit}:refs/heads/{branch}"):
                 self.git("update-ref", f"refs/remotes/{self.remote}/{branch}", commit)
+                self.seen[env] = blob
                 return
             if attempt + 1 == attempts:
                 break
@@ -126,16 +152,19 @@ def nix_eval(repo: Repo, attr: str, rev: str | None = None, apply: str | None = 
 
 
 class Fingerprints:
-    """Fingerprints per commit, evaluated once per commit for every host asked."""
+    """Fingerprints per commit, evaluated once per commit for every host
+    asked, `batch` hosts to a `nix eval`: one holds every system it
+    evaluated until it exits, so a large fleet's hosts in one would need
+    that much more memory."""
 
-    def __init__(self, repo: Repo):
-        self.repo, self.cache = repo, {}
+    def __init__(self, repo: Repo, batch: int = 10):
+        self.repo, self.batch, self.cache = repo, batch, {}
 
     def get(self, rev: str, hosts: list[str]) -> dict[str, dict]:
         have = self.cache.setdefault(rev, {})
         missing = [h for h in hosts if h not in have]
-        if missing:
-            names = " ".join(json.dumps(h) for h in missing)
+        for i in range(0, len(missing), self.batch):
+            names = " ".join(json.dumps(h) for h in missing[i : i + self.batch])
             have.update(
                 nix_eval(
                     self.repo,
@@ -231,10 +260,23 @@ def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str
     return "security"
 
 
+class Unreachable(RuntimeError):
+    """kubectl exited non-zero: the cluster's API didn't answer, or answered
+    with an error, as while a single server restarts. An answer that
+    doesn't parse is another error."""
+
+
 def kubectl_get(context: str | None, *kinds: str) -> dict[str, list[dict]]:
     """Read-only: one `kubectl get -A -o json` per kind."""
     base = ["kubectl", "--request-timeout=60s"] + (["--context", context] if context else [])
-    return {kind: json.loads(run(*base, "get", kind, "-A", "-o", "json"))["items"] for kind in kinds}
+    got = {}
+    for kind in kinds:
+        try:
+            out = run(*base, "get", kind, "-A", "-o", "json")
+        except RuntimeError as err:
+            raise Unreachable(str(err)) from None
+        got[kind] = json.loads(out)["items"]
+    return got
 
 
 def load_cluster(context: str | None) -> logic.Cluster:
@@ -276,7 +318,8 @@ def discord_webhook(url: str) -> bool:
 def notify(username: str, embed: dict, apply: bool) -> None:
     """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK):
     a Discord embed under the username, as nixhost-notify posts, with mentions
-    that never ping. main refuses a URL of another form before the run."""
+    that never ping. main refuses an --apply run without the URL, or with a
+    URL of another form, before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
     print(text if apply else f"(dry run) {text}")
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
@@ -332,13 +375,22 @@ class Promoter:
         self.source = self.plan["sourceBranch"]
         self.branch = self.plan["stateBranch"]
         self.now = int(time.time())
-        self.fps = Fingerprints(self.repo)
+        self.fps = Fingerprints(self.repo, args.eval_batch)
         self.checks: dict[str, bool] = {}
         self.state = self.repo.read_state(self.branch, self.env)
         self.saved = json.dumps(self.state, sort_keys=True)
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
         self.repo_name = os.environ.get("GITHUB_REPOSITORY") or run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
-        self.cluster = load_cluster(args.context)
+        # A run waits on an API that doesn't answer while a host is in flight
+        # (logic.plan_step); the actions stop as before (resume rebaselines
+        # on the cluster).
+        self.unreachable = ""
+        try:
+            self.cluster = load_cluster(args.context)
+        except Unreachable as err:
+            if args.action != "run":
+                raise
+            self.cluster, self.unreachable = logic.Cluster(nodes={}), str(err)
         self.nodes = views(self.plan, self.cluster, self.hosts)
 
     @property
@@ -356,7 +408,9 @@ class Promoter:
         and severity, and the run."""
         server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
         all_fields = list(fields) + [("Fleet", self.plan["fleet"]), ("Environment", self.env), ("Severity", severity)]
-        if os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
+        if os.environ.get("ROLLOUT_RUN_URL"):
+            all_fields.append(("Run", f"[log]({os.environ['ROLLOUT_RUN_URL']})"))
+        elif os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
             all_fields.append(("Run", f"[GitHub Actions]({server}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"))
         embed = {
             "title": title[:250],
@@ -397,7 +451,7 @@ class Promoter:
             return None
         before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
         prev = self.repo.read_state(self.branch, before)
-        target = logic.promote_target(prev, self.state, self.plan, self.now)
+        target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
 
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
@@ -414,6 +468,10 @@ class Promoter:
 
     def choose_target(self) -> str | None:
         current = self.state.get("target")
+        if self.unreachable:
+            # A new roll's baseline is read from the cluster: keep the
+            # target, for a host in flight on it.
+            return None if current in self.state.get("abandoned", []) else current
         candidate = self.candidate()
         if current in self.state.get("abandoned", []):
             if candidate and candidate != current and self.repo.ancestor(current, candidate):
@@ -495,7 +553,8 @@ class Promoter:
 
     def fingerprint(self, rev: str, host: str) -> dict:
         """One host's fingerprint at a commit, evaluated with the rest of the
-        environment's hosts in one go; alone if that fails, to name the host."""
+        environment's hosts, --eval-batch at a time; alone if that fails, to
+        name the host."""
         env = self.plan["hosts"][host]["env"]
         batch = [h for h, info in self.plan["hosts"].items() if info["env"] == env]
         try:
@@ -550,13 +609,19 @@ class Promoter:
         if logic.rank(self.plan, theirs) > logic.rank(self.plan, mine):
             entry["needsApproval"] = True
         self.state.setdefault("staged", []).append(entry)
-        if entry.get("needsApproval"):
-            nxt = order[logic.env_index(self.plan, self.env) + 1]
+        nxt = order[logic.env_index(self.plan, self.env) + 1]
+        # approveEvery isn't recorded as needsApproval: promote_target reads
+        # it from the plan, so turning it on covers commits already staged.
+        if entry.get("needsApproval") or nxt in self.plan["approveEvery"]:
+            run_it = f"runs the promote workflow with action `approve` and commit `{target[:12]}`"
+            if entry.get("needsApproval"):
+                why = f"It changes {nxt} more than {self.env} ({theirs}), so {nxt} takes it only once a person {run_it}."
+            else:
+                why = f"{nxt} takes a commit only once a person approves it (approveEvery): it takes this one once a person {run_it}."
             self.say(
                 f"{self.env} converged on {target[:12]}; {nxt} needs approval",
                 "warning",
-                f"It changes {nxt} more than {self.env} ({theirs}), so {nxt} takes it only once a person runs the promote workflow "
-                f"with action `approve` and commit `{target[:12]}`.\n{self.subject(target)}",
+                f"{why}\n{self.subject(target)}",
                 self.roll_fields(target, mine),
             )
         else:
@@ -575,13 +640,19 @@ class Promoter:
         ]
 
     def wait(self, action: logic.Action) -> None:
-        """Record a wait; post a notice once when the same wait lasts long."""
+        """Record a wait; post a notice when the same wait lasts long, and
+        again every `repost` minutes while it lasts."""
         key = f"{action.host or ''}: {action.reason.split(':')[0]}"
         wait = self.state.get("wait") or {}
         if wait.get("key") != key:
             self.state["wait"] = wait = {"key": key, "since": self.now}
-        if not wait.get("notified") and self.now - wait["since"] >= 60 * self.plan["budgets"]["waitNotice"]:
-            wait["notified"] = True
+        budgets = self.plan["budgets"]
+        if not wait.get("notified"):
+            due = wait["since"] + 60 * budgets["waitNotice"]
+        else:  # a record from before notifiedAt counts from the wait's start
+            due = wait.get("notifiedAt", wait["since"]) + 60 * budgets["repost"]
+        if self.now >= due:
+            wait.update({"notified": True, "notifiedAt": self.now})
             target = self.state.get("target") or ""
             self.say(
                 f"{action.host or self.env} waiting for {duration(self.now - wait['since'])}",
@@ -590,16 +661,57 @@ class Promoter:
                 [("Host", action.host or ""), ("Target", self.commit(target) if target else "")],
             )
 
+    def halt(self, action: logic.Action, target: str) -> None:
+        """Record a halt and post it; post it again every `repost` minutes
+        until a person resumes or abandons, as one post is easy to miss."""
+        halted = self.state.get("halted")
+        again = bool(halted)
+        if not halted:
+            halted = self.state["halted"] = {"reason": action.reason, "host": action.host, "state": action.data.get("state", ""), "at": self.now}
+        elif self.now < halted.get("postedAt", halted.get("at", 0)) + 60 * self.plan["budgets"]["repost"]:
+            return
+        halted["postedAt"] = self.now
+        rolled_back = "rolled back" in halted["reason"]
+        self.say(
+            f"{self.env} {'still halted' if again else 'halted'}: {halted.get('host') or 'the roll'} " + ("rolled back" if rolled_back else "needs a person"),
+            "critical",
+            (f"Halted for {duration(self.now - halted.get('at', self.now))}. " if again else "")
+            + f"{sentence(halted['reason'])}.\nFix it, then run the promote workflow with action `resume`, or `abandon` to drop {target[:12]}.",
+            [("Host", halted.get("host") or ""), ("Target", self.commit(target)), ("State", halted.get("state", ""))],
+        )
+
+    def fail(self, reason: str) -> int:
+        """The run can't go on: an error in its log, and a failed run, which
+        an alarm on the last successful one sees. Nothing moved."""
+        print(f"::error::{self.plan['fleet']} {self.env}: {sentence(reason)}", file=sys.stderr)
+        return 1
+
     def step(self) -> int:
         if self.args.action != "run":
             return self.manual()
+        refs = {h: self.repo.ref(self.plan["hosts"][h]["deployBranch"]) for h in self.hosts}
+        # A host without a deploy branch doesn't run NixOS yet. When none of
+        # the hosts the plan counts as installed has one, it's the wrong
+        # remote, the branches deleted, or a token that can't read them. A
+        # host lib.mkFleet hasn't installed yet has none, and a fleet's
+        # scheduled run covers its environments whose hosts all wait to be.
+        installed = [h for h in self.hosts if self.plan["hosts"][h].get("installed", True)]
+        if installed and not any(refs[h] for h in installed):
+            branches = ", ".join(self.plan["hosts"][h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
+            return self.fail(
+                f"none of {self.env}'s installed hosts in the plan has its deploy branch on {self.repo.remote} ({branches}): "
+                "check the remote, and that the token can read them"
+            )
         if not self.plan.get("allowedSigners"):
             print(f"{self.env}: the hosts set no allowedSignersFile, so commits aren't checked for signatures")
+        if self.unreachable:
+            print(f"{self.env}: the cluster API doesn't answer: {self.unreachable}")
         target = self.choose_target()
         if not target:
+            if self.unreachable:
+                return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
             print(f"{self.env}: nothing to roll")
             return 0
-        refs = {h: self.repo.ref(self.plan["hosts"][h]["deployBranch"]) for h in self.hosts}
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
         snap = logic.Snapshot(
@@ -615,12 +727,13 @@ class Promoter:
             testing=self.repo.branches(logic.TESTING_BRANCHES),
             urgent=bool(start and start != target and urgent_range(self.repo, self.plan, self.fps, self.env, start, target, start)),
             lane=lane,
+            unreachable=bool(self.unreachable),
         )
         for h, hs in self.state.get("hosts", {}).items():
             view = self.nodes.get(h)
             if hs.get("target") == target and hs.get("counts") is None and view and view.trusted:
                 hs["counts"] = view.counts
-        action = logic.Action("done")
+        action, status = logic.Action("done"), 0
         for _ in range(self.args.max_steps):
             action = logic.plan_step(snap)
             print(f"{self.env}: {action.kind} {action.host or ''} {action.reason}".rstrip())
@@ -691,15 +804,10 @@ class Promoter:
                 self.converge(target, snap)
                 break
             if action.kind == "halt":
-                if not self.state.get("halted"):
-                    self.state["halted"] = {"reason": action.reason, "host": action.host, "state": action.data.get("state", ""), "at": self.now}
-                    rolled_back = "rolled back" in action.reason
-                    self.say(
-                        f"{self.env} halted: {action.host or 'the roll'} " + ("rolled back" if rolled_back else "needs a person"),
-                        "critical",
-                        f"{sentence(action.reason)}.\nFix it, then run the promote workflow with action `resume`, or `abandon` to drop {target[:12]}.",
-                        [("Host", action.host or ""), ("Target", self.commit(target)), ("State", action.data.get("state", ""))],
-                    )
+                self.halt(action, target)
+                break
+            if action.kind == "fail":
+                status = self.fail(action.reason)
                 break
             if action.kind == "wait":
                 if "state" in action.data and action.host:
@@ -715,7 +823,7 @@ class Promoter:
             break  # done
         if json.dumps(self.state, sort_keys=True) != self.saved:
             self.save(f"{action.kind} {action.host or ''}".strip())
-        return 1 if self.state.get("halted") else 0
+        return 1 if self.state.get("halted") else status
 
 
 def gate(args) -> int:
@@ -761,8 +869,18 @@ def main() -> int:
     ap.add_argument("--plan", default="rolloutPlan", help="the flake attribute holding the plan")
     ap.add_argument("--apply", action="store_true", help="push branches and state; without it, only print")
     ap.add_argument("--max-steps", type=int, default=60)
+    ap.add_argument("--eval-batch", type=int, default=10, help="hosts' fingerprints per nix eval, which holds them all until it exits")
     args = ap.parse_args()
+    if args.eval_batch < 1:
+        ap.error("--eval-batch takes 1 or more")
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
+    if args.apply and not url:
+        print(
+            "::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook): a run that moves hosts or halts a roll without it "
+            "would tell nobody. Nothing ran.",
+            file=sys.stderr,
+        )
+        return 1
     if url and not discord_webhook(url):
         print(
             "::error::discord-webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>, without /slack), "

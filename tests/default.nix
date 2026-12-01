@@ -362,6 +362,15 @@ in
             alarms = a;
           }).fleet
         ).success;
+      # approveEvery lists environments after the first.
+      refusedApproval =
+        e:
+        !(builtins.tryEval
+          (self.lib.rolloutPlan {
+            inherit hosts;
+            approveEvery = e;
+          }).fleet
+        ).success;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -416,7 +425,13 @@ in
         && plan.alarms == alarms
         && refused true
         && refused [ "smart:sda" ]
-        && !refused [ "failed-unit" ];
+        && !refused [ "failed-unit" ]
+        && plan.budgets.repost == 240
+        && plan.approveEvery == [ ]
+        && refusedApproval [ "staging" ]
+        && refusedApproval [ "elsewhere" ]
+        && refusedApproval "production"
+        && !refusedApproval [ "production" ];
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg ok

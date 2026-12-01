@@ -216,7 +216,7 @@ ci_webhook_secret() {
     return 2
   }
   jq -e 'any(.secrets[]; .name == "CI_WEBHOOK")' <<<"$s" >/dev/null || {
-    echo "no CI_WEBHOOK secret: refresh-keys fails without it"
+    echo "no CI_WEBHOOK secret: refresh-keys and the promoter's applying runs fail without it"
     echo "fix: fleet secrets ci-webhook"
     return 1
   }
