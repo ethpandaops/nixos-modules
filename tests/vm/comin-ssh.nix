@@ -109,17 +109,21 @@ in
     def commit(signed, message):
         sign = "-c gpg.format=ssh -c user.signingkey=/tmp/signer commit -S" if signed else "commit"
         gitserver.succeed(
-            "git -c safe.directory='*' clone -q /srv/config.git /tmp/push",
+            "git clone -q /srv/config.git /tmp/push",
             f"git -C /tmp/push -c user.name=t -c user.email=t@example.org {sign} -q --allow-empty -m '{message}'",
-            "git -C /tmp/push -c safe.directory='*' push -q origin deploy",
+            "git -C /tmp/push push -q origin deploy",
             "rm -rf /tmp/push",
             "chown -R git /srv/config.git",
         )
-        new = gitserver.succeed("git -c safe.directory='*' -C /srv/config.git rev-parse deploy").strip()
+        new = gitserver.succeed("git -C /srv/config.git rev-parse deploy").strip()
         machine.wait_until_succeeds(selected(new, "true" if signed else "false"), timeout=120)
         return new
 
-    gitserver.succeed("install -m 600 ${keys.snakeOilEd25519PrivateKey} /tmp/signer")
+    # Root pushes to the git user's repository.
+    gitserver.succeed(
+        "install -m 600 ${keys.snakeOilEd25519PrivateKey} /tmp/signer",
+        "git config --global --add safe.directory /srv/config.git",
+    )
 
     with subtest("an unsigned tip: comin keeps what it has, and the lag check says so once"):
         machine.wait_until_succeeds(selected(tip, "false"), timeout=60)
