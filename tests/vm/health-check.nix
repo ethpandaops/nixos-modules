@@ -42,6 +42,7 @@
           url = "http://127.0.0.1:8000/api/webhooks/1/native";
         }
         {
+          # Discord's Slack-compatible endpoint: refused, never posted to.
           type = "discord";
           url = "http://127.0.0.1:8000/api/webhooks/2/compat/slack";
         }
@@ -129,12 +130,11 @@
           machine.succeed("grep -q 'sshd) after deploying 222222222222; rolling back' /var/lib/notify-sink.log")
           machine.succeed("grep -q 'checks pass again' /var/lib/notify-sink.log")
 
-      with subtest("Discord gets an embed, or a Slack attachment on /slack, under the host's name; a rejection is logged with its reason"):
+      with subtest("Discord gets an embed under the host's name; a URL of another form is refused and fails the check unit; a rejection is logged with its reason"):
           sent = [line.split(" ", 1) for line in machine.succeed("cat /var/lib/notify-sink.log").splitlines()]
           def notice(path, title):
               bodies = [json.loads(body) for p, body in sent if p == path]
-              key = "embeds" if "embeds" in bodies[0] else "attachments"
-              return next(b for b in bodies if b[key][0]["title"] == title)
+              return next(b for b in bodies if b["embeds"][0]["title"] == title)
           native = notice("/api/webhooks/1/native", "Health check failed: rolling back")
           assert native["username"] == "machine", native
           assert native["allowed_mentions"] == {"parse": []}, native
@@ -143,11 +143,13 @@
           assert embed["color"] == 15770634, embed
           assert {"name": "Host", "value": "machine", "inline": True} in embed["fields"], embed
           assert {"name": "Severity", "value": "warning", "inline": True} in embed["fields"], embed
-          slack = notice("/api/webhooks/2/compat/slack", "Deploy rolled back")
-          assert slack["username"] == "machine", slack
-          attachment = slack["attachments"][0]
-          assert attachment["color"] == "#F0A30A" and attachment["text"].startswith("Rolled back to /nix/store/"), attachment
-          assert {"title": "Host", "value": "machine", "short": True} in attachment["fields"], attachment
+          assert not [p for p, _ in sent if p.endswith("/slack")], sent
+          machine.succeed("journalctl -t nixhost-notify -p err | grep -q 'refused a discord target (url): not a plain Discord webhook URL'")
+          machine.fail("journalctl -t nixhost-notify | grep -q 'compat/slack'")
+          machine.fail("systemctl start nixhost-notify-check.service")
+          machine.succeed("systemctl is-failed nixhost-notify-check.service")
+          check = machine.succeed("journalctl -u nixhost-notify-check.service -o cat")
+          assert "a discord target (url): not a plain Discord webhook URL" in check and "compat/slack" not in check, check
           machine.fail("journalctl -t nixhost-notify | grep -q 'delivery to a discord target failed'")
           machine.succeed("journalctl -t nixhost-notify | grep -q 'delivery to a webhook target failed: .*Cannot send an empty message'")
 

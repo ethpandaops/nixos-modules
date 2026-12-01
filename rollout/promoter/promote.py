@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -262,26 +263,29 @@ USER_AGENT = "DiscordBot (https://github.com/ethpandaops/nixos-modules, 1)"
 COLORS = {"critical": 15548997, "warning": 15770634, "ok": 5763719, "info": 5793266}
 
 
-def webhook_body(url: str, username: str, embed: dict) -> dict:
-    """The notice in the form the webhook URL takes: a Discord embed posted
-    under the username, as nixhost-notify posts, with mentions that never
-    ping; Slack's text for one ending in /slack (Discord's Slack-compatible
-    endpoint) or a Slack incoming webhook."""
+def discord_webhook(url: str) -> bool:
+    """Whether the URL is a plain Discord webhook,
+    <scheme>://<host>/api[/v<n>]/webhooks/<id>/<token>, with any query. Its
+    /slack and /github forms take another body."""
     parts = urllib.parse.urlsplit(url)
-    if parts.path.rstrip("/").endswith("/slack") or parts.hostname == "hooks.slack.com":
-        return {"text": f"{username}: {embed['title']}\n{embed.get('description', '')}".strip()[:3900]}
-    return {"username": username, "allowed_mentions": {"parse": []}, "embeds": [embed]}
+    return (
+        parts.scheme in ("http", "https") and bool(parts.netloc) and re.fullmatch(r"/api(/v[0-9]+)?/webhooks/[0-9]+/[A-Za-z0-9_-]+/?", parts.path) is not None
+    )
 
 
 def notify(username: str, embed: dict, apply: bool) -> None:
-    """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK)."""
+    """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK):
+    a Discord embed under the username, as nixhost-notify posts, with mentions
+    that never ping. main refuses a URL of another form before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
     print(text if apply else f"(dry run) {text}")
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
     if not url or not apply:
         return
     req = urllib.request.Request(
-        url, data=json.dumps(webhook_body(url, username, embed)).encode(), headers={"Content-Type": "application/json", "User-Agent": USER_AGENT}
+        url,
+        data=json.dumps({"username": username, "allowed_mentions": {"parse": []}, "embeds": [embed]}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
     try:
         urllib.request.urlopen(req, timeout=10).read()
@@ -758,6 +762,14 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="push branches and state; without it, only print")
     ap.add_argument("--max-steps", type=int, default=60)
     args = ap.parse_args()
+    url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
+    if url and not discord_webhook(url):
+        print(
+            "::error::discord-webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>, without /slack), "
+            "so its notices would be lost. Nothing ran.",
+            file=sys.stderr,
+        )
+        return 1
     status = Promoter(args).step()
     for err in NOTIFY_FAILED:
         print(f"::error::A notice didn't post to the webhook (discord-webhook), so nobody saw it: {err}", file=sys.stderr)

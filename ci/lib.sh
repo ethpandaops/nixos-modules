@@ -179,22 +179,28 @@ commit_as_bot() {
     commit -q -F "$message" "$@"
 }
 
+# discord_webhook <url>: whether the URL is a plain Discord webhook,
+# <scheme>://<host>/api[/v<n>]/webhooks/<id>/<token>, with any query. Its
+# /slack and /github forms take another body, and post_notice refuses them.
+discord_webhook() {
+  local rest=${1%%[?#]*}
+  [[ $rest =~ ^https?://[^/]+/api(/v[0-9]+)?/webhooks/[0-9]+/[A-Za-z0-9_-]+/?$ ]]
+}
+
 # post_notice <webhook url> <title> <text> <colour> <host> [run url]: a Discord
-# embed (a Slack attachment for a URL ending in /slack) posted under the
-# host's name, like nixhost-notify's. The URL goes in on stdin.
+# embed posted under the host's name, like nixhost-notify's, to a plain
+# Discord webhook URL; any other URL fails without posting. The URL goes in
+# on stdin.
 post_notice() {
-  local url=$1 title=$2 text=$3 color=$4 host=$5 run=${6:-} fields body hex
-  hex=$(printf '#%06X' "$color")
+  local url=$1 title=$2 text=$3 color=$4 host=$5 run=${6:-} fields body
+  if ! discord_webhook "$url"; then
+    echo "::error::The webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>), so the notice wasn't posted."
+    return 1
+  fi
   fields=$(jq -nc --arg host "$host" --arg run "$run" \
     '[{name: "Host", value: $host, inline: true}] + (if $run == "" then [] else [{name: "Run", value: "[GitHub Actions](\($run))", inline: true}] end)')
-  if [[ "${url%%\?*}" == */slack ]]; then
-    body=$(jq -nc --arg host "$host" --arg title "$title" --arg text "${text:0:3900}" --arg color "$hex" --argjson fields "$fields" \
-      '{username: $host, attachments: [{fallback: "\($host): \($title)", color: $color, title: $title, text: $text,
-        fields: ($fields | map({title: .name, value, short: .inline}))}]}')
-  else
-    body=$(jq -nc --arg host "$host" --arg title "$title" --arg text "${text:0:3900}" --argjson color "$color" --argjson fields "$fields" \
-      '{username: $host, allowed_mentions: {parse: []}, embeds: [{title: $title, description: $text, color: $color, fields: $fields}]}')
-  fi
+  body=$(jq -nc --arg host "$host" --arg title "$title" --arg text "${text:0:3900}" --argjson color "$color" --argjson fields "$fields" \
+    '{username: $host, allowed_mentions: {parse: []}, embeds: [{title: $title, description: $text, color: $color, fields: $fields}]}')
   printf 'url = "%s"\n' "${url//\"/%22}" |
     curl -fsS -H "Content-Type: application/json" --data-binary "$body" --config -
 }
