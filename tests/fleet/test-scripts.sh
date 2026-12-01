@@ -378,6 +378,15 @@ expect_exit 1 leak "like example/nixos-otherfleet does" && expect_out 'nixos-oth
 expect_exit 1 leak "generic" $'a change\n\nAgent-Thread-''ID: T-1' && expect_out 'commit messages'
 expect_exit 1 leak "see https://agent.example.org/threads/T-""0123abcd-0000" && expect_out 'threads/T-0123abcd'
 
+case_ "leak-check: the special-purpose ranges a deny list names are clean, a public neighbour still blocks"
+expect_exit 0 leak "refuses 0.0.0.0/8, 192.0.0.0/24, 224.0.0.0/4 and 240.0.0.0/4" && expect_out '^clean'
+expect_exit 0 leak "the anycast relays 192.31.196.7, 192.52.193.9, 192.88.99.2 and 192.175.48.1" && expect_out '^clean'
+# Two public neighbours of allowed blocks, put together so this file holds none.
+below=$(printf "%s.%s.%s.%s" 223 255 255 6)
+between=$(printf "%s.%s.%s.%s" 192 0 1 5)
+expect_exit 1 leak "seen from $below" && expect_out "$below"
+expect_exit 1 leak "seen from $between" && expect_out "$between"
+
 case_ "leak-check: a pool named by a word fleet.nix allows doesn't block prose; another pool, or a host on the same line, does"
 expect_exit 0 leak "the loginServer of a server's resolvers" && expect_out '^clean'
 expect_exit 1 leak "for the gpu-orion pool" && expect_out 'gpu-orion'
@@ -394,6 +403,68 @@ expect_exit 2 env FLEET_LEAK_BASE=origin/nowhere fleet-leak-check "$pub" && expe
 expect_exit 2 fleet-leak-check "$pub" "$WORK/missing.md" && expect_no_out '^clean'
 unset FLEET_FLEET FLEET_INVENTORY
 
+# ---------------------------------------------------------------- fleet new-host
+
+stub nix '
+case "$*" in
+"eval --json .#fleet") cat "$STUB/fleet.json" ;;
+"eval --json .#inventory.staging-b") echo "{\"env\": \"staging\", \"name\": \"b\"}" ;;
+"eval --json .#inventory.staging-e") echo "{\"env\": \"staging\", \"name\": \"e\"}" ;;
+"eval --json .#inventory.staging-g") echo "{\"env\": \"staging\", \"name\": \"g\"}" ;;
+"eval --json .#inventory.staging-i") echo "{\"env\": \"staging\", \"name\": \"i\"}" ;;
+*) echo "nix stub: no answer for $*" >&2; exit 1 ;;
+esac'
+nh=$WORK/new-host
+git init -q "$nh"
+cd "$nh" || exit 1
+echo '{ }' >fleet.nix
+# staging is off, so new-host writes the host and stops before the
+# generated files.
+fleet_json() { # [nixosRelease json]
+  jq -n --argjson r "${1:-\"26.11\"}" '{environments: [{name: "staging", enable: false, deploy: "auto"}],
+    naming: "env-node", modules: ["default", "static-network"], deployKey: "sops", logs: null,
+    tailnet: null, hosts: {staging: []}, nixosRelease: $r}' >"$STUB/fleet.json"
+}
+
+case_ "new-host: a new host's stateVersion is the locked nixpkgs's release"
+fleet_json
+expect_exit 0 fleet-new-host staging a --address 198.51.100.10
+grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/a/default.nix ||
+  fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/a/default.nix), want 26.11"
+
+case_ "new-host --from: the copy gets the locked release, not the source host's"
+mkdir -p clusters/staging/hosts/b
+printf '# b: a host\n{\n  system.stateVersion = "25.11";\n}\n' >clusters/staging/hosts/b/default.nix
+expect_exit 0 fleet-new-host staging c --from staging-b
+grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/c/default.nix ||
+  fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/c/default.nix), want 26.11"
+
+case_ "new-host --from: a source whose stateVersion isn't in the template's form fails, and writes nothing"
+mkdir -p clusters/staging/hosts/e
+printf '# e: a host\n{\n  system = {\n    stateVersion = "25.11";\n  };\n}\n' >clusters/staging/hosts/e/default.nix
+expect_exit 1 fleet-new-host staging f --from staging-e && expect_out 'stateVersion'
+[ ! -e clusters/staging/hosts/f ] && [ ! -e install-files/staging-f ] || fail_case "it wrote host f anyway"
+mkdir -p clusters/staging/hosts/g
+printf '# g: a host\n{\n  system.stateVersion = lib.mkDefault "25.11";\n}\n' >clusters/staging/hosts/g/default.nix
+expect_exit 1 fleet-new-host staging h --from staging-g && expect_out 'stateVersion'
+[ ! -e clusters/staging/hosts/h ] && [ ! -e install-files/staging-h ] || fail_case "it wrote host h anyway"
+# A comment naming the fleet's release isn't the line that sets it.
+mkdir -p clusters/staging/hosts/i
+printf '# i: a host\n{\n  # system.stateVersion = "26.11";\n  system = {\n    stateVersion = "25.11";\n  };\n}\n' >clusters/staging/hosts/i/default.nix
+expect_exit 1 fleet-new-host staging j --from staging-i && expect_out 'stateVersion'
+[ ! -e clusters/staging/hosts/j ] && [ ! -e install-files/staging-j ] || fail_case "it wrote host j anyway"
+
+case_ "new-host --from: after a refusal, the same command goes through once the source is fixed"
+printf '# i: a host\n{\n  system.stateVersion = "25.11";\n}\n' >clusters/staging/hosts/i/default.nix
+expect_exit 0 fleet-new-host staging j --from staging-i
+grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/j/default.nix ||
+  fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/j/default.nix), want 26.11"
+
+case_ "new-host: a fleet that doesn't say its release gets no host"
+fleet_json null
+expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
+[ ! -e clusters/staging/hosts/d ] && [ ! -e install-files/staging-d ] || fail_case "it wrote host d anyway"
+
 # ---------------------------------------------------------------- fleet init
 
 stub nix '[ "$1 $2" = "flake lock" ] && [ ! -e "$STUB/lock-fails" ] && echo "{}" >flake.lock'
@@ -408,6 +479,12 @@ grep -q 'repository = "example/nixos-green";' fleet.nix && grep -q 'name = "gree
   grep -q 'ci = "nixos-green ci";' fleet.nix && grep -qF 'admin = env: "nixos-green-${env} admin";' fleet.nix &&
   grep -q 'nixpkgs/nixos-test"' flake.nix && [ -e flake.lock ] || fail_case "fleet.nix or flake.nix isn't what init writes"
 [ "$(grep -c '"REPLACE"' fleet.nix)" = 8 ] || fail_case "fleet.nix has $(grep -c '"REPLACE"' fleet.nix) REPLACE values, want 8"
+
+case_ "init: once its REPLACE values are filled, nothing it wrote holds back the deploy workflow or fleet placeholders"
+sed -i 's/"REPLACE"/"filled"/g' fleet.nix
+# What host-deploy and the other pushing workflows refuse to run past.
+expect_exit 0 bash -c 'source "$1"; placeholders error' _ "$ROOT/ci/lib.sh"
+expect_exit 0 fleet-placeholders && expect_out '^REPLACE markers: 0$'
 
 case_ "init: a checkout that has a fleet already is refused, and nothing changes"
 before=$(cat fleet.nix)

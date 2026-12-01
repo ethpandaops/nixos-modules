@@ -71,7 +71,7 @@ EOF
 cat >fleet.nix <<EOF
 # This fleet, as nixos-modules' lib.mkFleet reads it. Every key is typed
 # and documented in nixos-modules' lib/fleet/schema.nix; a misspelt key or a
-# REPLACE left anywhere stops evaluation.
+# value still to fill in stops evaluation.
 {
   layout = 1;
   repository = "$repo";

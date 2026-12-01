@@ -1,8 +1,12 @@
-# The disko layout behind raid1-disks.nix, as a function of the disk list:
-# every disk gets a BIOS boot partition, an ESP member and a root member. The
-# ESP is an mdadm RAID1 with metadata 1.0 (stored at the end, so firmware
-# sees plain FAT) and the root filesystem is ext4 on another RAID1.
-disks:
+# The disko layout behind raid1-disks.nix, from the disk list and the root's
+# RAID level: every disk gets a BIOS boot partition, an ESP member and a root
+# member. The ESP is an mdadm RAID1 with metadata 1.0 (stored at the end, so
+# firmware sees plain FAT) whatever the root's level, and the root filesystem
+# is ext4 on another array: RAID1 by default, or RAID0 across the disks.
+{
+  disks,
+  rootLevel ? 1,
+}:
 let
   member = arrayName: {
     type = "mdraid";
@@ -54,7 +58,7 @@ in
       };
       root = {
         type = "mdadm";
-        level = 1;
+        level = rootLevel;
         content = {
           type = "filesystem";
           format = "ext4";

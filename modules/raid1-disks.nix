@@ -1,8 +1,9 @@
 # Mirrored disks with disko (disko.nixosModules.disko, imported by
 # nixosModules.raid1-disks): every disk gets a BIOS boot partition, a member
-# of an mdadm RAID1 ESP and a member of the RAID1 root (ext4). GRUB installs
-# to every disk for BIOS and to the ESP's removable path for UEFI, so the
-# server boots in either firmware mode and from either disk alone.
+# of an mdadm RAID1 ESP and a member of the root array (ext4), a RAID1 unless
+# rootLevel says RAID0. GRUB installs to every disk for BIOS and to the ESP's
+# removable path for UEFI, so the server boots in either firmware mode and,
+# with a mirrored root, from either disk alone.
 # mdadm events go to the admins through nixhost-notify.
 #
 # Needs a 6.19 or newer kernel, so it defaults to pkgs.linuxPackages_latest.
@@ -65,6 +66,20 @@ in
     description = "Two or more whole disks, as /dev/disk/by-id paths (sdX and nvmeXnY names can swap between boots).";
   };
 
+  options.ethpandaops.raid1.rootLevel = lib.mkOption {
+    type = lib.types.enum [
+      1
+      0
+    ];
+    default = 1;
+    description = ''
+      The root array's RAID level. 1 mirrors it, so any one disk can fail.
+      0 stripes it across the disks: all their space, but one disk failing
+      loses the root. The ESP is a RAID1 either way, so the server boots from
+      either disk's copy of GRUB in both cases.
+    '';
+  };
+
   config = {
     assertions = [
       {
@@ -82,7 +97,10 @@ in
       }
     ];
 
-    disko.devices = (import ./raid1-layout.nix cfg.disks).disko.devices;
+    disko.devices =
+      (import ./raid1-layout.nix {
+        inherit (cfg) disks rootLevel;
+      }).disko.devices;
 
     boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
 
