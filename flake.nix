@@ -22,6 +22,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
     };
+    microvm = {
+      url = "github:microvm-nix/microvm.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -32,6 +36,7 @@
       disko,
       sops-nix,
       comin,
+      microvm,
     }:
     let
       inherit (nixpkgs) lib;
@@ -93,6 +98,19 @@
         raid1-disks = module "raid1-disks" [
           disko.nixosModules.disko
           ./modules/raid1-disks.nix
+        ];
+        # Hardened Firecracker microVMs (ethpandaops.microvms), each a NixOS
+        # guest built with this flake's base and the host's users.
+        microvm-host = module "microvm-host" [
+          microvm.nixosModules.host
+          {
+            ethpandaops.microvmGuestModules = [
+              microvm.nixosModules.microvm
+              self.nixosModules.base
+              self.nixosModules.users
+            ];
+          }
+          ./modules/microvm-host.nix
         ];
         # What lib.mkFleet adds to every host of a fleet.
         fleet = module "fleet" [ ./modules/fleet.nix ];
