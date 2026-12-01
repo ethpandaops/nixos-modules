@@ -261,6 +261,21 @@ class Pusher(unittest.TestCase):
         self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
         self.assertEqual(self.remote_ref("refs/heads/rollout-state"), new)
 
+    def test_a_ref_pushed_twice_in_one_run(self):
+        # As the promoter writes rollout-state: the second push's old is
+        # where the first left the ref, with no fetch between them.
+        self.sh("git", "push", "-q", "origin", f"{self.c0}:refs/heads/rollout-state", cwd=self.work)
+        first = self.commit({"README": "one\n"})
+        self.assertEqual(self.push("--ref", "refs/heads/rollout-state", "--old", self.c0, "--new", first)[1]["result"], "pushed")
+        second = self.commit({"README": "two\n"})
+        status, answer = self.push("--ref", "refs/heads/rollout-state", "--old", first, "--new", second)
+        self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
+        self.assertEqual(self.remote_ref("refs/heads/rollout-state"), second)
+        # The first push's old is stale now.
+        status, answer = self.push("--ref", "refs/heads/rollout-state", "--old", first, "--new", self.commit({"README": "three\n"}))
+        self.assertEqual(answer["result"], "refused", answer)
+        self.assertIn(f"refs/heads/rollout-state moved: the remote has {second[:12]}, the request expected {first[:12]}", answer["reasons"])
+
     def test_unclassified_ref(self):
         """A ref the configuration leaves in no class is refused before
         anything is fetched or minted."""
