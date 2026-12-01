@@ -933,14 +933,25 @@ class Promoter:
         if self.args.action != "run":
             return self.manual()
         refs = {h: self.repo.ref(self.plan["hosts"][h]["deployBranch"]) for h in self.hosts}
-        # A host without a deploy branch doesn't run NixOS yet. When none of
-        # the hosts the plan counts as installed has one, it's the wrong
-        # remote, the branches deleted, or a token that can't read them. A
-        # host lib.mkFleet hasn't installed yet has none, and a fleet's
-        # scheduled run covers its environments whose hosts all wait to be.
-        installed = [h for h in self.hosts if self.plan["hosts"][h].get("installed", True)]
+        # A host without a deploy branch doesn't run NixOS yet, unless the
+        # plan says it's installed (lib.mkFleet's host.json; `fleet install`
+        # pushes the branch first): then its branch is gone, or the token
+        # can't read it, and converging without it would stage a commit it
+        # never ran. A host the plan can't tell about (installed null) may
+        # not be migrated yet; when none of those has its branch either,
+        # it's the wrong remote or a token that can't read them. A host that
+        # isn't installed yet has none, and a fleet's scheduled run covers
+        # its environments whose hosts all wait to be.
+        hosts = self.plan["hosts"]
+        lost = [h for h in self.hosts if hosts[h].get("installed") is True and not refs[h]]
+        if lost:
+            return self.fail(
+                f"{', '.join(lost)} {'is' if len(lost) == 1 else 'are'} installed but {self.repo.remote} has no "
+                f"{', '.join(hosts[h]['deployBranch'] for h in lost)}: check the remote, and that the token can read them"
+            )
+        installed = [h for h in self.hosts if hosts[h].get("installed") is not False]
         if installed and not any(refs[h] for h in installed):
-            branches = ", ".join(self.plan["hosts"][h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
+            branches = ", ".join(hosts[h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
             return self.fail(
                 f"none of {self.env}'s installed hosts in the plan has its deploy branch on {self.repo.remote} ({branches}): "
                 "check the remote, and that the token can read them"

@@ -276,9 +276,10 @@ log where it isn't a GitHub Actions run.
 - **What fails a run without moving anything:** a cluster API that doesn't
   answer with no host in flight, and an environment whose installed hosts in
   the plan have none of their deploy branches on the remote (the wrong
-  remote, the branches deleted, a token that can't read them). A
-  `lib.mkFleet` host that isn't installed yet (its `host.json`) has no
-  branch to look for; any other host counts as installed.
+  remote, the branches deleted, a token that can't read them), and a
+  `lib.mkFleet` host that's installed (its `host.json`; `fleet install`
+  pushes the branch first) without its deploy branch, which converging would
+  otherwise skip. One that isn't installed yet has no branch to look for.
 - **Between environments:** a later one takes a commit only after the one
   before converged on it and its promote soak passed for the worst class
   across both; a commit that changes it more than the one before saw waits
