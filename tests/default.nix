@@ -27,7 +27,7 @@ let
       globalTimeout = 1200;
     };
   raid1Test =
-    efi:
+    efi: rootLevel:
     import ./vm/raid1-disks.nix {
       inherit
         self
@@ -35,6 +35,7 @@ let
         nixpkgs
         disko
         efi
+        rootLevel
         ;
     };
   trialTest =
@@ -65,8 +66,9 @@ in
   logs = vmTest ./vm/logs.nix;
   vulnix = vmTest ./vm/vulnix.nix;
   kernel = vmTest ./vm/kernel.nix;
-  raid1-disks-bios = raid1Test false;
-  raid1-disks-uefi = raid1Test true;
+  raid1-disks-bios = raid1Test false 1;
+  raid1-disks-uefi = raid1Test true 1;
+  raid1-disks-raid0-uefi = raid1Test true 0;
   reboot-trial-bios = trialTest false "core";
   reboot-trial-uefi = trialTest true "core";
   reboot-trial-hangs = trialTest false "hangs";
@@ -232,6 +234,41 @@ in
         "touch $out"
       else
         "echo 'raid1-disks accepted a 6.18 kernel'; exit 1"
+    );
+
+  # raid1-disks' rootLevel changes the root array's level and nothing else:
+  # the ESP stays a metadata-1.0 mirror and GRUB installs the same way.
+  raid1-root-level =
+    let
+      striped = (server.extendModules { modules = [ { ethpandaops.raid1.rootLevel = 0; } ]; }).config;
+      md = c: c.disko.devices.mdadm;
+      # What the layout declares for the ESP (disko adds derived scripts).
+      esp = c: {
+        inherit ((md c).esp) level metadata;
+        inherit ((md c).esp.content) format mountpoint mountOptions;
+      };
+      grub = c: {
+        inherit (c.boot.loader.grub)
+          efiSupport
+          efiInstallAsRemovable
+          devices
+          mirroredBoots
+          ;
+      };
+      problems =
+        lib.optional ((md server.config).root.level != 1) "the default root isn't RAID1"
+        ++ lib.optional ((md striped).root.level != 0) "rootLevel = 0 didn't stripe the root"
+        ++ lib.optional (esp striped != esp server.config) "rootLevel changed the ESP's array"
+        ++ lib.optional (grub striped != grub server.config) "rootLevel changed how GRUB installs"
+        ++ lib.optional (
+          (md striped).esp.level != 1 || (md striped).esp.metadata != "1.0"
+        ) "the ESP isn't a metadata-1.0 RAID1";
+    in
+    pkgs.runCommand "raid1-root-level" { } (
+      if problems == [ ] then
+        "echo 'root RAID1 by default, RAID0 with rootLevel = 0; ESP and GRUB unchanged'; touch $out"
+      else
+        "echo ${lib.escapeShellArg (lib.concatStringsSep "; " problems)}; exit 1"
     );
 
   # The keys rollouts read (the promoter, rollout/promoter, classifies changes

@@ -1,12 +1,13 @@
 # Install the raid1-disks layout with disko onto two blank disks, boot the
-# result in BIOS or UEFI mode, and check both arrays came up. Like
-# nixos-anywhere, the installer runs the newest kernel.
+# result in BIOS or UEFI mode, and check both arrays came up at their levels.
+# Like nixos-anywhere, the installer runs the newest kernel.
 {
   self,
   pkgs,
   nixpkgs,
   disko,
   efi,
+  rootLevel ? 1,
 }:
 let
   diskoLib = import "${disko}/lib" {
@@ -18,11 +19,14 @@ let
 in
 diskoLib.testLib.makeDiskoTest {
   inherit pkgs efi;
-  name = "raid1-disks-${if efi then "uefi" else "bios"}";
-  disko-config = import ../../modules/raid1-layout.nix [
-    "/dev/disk/by-id/disk-a"
-    "/dev/disk/by-id/disk-b"
-  ];
+  name = "raid1-disks-${if rootLevel == 0 then "raid0-" else ""}${if efi then "uefi" else "bios"}";
+  disko-config = import ../../modules/raid1-layout.nix {
+    disks = [
+      "/dev/disk/by-id/disk-a"
+      "/dev/disk/by-id/disk-b"
+    ];
+    inherit rootLevel;
+  };
   extraInstallerConfig.boot.kernelPackages = pkgs.linuxPackages_latest;
   extraSystemConfig = {
     imports = [ self.nixosModules.raid1-disks ];
@@ -35,12 +39,16 @@ diskoLib.testLib.makeDiskoTest {
       "/dev/disk/by-id/disk-a"
       "/dev/disk/by-id/disk-b"
     ];
+    ethpandaops.raid1.rootLevel = rootLevel;
   };
   extraTestScript = ''
     machine.succeed("test -b /dev/md/root")
     machine.succeed("test -b /dev/md/esp")
     machine.succeed("mountpoint /boot")
+    # The ESP is a two-disk mirror whatever the root's level.
+    machine.succeed("test \"$(cat /sys/block/$(basename $(readlink -f /dev/md/esp))/md/level)\" = raid1")
     machine.succeed("grep -A1 '^md' /proc/mdstat | grep -q '\\[UU\\]'")
+    machine.succeed("test \"$(cat /sys/block/$(basename $(readlink -f /dev/md/root))/md/level)\" = raid${toString rootLevel}")
     machine.succeed("findmnt -n -o SOURCE / | grep -q '^/dev/md'")
     # mdadm alerts reach nixhost-notify. mdadm uses the first PROGRAM line;
     # the test harness adds one of its own after ours.
