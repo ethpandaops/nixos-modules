@@ -1,0 +1,40 @@
+# Reusable: what a fleet's workflows do, from its fleet.nix (lib.mkFleet):
+# ci/fleet-plan.sh at the nixos-modules commit the caller's flake.lock pins.
+# The workflows `fleet upgrade` generates call it first and act on its `ci`
+# output, so turning a job on or off, or which hosts it builds, is a
+# reviewed change to fleet.nix. A job that doesn't act is skipped, and this
+# job's summary says why.
+#
+#   jobs:
+#     plan:
+#       uses: ethpandaops/nixos-modules/.github/workflows/host-fleet-plan.yaml@<commit>
+#     update:
+#       needs: plan
+#       if: fromJSON(needs.plan.outputs.ci).act.updateNixpkgs
+name: host-fleet-plan
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'The runner: a label, or JSON for labels or a runner group, such as {"group": "my-hosts", "labels": ["my-hosts"]} (README: Self-hosted runners)'
+        type: string
+        default: ubuntu-latest
+    outputs:
+      ci:
+        description: nix eval .#ci, with an `act` entry per job
+        value: ${{ jobs.plan.outputs.ci }}
+jobs:
+  plan:
+    runs-on: ${{ (startsWith(inputs.runs-on, '{') || startsWith(inputs.runs-on, '[')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      ci: ${{ steps.plan.outputs.ci }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - id: plan
+        run: nix run --inputs-from . nixos-modules#fleet-plan

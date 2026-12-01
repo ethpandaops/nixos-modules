@@ -1,0 +1,110 @@
+# The `fleet` command for repositories built with lib.mkFleet: each
+# subcommand is fleet-<name>, which is lib.sh, gate.sh and <name>.sh in that
+# order, with what it runs pinned here. They use the caller's nix and git,
+# so the checkout's credentials and Nix settings apply.
+{ pkgs, lib }:
+let
+  common = with pkgs; [
+    coreutils
+    diffutils
+    findutils
+    gawk
+    git
+    gnugrep
+    gnused
+    gnutar
+    hostname
+    jq
+    util-linux
+    yq-go
+  ];
+
+  # The nixpkgs branch this nixos-modules is locked to, which `fleet init`
+  # starts a new fleet on.
+  nixpkgsRef = (lib.importJSON ../flake.lock).nodes.nixpkgs.original.ref;
+
+  # Every command's text, for the package and for tests/fleet.
+  text =
+    name:
+    builtins.readFile ./lib.sh
+    + builtins.readFile ./gate.sh
+    + builtins.replaceStrings [ "@nixpkgsRef@" ] [ nixpkgsRef ] (
+      builtins.readFile (./. + "/${name}.sh")
+    );
+
+  command =
+    name: runtimeInputs:
+    pkgs.writeShellApplication {
+      name = "fleet-${name}";
+      runtimeInputs = common ++ runtimeInputs;
+      # Each script sets its own options: the gates run without errexit.
+      bashOptions = [ ];
+      # gate.sh and lib.sh have functions not every command calls, and sed
+      # on a here-string keeps multi-line indentation simple.
+      excludeShellChecks = [
+        "SC2329"
+        "SC2001"
+      ];
+      text = text name;
+    };
+
+  commands = {
+    init = command "init" [ ];
+    new-host = command "new-host" (
+      with pkgs;
+      [
+        openssh
+        ssh-to-age
+      ]
+    );
+    secrets = command "secrets" (
+      with pkgs;
+      [
+        curl
+        gh
+        gnupg
+        openssh
+        sops
+      ]
+    );
+    install = command "install" (
+      with pkgs;
+      [
+        gh
+        gnupg
+        nixos-anywhere
+        openssh
+        sops
+        ssh-to-age
+      ]
+    );
+    doctor = command "doctor" (
+      with pkgs;
+      [
+        curl
+        gh
+        gnupg
+        openssh
+        sops
+      ]
+    );
+    record = command "record" [ ];
+    eval-hosts = command "eval-hosts" [ ];
+    placeholders = command "placeholders" [ ];
+    sops-config = command "sops-config" [ ];
+    same-systems = command "same-systems" [ ];
+    leak-check = command "leak-check" [ ];
+    upgrade = command "upgrade" [ ];
+    status = command "status" [ pkgs.gh ];
+  };
+in
+{
+  inherit text;
+  names = lib.attrNames commands;
+  fleet = pkgs.writeShellApplication {
+    name = "fleet";
+    runtimeInputs = lib.attrValues commands;
+    bashOptions = [ ];
+    text = builtins.readFile ./fleet.sh;
+  };
+}

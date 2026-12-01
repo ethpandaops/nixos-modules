@@ -1,0 +1,256 @@
+# The options of a fleet's fleet.nix (lib.mkFleet). Every value that names
+# something of the fleet's own (its repository, people, endpoints, runners,
+# webhook names) is required and has no default, so a fleet states it and
+# nothing here guesses it. A misspelt key or a wrong type stops evaluation.
+{ lib, ... }:
+let
+  inherit (lib) mkOption types;
+  name = types.strMatching "[a-z0-9][a-z0-9-]*";
+
+  environment = types.submodule {
+    options = {
+      name = mkOption {
+        type = name;
+        description = "The environment, as in clusters/<name>/ and the hosts' environment label.";
+      };
+      enable = mkOption {
+        type = types.bool;
+        description = ''
+          Whether the environment runs hosts. An enabled environment must have
+          at least one host and a disabled one none, so one that lost its
+          hosts, or a host left in one that's off, fails evaluation instead of
+          deploying nothing.
+        '';
+      };
+      deploy = mkOption {
+        type = types.enum [
+          "auto"
+          "manual"
+          "promoter"
+        ];
+        description = ''
+          How a commit reaches the environment's hosts: auto, once check
+          passes on master; manual, when a person dispatches the deploy
+          workflow for it, and only with a commit every installed host of the
+          enabled environment before it already has; promoter, node by node
+          with the staged rollout (rollout/plan.nix, Kubernetes nodes).
+        '';
+      };
+    };
+  };
+
+  externalCheck = types.submodule {
+    options = {
+      name = mkOption {
+        type = name;
+        description = "The check's name in the doctor's and the install gate's results.";
+      };
+      description = mkOption {
+        type = types.str;
+        description = "What it verifies, as the gate prints it.";
+      };
+      command = mkOption {
+        type = types.nonEmptyListOf types.str;
+        description = ''
+          The command, run from the repository root with two more arguments:
+          a file holding `nix eval --json .#inventory`, then the hosts it
+          checks, space-separated (one host for the install gate, every
+          installed one for the doctor). Exit 0 with a line saying what it saw
+          passes; 1 is a problem it found; 2 is something it couldn't read.
+          The words are passed as they are: a command that needs the
+          environment is a script of the fleet's own.
+        '';
+      };
+    };
+  };
+in
+{
+  options = {
+    layout = mkOption {
+      type = types.ints.positive;
+      description = "The layout of the fleet's repository this file was written for. lib.mkFleet refuses one it doesn't know.";
+    };
+    repository = mkOption {
+      type = types.strMatching "[A-Za-z0-9-]+/[A-Za-z0-9._-]+";
+      description = "The fleet's GitHub repository, owner/name, which every host's comin pulls.";
+    };
+    name = mkOption {
+      type = name;
+      description = "The fleet label (ethpandaops.host.fleet) on every metric series and log record.";
+    };
+    system = mkOption {
+      type = types.enum [ "x86_64-linux" ];
+      default = "x86_64-linux";
+      description = "The system the checks, packages and dev shell are for.";
+    };
+    naming = mkOption {
+      type = types.enum [
+        "env-node"
+        "node"
+      ];
+      description = ''
+        How clusters/<env>/hosts/<node> becomes the configuration, OS host
+        name and nixhost label: env-node gives <env>-<node>, for fleets whose
+        environments reuse node names; node gives <node>, which must then be
+        unique across the fleet.
+      '';
+    };
+    environments = mkOption {
+      type = types.nonEmptyListOf environment;
+      description = "Every environment, in rollout order.";
+    };
+    modules = mkOption {
+      type = types.listOf types.str;
+      description = "The nixosModules of this flake every host imports, by name.";
+    };
+    deployKey = mkOption {
+      type = types.enum [
+        "sops"
+        "file"
+      ];
+      description = ''
+        Where comin's read-only deploy key lives on a host: sops, as
+        comin-deploy-key in its secrets.yaml; file, at
+        ethpandaops.deploy.deployKeyFile, copied in at install.
+      '';
+    };
+    admins = mkOption {
+      type = types.nonEmptyListOf (
+        types.submodule {
+          options = {
+            login = mkOption { type = types.str; };
+            pgp = mkOption {
+              type = types.strMatching "[0-9A-F]{40}";
+              description = "The PGP fingerprint sops encrypts every secrets file to.";
+            };
+          };
+        }
+      );
+      description = "Who can decrypt every secrets file.";
+    };
+    webhooks = {
+      ci = mkOption {
+        type = types.str;
+        description = "The name Discord must have for the CI webhook, the repository's CI_WEBHOOK secret.";
+      };
+      admin = mkOption {
+        type = types.functionTo types.str;
+        description = "The name Discord must have for an environment's admin webhook, from the environment's name.";
+      };
+    };
+    tailnet = mkOption {
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            loginServer = mkOption {
+              type = types.str;
+              description = "The Headscale or Tailscale control server the hosts join.";
+            };
+            tags = mkOption {
+              type = types.nonEmptyListOf types.str;
+              description = "The tags the hosts' single-use auth keys carry.";
+            };
+          };
+        }
+      );
+      description = "The tailnet each host joins with tailscale-authkey from its secrets, for its exporters; null when the hosts are scraped some other way.";
+    };
+    logs = mkOption {
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            endpoint = mkOption {
+              type = types.str;
+              description = "The OTLP endpoint each host ships its journal to.";
+            };
+            userPrefix = mkOption {
+              type = types.str;
+              description = "Each host ships as user <userPrefix><configuration>, its password otlp-password in its secrets.";
+            };
+          };
+        }
+      );
+      description = "Journal shipping; null ships nothing.";
+    };
+    vulnix = mkOption {
+      type = types.bool;
+      description = "Scan every host daily with vulnix against vulnix-whitelist.toml, and run the cve-scan workflow.";
+    };
+    externalChecks = mkOption {
+      type = types.listOf externalCheck;
+      default = [ ];
+      description = "Checks of systems outside this repository that the doctor and the install gate run.";
+    };
+    leakCheck = {
+      terms = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "More words `fleet leak-check` treats as the fleet's own, beyond the names it derives.";
+      };
+      patterns = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Extended regular expressions it treats as the fleet's own, such as its organisation's private repositories.";
+      };
+      allow = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Matches of a term or pattern that are public anyway, each the whole match (so an allowed word doesn't hide a name containing it), such as a pool named by a common word.";
+      };
+    };
+    ci = {
+      mode = mkOption {
+        type = types.enum [
+          "push"
+          "pr"
+        ];
+        description = "How the daily jobs land: push commits to master, which deploys like any commit; pr opens a pull request a person merges.";
+      };
+      minAgeHours = mkOption {
+        type = types.ints.unsigned;
+        description = "How old a nixpkgs channel release or a nixos-modules commit must be before the daily jobs take it.";
+      };
+      jobs = mkOption {
+        type = types.submodule {
+          options =
+            lib.genAttrs [
+              "updateNixpkgs"
+              "refreshKeys"
+              "bumpModules"
+              "cveScan"
+              "kernelSeries"
+              "nixosRelease"
+            ] (_: mkOption { type = types.bool; })
+            // {
+              promote = mkOption {
+                type = types.bool;
+                default = true;
+                description = ''
+                  Run the promoter every 10 minutes for the "promoter"
+                  environments, as host-promote expects: it moves at most one
+                  host a run. Off, the promoter moves hosts only when a person
+                  dispatches it. Nothing to act on without a promoter
+                  environment with an installed host.
+                '';
+              };
+            };
+        };
+        description = "Which scheduled workflows act. One that doesn't still runs its plan job, which says why.";
+      };
+      kernelSeriesAutoMerge = mkOption {
+        type = types.bool;
+        description = "Land the kernel-series proposal once its check passes (mode push only).";
+      };
+      runners = {
+        small = mkOption {
+          type = types.str;
+          description = "runs-on for jobs that build nothing: a label, or JSON for labels or a runner group.";
+        };
+        large = mkOption {
+          type = types.str;
+          description = "runs-on for jobs that build a host's system.";
+        };
+      };
+    };
+  };
+}

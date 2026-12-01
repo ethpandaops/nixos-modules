@@ -59,6 +59,17 @@ is [tests/server.nix](tests/server.nix).
 Every box-side check writes `nixhost_*` metrics through node-exporter's
 textfile collector; alert rules live with the scraper.
 
+## Fleets
+
+`lib.mkFleet` builds a whole fleet repository's flake from its `fleet.nix`
+and `clusters/` directory: every host's configuration, the checks, thin
+workflows pinned to this flake, a shared AGENTS.md block, and the `fleet`
+command (new hosts, secrets, installs behind a gate, a doctor, records,
+leak checks). A new fleet starts with
+`nix run github:ethpandaops/nixos-modules#fleet -- init <owner>/nixos-<name>`.
+[fleet/README.md](fleet/README.md) has the layout, the setup steps, moving
+an existing fleet over, and the rule every check keeps.
+
 ## Host repo CI
 
 A host repo's workflows call the reusable ones here, pinned by commit:
@@ -74,6 +85,8 @@ A host repo's workflows call the reusable ones here, pinned by commit:
 | `host-cve-scan.yaml` | scans the hosts' systems with vulnix; takes a channel release at once when it fixes a critical CVE, and proposes whitelisting the critical CVEs that have evidence they don't apply, for a person to check |
 | `host-kernel-series.yaml` | proposes moving the pinned kernel series once a newer one is at x.y.4 and has been in the channel 3 weeks; with `auto-merge`, lands it once its check passed |
 | `host-nixos-release.yaml` | proposes moving to the next NixOS release a month after it's out, for a person to land after reading the release notes |
+| `host-fleet-plan.yaml` | for a `lib.mkFleet` fleet: what each job acts on, from `fleet.nix`, and which hosts check on master deploys; every job that doesn't act says why |
+| `host-fleet-deploy-plan.yaml` | for a `lib.mkFleet` fleet: the hosts of one environment a dispatched deploy may move, only at a commit whose check passed and that the environment before already runs |
 
 ```yaml
 jobs:

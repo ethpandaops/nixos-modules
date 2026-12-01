@@ -1,0 +1,74 @@
+# Reusable: which of a fleet's hosts its deploy workflow moves by hand, to
+# which commit (lib.mkFleet): ci/fleet-deploy-plan.sh at the nixos-modules
+# commit the caller's flake.lock pins. The commit must be on master and its
+# check must have passed, and a "manual" environment takes only a commit
+# every installed host of the environment before it has; break-glass skips
+# both and says so. Anything it can't establish stops the run.
+#
+#   jobs:
+#     plan:
+#       permissions: { contents: read, actions: read }
+#       uses: ethpandaops/nixos-modules/.github/workflows/host-fleet-deploy-plan.yaml@<commit>
+#       with: { environment: production, sha: "", break-glass: false }
+#     deploy:
+#       needs: plan
+#       if: needs.plan.outputs.targets != '[]'
+#       strategy: { matrix: { target: "${{ fromJSON(needs.plan.outputs.targets) }}" } }
+#       permissions: { contents: write }
+#       uses: ethpandaops/nixos-modules/.github/workflows/host-deploy.yaml@<commit>
+#       with: { host: "${{ matrix.target.host }}", branch: "${{ matrix.target.branch }}", sha: "${{ needs.plan.outputs.sha }}" }
+name: host-fleet-deploy-plan
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: The environment to deploy
+        type: string
+        required: true
+      sha:
+        description: The commit (master's tip when empty)
+        type: string
+        default: ""
+      break-glass:
+        description: Skip the check and the environment before, and say so
+        type: boolean
+        default: false
+      runs-on:
+        description: 'The runner: a label, or JSON for labels or a runner group, such as {"group": "my-hosts", "labels": ["my-hosts"]} (README: Self-hosted runners)'
+        type: string
+        default: ubuntu-latest
+    outputs:
+      sha:
+        description: The commit to deploy
+        value: ${{ jobs.plan.outputs.sha }}
+      targets:
+        description: JSON list of {host, branch}
+        value: ${{ jobs.plan.outputs.targets }}
+jobs:
+  plan:
+    runs-on: ${{ (startsWith(inputs.runs-on, '{') || startsWith(inputs.runs-on, '[')) && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 15
+    # It reads check's runs and pushes nothing, whatever the caller grants.
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SHA: ${{ inputs.sha }}
+          BREAK_GLASS: ${{ inputs.break-glass }}
+        run: |
+          args=(--env "$ENVIRONMENT" --sha "$SHA")
+          [ "$BREAK_GLASS" != true ] || args+=(--break-glass)
+          nix run --inputs-from . nixos-modules#fleet-deploy-plan -- "${args[@]}"

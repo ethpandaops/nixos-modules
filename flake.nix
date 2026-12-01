@@ -94,6 +94,8 @@
           disko.nixosModules.disko
           ./modules/raid1-disks.nix
         ];
+        # What lib.mkFleet adds to every host of a fleet.
+        fleet = module "fleet" [ ./modules/fleet.nix ];
 
         # What every server gets. Add static-network and raid1-disks for bare
         # metal, and reboot-interactive for a box with an interactive user.
@@ -113,8 +115,15 @@
       # which the promoter (rollout/promoter, host-promote) follows.
       lib.rolloutPlan = import ./lib/rollout-plan.nix { inherit lib; };
 
-      # The scripts behind the reusable workflows, for host repos' CI (ci/).
-      packages.${system} = import ./ci { inherit pkgs lib; };
+      # mkFleet: a fleet repository's whole flake from its fleet.nix and
+      # clusters/ (lib/fleet), with the `fleet` command below.
+      lib.mkFleet = import ./lib/fleet { nixos-modules = self; };
+
+      # The scripts behind the reusable workflows, for host repos' CI (ci/),
+      # and `fleet`, the command for fleet repositories (fleet/).
+      packages.${system} = import ./ci { inherit pkgs lib; } // {
+        fleet = (import ./fleet { inherit pkgs lib; }).fleet;
+      };
 
       formatter.${system} = pkgs.nixfmt-tree;
 
