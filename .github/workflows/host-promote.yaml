@@ -71,7 +71,7 @@ on:
         description: A read-only kubeconfig for the environment's cluster
         required: true
       discord-webhook:
-        description: A plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>) for the notices; a URL of any other form, such as one ending in /slack, fails the run before it does anything, and a notice the webhook refuses fails the run
+        description: A plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>) for the notices. A run with apply fails before it does anything without one, or with a URL of any other form, such as one ending in /slack; a notice the webhook refuses fails the run. A dry run needs none
         required: false
 jobs:
   promote:
