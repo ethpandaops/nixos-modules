@@ -74,17 +74,19 @@ class Pusher(unittest.TestCase):
                     "tasks": {
                         "bump": {
                             "unit": UNIT,
-                            "refs": ["refs/heads/master", "refs/heads/update/*", "refs/heads/deploy/*"],
+                            "refs": {
+                                "refs/heads/master": "default",
+                                "refs/heads/update/*": "proposal",
+                                "refs/heads/deploy/*": "deploy",
+                                "refs/heads/rollout-state": "state",
+                                "refs/heads/unclassified": None,
+                            },
                             "paths": ["flake.lock"],
-                            "proposalPrefix": "refs/heads/update/",
-                            "deployRefs": ["refs/heads/deploy/*"],
                         },
                         "other": {
                             "unit": "updater-a-other.service",
-                            "refs": ["refs/heads/master"],
+                            "refs": {"refs/heads/master": "default"},
                             "paths": ["**"],
-                            "proposalPrefix": None,
-                            "deployRefs": [],
                         },
                     },
                 }
@@ -250,6 +252,27 @@ class Pusher(unittest.TestCase):
         status, answer = self.push("--ref", "refs/heads/deploy/a", "--new", new, "--toplevel", TOPLEVEL)
         self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
         self.assertEqual(self.remote_ref("refs/heads/deploy/a"), new)
+
+    def test_state_ref(self):
+        self.sh("git", "push", "-q", "origin", f"{self.c0}:refs/heads/rollout-state", cwd=self.work)
+        self.sh("git", "fetch", "-q", "origin", cwd=self.work)
+        new = self.commit({"README": "state\n"})
+        status, answer = self.push("--ref", "refs/heads/rollout-state", "--new", new)
+        self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
+        self.assertEqual(self.remote_ref("refs/heads/rollout-state"), new)
+
+    def test_unclassified_ref(self):
+        """A ref the configuration leaves in no class is refused before
+        anything is fetched or minted."""
+        self.sh("git", "push", "-q", "origin", f"{self.c0}:refs/heads/unclassified", cwd=self.work)
+        self.sh("git", "fetch", "-q", "origin", cwd=self.work)
+        new = self.commit({"flake.lock": lock("2")})
+        status, answer = self.push("--ref", "refs/heads/unclassified", "--new", new)
+        self.assertEqual((status, answer["result"]), (1, "refused"), answer)
+        self.assertIn("in no class", answer["reasons"][0])
+        self.assertEqual(self.remote_ref("refs/heads/unclassified"), self.c0)
+        self.assertEqual(self.token_requests(), [])
+        self.assertEqual(self.refusals(), {"a": {"bump": 1}})
 
     def test_another_tasks_rules_are_not_for_borrowing(self):
         """bump runs in its own unit; its request naming `other`, whose paths

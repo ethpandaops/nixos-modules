@@ -9,15 +9,21 @@ is valid on the host) and passes them in, so test_rules.py checks every rule
 against real temporary repositories, without a remote or a Nix store.
 
 A policy is one task's entry of the pusher's configuration:
-  refs            ref patterns the task may update: an exact refs/heads/x,
-                  or a prefix ending in /*
-  paths           globs every changed path must match, for the default
-                  branch and proposals: * within a path segment, ** across
-                  segments, ? one character, anchored at the repository root
-  proposalPrefix  refs under it (such as refs/heads/update/) are proposals,
-                  which may be created, force-updated and deleted; or None
-  deployRefs      ref patterns of deploy branches, which only move to a
-                  commit already on the default branch that this host built
+  refs   the ref patterns the task may update (an exact refs/heads/x, or a
+         prefix ending in /*), each with its class, as the module worked it
+         out from the task's settings:
+           default   the default branch: fast-forwards, paths checked
+           proposal  under the proposal prefix: may be created,
+                     force-updated and deleted, paths checked
+           deploy    a branch hosts apply: fast-forwards only to a commit
+                     already on the default branch that this host built
+           state     a branch no host applies: fast-forwards, paths free
+         Every class but deploy keeps the flake.lock rule. A ref in none of
+         them, or matching patterns of two, is refused: nothing says what
+         it may take.
+  paths  globs every changed path must match, for the default branch and
+         proposals: * within a path segment, ** across segments, ? one
+         character, anchored at the repository root
 """
 
 from __future__ import annotations
@@ -138,24 +144,45 @@ def path_matches(path: str, patterns: list[str]) -> bool:
     return any(glob_regex(p).fullmatch(path) for p in patterns)
 
 
+CLASSES = ("default", "proposal", "deploy", "state")
+
+
+def ref_classes(ref: str, policy: dict) -> list:
+    """The classes of the task's refs patterns the ref matches."""
+    return sorted({str(c) for p, c in policy["refs"].items() if ref_matches(ref, p)})
+
+
+def ref_class(ref: str, policy: dict) -> str | None:
+    """The ref's class, or None when it has no single known one."""
+    classes = ref_classes(ref, policy)
+    return classes[0] if len(classes) == 1 and classes[0] in CLASSES else None
+
+
 def is_proposal(ref: str, policy: dict) -> bool:
-    prefix = policy.get("proposalPrefix")
-    return bool(prefix) and ref.startswith(prefix)
+    return ref_class(ref, policy) == "proposal"
 
 
 def is_deploy(ref: str, policy: dict) -> bool:
-    return any(ref_matches(ref, p) for p in policy.get("deployRefs", []))
+    return ref_class(ref, policy) == "deploy"
 
 
 # The rules, in the order check() applies them.
 
 
 def rule_ref(git: Git, update: Update, policy: dict) -> list[str]:
-    """1. The ref is a valid ref name and matches one of the task's refs."""
+    """1. The ref is a valid ref name, matches one of the task's refs, and
+    has one class, which decides the rest of the rules. The module refuses a
+    configuration that leaves a pattern in no class or in two; this refuses
+    one that reached the pusher anyway."""
     if not update.ref.startswith("refs/heads/") or not git.valid_ref_name(update.ref):
         return [f"{update.ref} isn't a valid branch ref"]
-    if not any(ref_matches(update.ref, p) for p in policy["refs"]):
+    classes = ref_classes(update.ref, policy)
+    if not classes:
         return [f"{update.ref} isn't one of the task's refs ({', '.join(policy['refs'])})"]
+    if len(classes) > 1:
+        return [f"{update.ref} is in more than one class ({' and '.join(classes)}), so no one set of rules applies"]
+    if classes[0] not in CLASSES:
+        return [f"{update.ref} is one of the task's refs but in no class ({', '.join(CLASSES)}), so no rules say what it may take"]
     return []
 
 
@@ -293,14 +320,19 @@ def check(
     problems = rule_ref(git, update, policy) or rule_unmoved(update, remote)
     if problems:
         return problems
+    cls = ref_class(update.ref, policy)
+    default_ref = f"refs/heads/{default_branch}"
+    if cls == "default" and update.ref != default_ref:
+        return [f"{update.ref} is classed as the default branch, which is {default_ref}"]
+    if cls != "default" and update.ref == default_ref:
+        return [f"{update.ref} is the default branch, but classed {cls}"]
     if not update.delete and not git.has_commit(update.new):
         return [f"{update.ref}: {update.new[:12]} is neither in the bundle nor on the remote"]
     problems = rule_history(git, update, policy)
     if update.delete or problems:
         return problems
-    default_ref = f"refs/heads/{default_branch}"
     default_tip = remote.get(default_ref)
-    if is_deploy(update.ref, policy):
+    if cls == "deploy":
         # Its commit is on the default branch already, where rules 5 and 6
         # (or a person) let it in.
         return rule_deploy(git, update, policy, default_tip, toplevel_valid)
@@ -308,6 +340,7 @@ def check(
     if base is None:
         return problems
     changed = git.changed(base, update.new)
-    if update.ref == default_ref or is_proposal(update.ref, policy):
+    # A state branch's content is the task's own: no host applies it.
+    if cls in ("default", "proposal"):
         problems += rule_paths(update, policy, changed)
     return problems + rule_locks(git, base, update.new, changed)

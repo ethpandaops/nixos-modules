@@ -16,13 +16,24 @@ import unittest
 import rules
 from rules import ZERO, Update
 
+# As the module writes it: each of the task's refs patterns with its class.
 POLICY = {
-    "refs": ["refs/heads/master", "refs/heads/update/*", "refs/heads/deploy/*", "refs/heads/state"],
+    "refs": {
+        "refs/heads/master": "default",
+        "refs/heads/update/*": "proposal",
+        "refs/heads/deploy/*": "deploy",
+        "refs/heads/state": "state",
+    },
     "paths": ["flake.lock", "keys/*.keys", "hosts/**/host.json"],
-    "proposalPrefix": "refs/heads/update/",
-    "deployRefs": ["refs/heads/deploy/*"],
 }
+
+
 TOPLEVEL = "/nix/store/" + "a" * 32 + "-nixos-system-host-26.11"
+
+
+def classed(changes):
+    """POLICY with patterns added or their classes changed (None: no class)."""
+    return dict(POLICY, refs={**POLICY["refs"], **changes})
 
 
 def lock(**nixpkgs_over):
@@ -152,8 +163,8 @@ class Rules(unittest.TestCase):
         rebuilt = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c1)
         self.assertFalse(self.git.is_ancestor(self.p0, rebuilt))
         self.allowed(Update("refs/heads/update/nixpkgs", self.p0, rebuilt))
-        no_prefix = dict(POLICY, proposalPrefix=None)
-        self.refused(Update("refs/heads/update/nixpkgs", self.p0, rebuilt), "not a fast-forward", no_prefix)
+        as_state = classed({"refs/heads/update/*": "state"})
+        self.refused(Update("refs/heads/update/nixpkgs", self.p0, rebuilt), "not a fast-forward", as_state)
 
     # 4. Deploy branches.
 
@@ -216,12 +227,45 @@ class Rules(unittest.TestCase):
         sneaky = self.commit({"README": "changed by the task\n"}, parent=rebuilt)
         self.refused(Update("refs/heads/update/nixpkgs", self.p0, sneaky), "README")
 
-    def test_paths_not_checked_on_other_refs(self):
-        """A branch that's neither the default nor a proposal only
-        fast-forwards; its content is the task's own."""
+    # State branches: on the list, unmoved, fast-forward only, flake.lock;
+    # any paths.
+
+    def test_state_ref_takes_any_paths(self):
         self.remote["refs/heads/state"] = self.c1
-        new = self.commit({"state.json": "{}\n"}, parent=self.c1)
+        new = self.commit({"state.json": "{}\n", "README": "changed\n", "keys/a.keys": None}, parent=self.c1)
         self.allowed(Update("refs/heads/state", self.c1, new))
+        self.refused(Update("refs/heads/master", self.c1, new), "changes paths outside the task's paths: README, state.json")
+
+    def test_state_ref_keeps_the_other_rules(self):
+        self.remote["refs/heads/state"] = self.c1
+        moved = self.commit({"flake.lock": text(lock(locked={"owner": "someone"}))}, parent=self.c1)
+        self.refused(Update("refs/heads/state", self.c1, moved), "flake.lock: nixpkgs.locked.owner changes")
+        side = self.commit({"state.json": "{}\n"}, parent=self.c0)
+        self.refused(Update("refs/heads/state", self.c1, side), "not a fast-forward")
+        self.refused(Update("refs/heads/state", self.c0, side), "moved: the remote has")
+        self.refused(Update("refs/heads/state", self.c1, ZERO, delete=True), "deleting is only allowed under the proposal prefix")
+
+    # A ref in no class, or in two, is refused whatever it holds.
+
+    def test_unclassified_ref(self):
+        new = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/master", self.c1, new), "is one of the task's refs but in no class", classed({"refs/heads/master": None}))
+        self.refused(Update("refs/heads/master", self.c1, new), "is one of the task's refs but in no class", classed({"refs/heads/master": "testing"}))
+        self.allowed(Update("refs/heads/master", self.c1, new))
+        self.remote["refs/heads/deploy/a"] = self.c1
+        self.refused(Update("refs/heads/deploy/a", self.c1, new, TOPLEVEL), "is one of the task's refs but in no class", classed({"refs/heads/deploy/*": None}))
+
+    def test_ref_in_two_classes(self):
+        self.remote["refs/heads/deploy/state"] = self.c1
+        new = self.commit({"state.json": "{}\n"}, parent=self.c1)
+        both = classed({"refs/heads/deploy/state": "state"})
+        self.refused(Update("refs/heads/deploy/state", self.c1, new, TOPLEVEL), "is in more than one class (deploy and state)", both)
+
+    def test_default_class_is_the_default_branch(self):
+        self.remote["refs/heads/state"] = self.c1
+        new = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/state", self.c1, new), "classed as the default branch", classed({"refs/heads/state": "default"}))
+        self.refused(Update("refs/heads/master", self.c1, new), "is the default branch, but classed state", classed({"refs/heads/master": "state"}))
 
     # 6. flake.lock.
 

@@ -530,10 +530,36 @@ in
             }).ethpandaops.updater.repositories
             null
         )).success;
+      # Repository a with its task's settings changed.
+      withTask = settings: {
+        a = a // {
+          tasks.bump = task // settings;
+        };
+      };
+      refusedTask =
+        message: settings:
+        refused "ethpandaops.updater.repositories.a.tasks.bump.${message}" (withTask settings);
       good = configWith {
         inherit a;
         b = repo "b";
       };
+      # Every class, a state branch among them.
+      classed = configWith (withTask {
+        refs = [
+          "refs/heads/master"
+          "refs/heads/update/*"
+          "refs/heads/deploy/*"
+          "refs/heads/rollout-state"
+          "refs/heads/deployed/*"
+        ];
+        proposalPrefix = "refs/heads/update/";
+        deployRefs = [ "refs/heads/deploy/*" ];
+        # deployed/ is no deploy branch: overlap is by whole prefix.
+        stateRefs = [
+          "refs/heads/rollout-state"
+          "refs/heads/deployed/*"
+        ];
+      });
       unit = good.systemd.services.updater-a-bump.serviceConfig;
       pusher = good.systemd.services."updater-pusher@".serviceConfig;
       socket = good.systemd.sockets.updater-pusher.socketConfig;
@@ -580,6 +606,66 @@ in
         "a proposal prefix without its slash is refused" = invalid {
           proposalPrefix = "refs/heads/update";
         };
+        "a ref in no class is refused" = refusedTask "refs: refs/heads/other is in no class" {
+          refs = [
+            "refs/heads/master"
+            "refs/heads/other"
+          ];
+        };
+        "a ref only partly in a class is refused" =
+          refusedTask "refs: refs/heads/env/* is only partly in one class (deploy)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              deployRefs = [ "refs/heads/env/live" ];
+            };
+        "a ref that's deploy and state is refused" =
+          refusedTask "refs: refs/heads/env/* is in more than one class (deploy and state)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              deployRefs = [ "refs/heads/env/*" ];
+              stateRefs = [ "refs/heads/env/state" ];
+            };
+        "a ref that's the default branch and state is refused" =
+          refusedTask "refs: refs/heads/master is in more than one class (default and state)"
+            { stateRefs = [ "refs/heads/master" ]; };
+        "a ref that's a proposal and deploy is refused" =
+          refusedTask "refs: refs/heads/env/* is in more than one class (deploy and proposal)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              proposalPrefix = "refs/heads/env/";
+              deployRefs = [ "refs/heads/env/live" ];
+            };
+        "a state ref over the deploy branches is refused" =
+          refusedTask "stateRefs: refs/heads/deploy/* could hold refs/heads/deploy/*,"
+            {
+              refs = [ "refs/heads/deploy/*" ];
+              stateRefs = [ "refs/heads/deploy/*" ];
+            };
+        "a state ref that's the deploy branch is refused" =
+          refusedTask "stateRefs: refs/heads/deploy could hold refs/heads/deploy,"
+            {
+              refs = [ "refs/heads/deploy" ];
+              stateRefs = [ "refs/heads/deploy" ];
+            };
+        "a state ref that's a testing branch is refused" =
+          refusedTask "stateRefs: refs/heads/testing-a could hold refs/heads/testing-*,"
+            {
+              refs = [ "refs/heads/testing-a" ];
+              stateRefs = [ "refs/heads/testing-a" ];
+            };
+        "a proposal prefix over the deploy branches is refused" =
+          refusedTask "proposalPrefix: refs/heads/deploy/ could hold refs/heads/deploy/*,"
+            {
+              refs = [ "refs/heads/deploy/*" ];
+              proposalPrefix = "refs/heads/deploy/";
+            };
+        "a proposal prefix over testing branches is refused" =
+          refusedTask "proposalPrefix: refs/heads/testing-update/ could hold refs/heads/testing-*,"
+            {
+              refs = [ "refs/heads/testing-update/*" ];
+              proposalPrefix = "refs/heads/testing-update/";
+            };
+        "every class, a state branch among them, passes" = lib.all (x: x.assertion) classed.assertions;
         "a valid configuration passes" = lib.all (x: x.assertion) good.assertions;
         "a task runs as its repository's user" = unit.User == "updater-a";
         "a task has no credential" = !(unit ? LoadCredential);
@@ -613,7 +699,12 @@ in
     in
     pkgs.runCommand "updater-config"
       {
+        nativeBuildInputs = [ pkgs.jq ];
         failed = lib.concatStringsSep "; " failed;
+        # The pusher's configuration, the last argument of its ExecStart.
+        policy = lib.last (
+          lib.splitString " " classed.systemd.services."updater-pusher@".serviceConfig.ExecStart
+        );
         # Builds the scripts behind them, which shellchecks them.
         scripts = [
           unit.ExecStart
@@ -628,7 +719,20 @@ in
           echo "updater-config failed: $failed"
           exit 1
         fi
-        echo "${toString (lib.length (lib.attrNames results))} checks"
+        # The pusher gets each pattern's class, not the settings to work it
+        # out from again.
+        jq -e '.repositories.a.tasks.bump | .refs == {
+          "refs/heads/master": "default",
+          "refs/heads/update/*": "proposal",
+          "refs/heads/deploy/*": "deploy",
+          "refs/heads/rollout-state": "state",
+          "refs/heads/deployed/*": "state"
+        } and (has("proposalPrefix") or has("deployRefs") or has("stateRefs") | not)' "$policy" || {
+          echo "updater-config failed: the pusher's policy isn't each pattern with its class:"
+          jq .repositories.a.tasks.bump "$policy"
+          exit 1
+        }
+        echo "${toString (lib.length (lib.attrNames results) + 1)} checks"
         touch $out
       '';
 

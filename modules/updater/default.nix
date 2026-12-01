@@ -14,8 +14,12 @@
 #     may open. It's the only process with the keys: the caller's uid says
 #     which repository a request may concern and its unit which task, and
 #     every update must pass that task's rules (updater/rules.py) before it
-#     pushes with a token for that repository alone. A repository whose
-#     apply is false only says what it would push.
+#     pushes with a token for that repository alone. Which rules apply
+#     depends on the ref's class (the default branch, a proposal, a deploy
+#     branch or a state branch), which this module works out for each of a
+#     task's refs, refusing a configuration that leaves one in no class or
+#     in two. A repository whose apply is false only says what it would
+#     push.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
 #     outcome, and the pusher's turns the refusals it counted into
@@ -120,12 +124,10 @@ let
         remote = remoteOf r;
         tasks = lib.mapAttrs (task: t: {
           unit = "${unitOf name task}.service";
-          inherit (t)
-            refs
-            paths
-            proposalPrefix
-            deployRefs
-            ;
+          # Each pattern with its class, as worked out here, so the pusher
+          # applies exactly the rules this module checked the settings for.
+          refs = lib.mapAttrs (_: c: c.class) (classify r t);
+          inherit (t) paths;
         }) r.tasks;
       }) repos;
     }
@@ -138,6 +140,119 @@ let
 
   # An exact branch, or a prefix ending in /*.
   refPattern = lib.types.strMatching "refs/heads/([^*]*[^*/]|([^*]+/)?[*])";
+
+  # Ref patterns as sets of refs. A pattern ending in * is a prefix, matching
+  # every longer ref that starts with what comes before the *; any other is
+  # one exact ref. Two patterns overlap when some ref matches both: two exact
+  # refs when they're equal; an exact ref and a prefix when the ref starts
+  # with the prefix and is longer; two prefixes when one starts with the
+  # other, since the longer prefix followed by any name matches both. A
+  # pattern is inside another when every ref it matches, the other matches
+  # too: an exact ref when the two overlap, a prefix when the other is a
+  # prefix its own starts with.
+  parsePattern = p: {
+    exact = !lib.hasSuffix "*" p;
+    prefix = lib.removeSuffix "*" p;
+  };
+  overlaps =
+    a: b:
+    let
+      x = parsePattern a;
+      y = parsePattern b;
+    in
+    if x.exact && y.exact then
+      a == b
+    else if x.exact then
+      lib.hasPrefix y.prefix a && a != y.prefix
+    else if y.exact then
+      lib.hasPrefix x.prefix b && b != x.prefix
+    else
+      lib.hasPrefix x.prefix y.prefix || lib.hasPrefix y.prefix x.prefix;
+  inside =
+    a: b:
+    let
+      x = parsePattern a;
+      y = parsePattern b;
+    in
+    if x.exact then overlaps a b else !y.exact && lib.hasPrefix y.prefix x.prefix;
+
+  # The branches hosts apply by default (../deploy/branches.nix): the deploy
+  # module's deploy, lib.mkFleet's deploy/<host> and the testing-<host> comin
+  # applies with `test`. No state branch or proposal may be one.
+  hostBranches =
+    let
+      b = import ../deploy/branches.nix;
+    in
+    map (n: "refs/heads/${n}") [
+      b.branch
+      (b.fleetBranch "*")
+      (b.testingBranch "*")
+    ];
+  hostBranchList = lib.concatStringsSep ", " hostBranches;
+  hostBranchesIn = p: lib.filter (overlaps p) hostBranches;
+
+  # A task's ref classes, each a list of patterns. A ref's class decides
+  # which of the pusher's rules its updates get (updater/rules.py).
+  classesOf = r: t: {
+    default = [ "refs/heads/${r.defaultBranch}" ];
+    proposal = lib.optional (t.proposalPrefix != null) "${t.proposalPrefix}*";
+    deploy = t.deployRefs;
+    state = t.stateRefs;
+  };
+  # Each of a task's refs patterns with the one class that holds all of it
+  # and that no other class overlaps; otherwise class is null and why says
+  # what's wrong.
+  classify =
+    r: t:
+    let
+      classes = classesOf r t;
+      names = lib.attrNames classes;
+    in
+    lib.genAttrs t.refs (
+      ref:
+      let
+        overlapped = lib.filter (c: lib.any (overlaps ref) classes.${c}) names;
+        holding = lib.filter (c: lib.any (inside ref) classes.${c}) names;
+      in
+      if lib.length overlapped == 1 && holding == overlapped then
+        {
+          class = lib.head overlapped;
+          why = null;
+        }
+      else
+        {
+          class = null;
+          why =
+            if overlapped == [ ] then
+              "in no class"
+            else if lib.length overlapped > 1 then
+              "in more than one class (${lib.concatStringsSep " and " overlapped})"
+            else
+              "only partly in one class (${lib.head overlapped})";
+        }
+    );
+
+  # A task's refs each in one class, and no state branch or proposal that
+  # could be a branch hosts apply: such a branch would take any content (a
+  # state branch's paths are free) or be rewritten (a proposal's history is).
+  taskAssertions =
+    name: r: task: t:
+    let
+      at = "ethpandaops.updater.repositories.${name}.tasks.${task}";
+      # what: the option; value: as set; p: the refs it holds, as a pattern.
+      hostBranch = what: value: p: {
+        assertion = hostBranchesIn p == [ ];
+        message = "${at}.${what}: ${value} could hold ${lib.concatStringsSep " or " (hostBranchesIn p)}, which hosts apply by default. A branch a host applies belongs in deployRefs.";
+      };
+    in
+    lib.mapAttrsToList (ref: c: {
+      assertion = c.class != null;
+      message = "${at}.refs: ${ref} is ${c.why}. Each pattern is exactly one of the default branch (refs/heads/${r.defaultBranch}), under proposalPrefix, matched by deployRefs or matched by stateRefs: its class decides the rules its updates get.";
+    }) (classify r t)
+    ++ map (p: hostBranch "stateRefs" p p) t.stateRefs
+    ++ lib.optional (t.proposalPrefix != null) (
+      hostBranch "proposalPrefix" t.proposalPrefix "${t.proposalPrefix}*"
+    );
 
   # Sandboxing every decider and the pusher share.
   sandbox = {
@@ -192,7 +307,7 @@ let
           "refs/heads/master"
           "refs/heads/update/*"
         ];
-        description = "The refs the task may update: an exact refs/heads/<branch>, or a prefix ending in /*.";
+        description = "The refs the task may update: an exact refs/heads/<branch>, or a prefix ending in /*. Each pattern is exactly one class, which decides the rules its updates get: the default branch, a proposal (under proposalPrefix), a deploy branch (deployRefs) or a state branch (stateRefs). Evaluation fails for a pattern in no class, only partly in one, or in two.";
       };
       paths = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -207,13 +322,19 @@ let
         type = lib.types.nullOr (lib.types.strMatching "refs/heads/.+/");
         default = null;
         example = "refs/heads/update/";
-        description = "Refs under this prefix are proposals: the task may create, force-update and delete them. Every other ref only fast-forwards.";
+        description = "Refs under this prefix are proposals: the task may create, force-update and delete them, and their changes must stay within paths. Every other ref only fast-forwards. Evaluation fails for a prefix that could hold a branch hosts apply by default (${hostBranchList}).";
       };
       deployRefs = lib.mkOption {
         type = lib.types.listOf refPattern;
         default = [ ];
         example = [ "refs/heads/deploy/*" ];
-        description = "Deploy branches among the refs: each moves only to a commit already on the default branch, and only with the system the host built from it (`updater-push --toplevel`).";
+        description = "Deploy branches: each moves only to a commit already on the default branch, and only with the system the host built from it (`updater-push --toplevel`). Every branch a host applies belongs here.";
+      };
+      stateRefs = lib.mkOption {
+        type = lib.types.listOf refPattern;
+        default = [ ];
+        example = [ "refs/heads/rollout-state" ];
+        description = "Branches no host ever applies, such as a rollout's state branch: each only fast-forwards and keeps the flake.lock rule, but may change any path. Evaluation fails for one that could hold a branch hosts apply by default (${hostBranchList}); a host's branch named otherwise can't be seen from here, so it's on you to keep it out. A branch a host applies belongs in deployRefs.";
       };
       memoryMax = lib.mkOption {
         type = lib.types.str;
@@ -349,6 +470,7 @@ in
             assertion = builtins.match "[a-z0-9][a-z0-9-]*" task != null;
             message = "ethpandaops.updater.repositories.${name}.tasks.\"${task}\": a task's name is lowercase letters, digits and -.";
           }) r.tasks
+          ++ lib.concatLists (lib.mapAttrsToList (task: t: taskAssertions name r task t) r.tasks)
         ) repos
       )
       ++ [
