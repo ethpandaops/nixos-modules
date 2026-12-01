@@ -490,14 +490,16 @@ def newer_target(candidate: str | None, state: dict, urgent_range: bool) -> bool
     return urgent_range
 
 
-def promote_target(prev_state: dict, state: dict, plan: dict, now: int) -> str | None:
+def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str = "") -> str | None:
     """A later environment's eligible commit: the newest one the environment
     before it converged on for which every commit staged since this
     environment last converged has finished its promote soak, and has a
     person's approval when it changes this environment more than the one
-    before saw."""
+    before saw. An environment in approveEvery takes only a commit a person
+    approved: the newest such one, which brings the commits before it."""
     staged = prev_state.get("staged", [])
     done = {state.get("convergedTarget")} | set(state.get("abandoned", []))
+    every = env in plan["approveEvery"]
     start = 0
     for i, entry in enumerate(staged):
         if entry["commit"] in done:
@@ -507,9 +509,11 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int) -> str |
         soak = plan["urgent"]["promote"] if entry.get("urgent") else plan["promote"][entry["class"]]
         if now < entry["at"] + 60 * soak:
             break
-        if entry.get("needsApproval") and entry["commit"] not in state.get("approved", []):
+        approved = entry["commit"] in state.get("approved", [])
+        if entry.get("needsApproval") and not approved:
             break
-        eligible = entry["commit"]
+        if approved or not every:
+            eligible = entry["commit"]
     return eligible
 
 
@@ -518,7 +522,8 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int) -> str |
 
 @dataclass
 class Action:
-    # need, advance, push, skip, defer, settle, converge, halt, wait or done
+    # need, advance, push, skip, defer, settle, converge, halt, wait, done, or
+    # fail (nothing can be decided: the run moves nothing and fails)
     kind: str
     host: str | None = None
     reason: str = ""
@@ -539,6 +544,7 @@ class Snapshot:
     testing: list[str] = field(default_factory=list)  # comin testing branches on the remote
     urgent: bool = False  # every commit in this roll's range is urgent, with evidence
     lane: set[str] = field(default_factory=set)  # hosts on a bad commit, moved first
+    unreachable: bool = False  # the cluster's API didn't answer: nodes and cluster are empty
     # Filled on demand by promote.py (Action need):
     classes: dict[str, str] = field(default_factory=dict)  # host -> class, from what it runs
     mixed: dict[str, list[str]] = field(default_factory=dict)
@@ -571,6 +577,21 @@ def plan_step(s: Snapshot) -> Action:
         hs = hosts_state.get(host, {})
         if hs.get("target") == target and hs.get("intent") and s.refs.get(host) != target:
             return Action("push", host, "recorded move not on its branch yet")
+
+    # The cluster's API doesn't answer, as while a single server reboots: a
+    # host in flight isn't back yet. It keeps the state it was last seen in,
+    # on that state's clock, as a host whose Node stops changing does, and
+    # halts once that budget is spent. Nothing else can be decided.
+    if s.unreachable:
+        for host in migrated:
+            hs = moved(s, host)
+            if hs and s.refs.get(host) == target and not hs.get("settledAt"):
+                state = hs.get("state") or "deploy"
+                since = hs.get("stateSince") or hs["advancedAt"]
+                if s.now - since >= 60 * budget_minutes(plan, host, state):
+                    return Action("halt", host, f"past its {state} budget: the cluster API doesn't answer", {"state": state})
+                return Action("wait", host, f"{state}: the cluster API doesn't answer", {"state": state, "stateSince": since})
+        return Action("fail", reason="the cluster API doesn't answer and no host is in flight, so nothing moves")
 
     # Every host moved in this roll stays watched until the environment converges.
     in_flight = []

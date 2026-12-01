@@ -30,11 +30,13 @@ ref = next(a for a in args if "#" in a)
 attr = ref.split("#", 1)[1]
 m = re.search(r"\?rev=([0-9a-f]+)", ref)
 rev = m.group(1) if m else "HEAD"
+names = re.findall(r'"([^"]+)"', args[args.index("--apply") + 1]) if "--apply" in args else []
+with open(f"{fake}/nix-calls", "a") as log:
+    log.write(json.dumps({"attr": attr, "names": names}) + "\n")
 if attr == "rolloutPlan":
     print(open(f"{fake}/plan.json").read())
     sys.exit(0)
 fps = json.load(open(f"{fake}/fingerprints.json"))
-names = re.findall(r'"([^"]+)"', args[args.index("--apply") + 1])
 if rev not in fps or any(n not in fps[rev] for n in names):
     print(f"error: attribute missing at {rev}", file=sys.stderr)
     sys.exit(1)
@@ -42,6 +44,12 @@ print(json.dumps({n: fps[rev][n] for n in names}))
 """
 
 KUBECTL = r"""import json, os, sys
+if os.path.exists(os.environ["FAKE"] + "/kubectl-down"):
+    print("The connection to the server 198.51.100.7:6443 was refused - did you specify the right host or port?", file=sys.stderr)
+    sys.exit(1)
+if os.path.exists(os.environ["FAKE"] + "/kubectl-garbage"):
+    print("<html>not the API</html>")
+    sys.exit(0)
 kind = sys.argv[sys.argv.index("get") + 1]
 print(json.dumps({"items": json.load(open(os.environ["FAKE"] + "/cluster.json")).get(kind, [])}))
 """
@@ -118,7 +126,7 @@ class Fleet(unittest.TestCase):
                 "GIT_CONFIG_NOSYSTEM": "1",
             }
         )
-        for var in ("ROLLOUT_DISCORD_WEBHOOK", "GITHUB_RUN_ID", "GITHUB_SERVER_URL"):
+        for var in ("ROLLOUT_DISCORD_WEBHOOK", "ROLLOUT_RUN_URL", "GITHUB_RUN_ID", "GITHUB_SERVER_URL"):
             os.environ.pop(var, None)
         for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
             os.environ[var] = "Test"
@@ -225,9 +233,20 @@ class Fleet(unittest.TestCase):
             "canaryExtra": {"switch": 30, "reboot": 240, "kernel-series": 1440, "release": 1440},
             "promote": {"switch": 60, "reboot": 360, "kernel-series": 1440, "release": 1440},
             "urgent": {"soak": 10, "promote": 60},
-            "budgets": {"deploy": 20, "lock": 125, "drain": 20, "boot": 20, "readyMargin": 5, "regression": 30, "watchGrace": 10, "waitNotice": 120},
+            "budgets": {
+                "deploy": 20,
+                "lock": 125,
+                "drain": 20,
+                "boot": 20,
+                "readyMargin": 5,
+                "regression": 30,
+                "watchGrace": 10,
+                "waitNotice": 120,
+                "repost": 240,
+            },
             "windows": {},
             "alarms": [],
+            "approveEvery": [],
             "sourceBranch": "master",
             "stateBranch": "rollout-state",
             "holdFile": "rollout/hold",
@@ -239,17 +258,42 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10):
         args = argparse.Namespace(
-            env=env, apply=apply, action=action, commit=commit, context=None, repo=str(self.work), remote="origin", plan="rolloutPlan", max_steps=60
+            env=env,
+            apply=apply,
+            action=action,
+            commit=commit,
+            context=None,
+            repo=str(self.work),
+            remote="origin",
+            plan="rolloutPlan",
+            max_steps=60,
+            eval_batch=eval_batch,
         )
         return promote.Promoter(args)
 
     def run_env(self, env, **kw):
+        """A run's exit code, and its log and errors."""
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = self.promoter(env, **kw).step()
         return code, out.getvalue()
+
+    def nix_calls(self):
+        """Each `nix eval` so far: the attribute, and the hosts it evaluated."""
+        path = self.fake / "nix-calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def in_flight(self, state, minutes):
+        """s1 moved to c1 three hours ago and was last seen in `state`, since
+        `minutes` ago."""
+        now = int(time.time())
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/s1")
+        hs = {"target": self.c1, "class": "reboot", "intent": True, "advancedAt": now - 3 * 3600, "counts": 0, "bootId": "boot-1"}
+        hs.update({"state": state, "stateSince": now - minutes * 60})
+        self.put_state("staging", {"target": self.c1, "startedAt": now - 3 * 3600, "baseline": {}, "hosts": {"s1": hs}})
+        return hs
 
     def remote_ref(self, ref):
         return self.sh("git", "--git-dir", str(self.remote), "rev-parse", "--verify", "--quiet", ref, check=False)
@@ -261,6 +305,7 @@ class Fleet(unittest.TestCase):
     def put_state(self, env, state):
         repo = promote.Repo(str(self.work), "origin")
         repo.fetch()
+        repo.read_state("rollout-state", env)
         repo.write_state("rollout-state", env, state, "test")
 
 
@@ -393,19 +438,54 @@ class Promote(Fleet):
         _, out = self.run_env("staging", apply=False)
         self.assertIn("nothing to roll", out)
 
+    def other_run(self, env, state):
+        """Another run, in its own clone, writes the environment's state."""
+        other = self.dir / f"other-{env}"
+        self.sh("git", "clone", "-q", str(self.remote), str(other), cwd=self.dir)
+        theirs = promote.Repo(str(other), "origin")
+        theirs.fetch()
+        theirs.read_state("rollout-state", env)
+        theirs.write_state("rollout-state", env, state, f"{env}: test")
+
     def test_a_state_push_another_environment_beat_is_retried_on_top_of_it(self):
         self.put_state("production", {"target": OLD_STATE})
         repo = promote.Repo(str(self.work), "origin")
         repo.fetch()
-        # Another environment's run, in its own clone, pushes after this one fetched.
-        other = self.dir / "other"
-        self.sh("git", "clone", "-q", str(self.remote), str(other), cwd=self.dir)
-        theirs = promote.Repo(str(other), "origin")
-        theirs.fetch()
-        theirs.write_state("rollout-state", "production", {"target": self.c0}, "production: test")
+        repo.read_state("rollout-state", "staging")
+        # Another environment's run pushes after this one fetched.
+        self.other_run("production", {"target": self.c0})
         repo.write_state("rollout-state", "staging", {"target": self.c1}, "staging: test")
         self.assertEqual(self.state("staging"), {"target": self.c1})
         self.assertEqual(self.state("production"), {"target": self.c0})
+
+    def test_a_state_write_stops_when_another_run_of_its_environment_wrote_since_it_read(self):
+        self.put_state("staging", {"target": OLD_STATE})
+        repo = promote.Repo(str(self.work), "origin")
+        repo.fetch()
+        repo.read_state("rollout-state", "staging")
+        # A person's run of the same environment, by hand, writes after this one read.
+        self.other_run("staging", {"target": self.c0, "halted": {"reason": "x"}})
+        # What counts is what this run read, even once it fetched the other's write.
+        repo.fetch()
+        with self.assertRaisesRegex(RuntimeError, "staging.json on rollout-state changed since this run read it"):
+            repo.write_state("rollout-state", "staging", {"target": self.c1}, "staging: test")
+        self.assertEqual(self.state("staging"), {"target": self.c0, "halted": {"reason": "x"}})
+        # Its own write is what it expects to find next.
+        repo = promote.Repo(str(self.work), "origin")
+        repo.fetch()
+        repo.read_state("rollout-state", "staging")
+        repo.write_state("rollout-state", "staging", {"target": self.c1}, "staging: test")
+        repo.write_state("rollout-state", "staging", {"target": self.c1, "hosts": {}}, "staging: test")
+        self.assertEqual(self.state("staging"), {"target": self.c1, "hosts": {}})
+
+    def test_a_run_stops_without_pushing_when_another_run_of_its_environment_wrote_its_state(self):
+        p = self.promoter("staging")
+        halted = {"target": self.c1, "hosts": {}, "halted": {"reason": "x", "host": "s1", "at": 1, "postedAt": int(time.time())}}
+        self.other_run("staging", halted)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "another run of staging wrote it"):
+            p.step()
+        self.assertEqual(self.state("staging"), halted)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
     def converge(self, plan=None):
         if plan:
@@ -439,6 +519,102 @@ class Promote(Fleet):
         with contextlib.redirect_stdout(io.StringIO()):
             p.converge(self.c1, types.SimpleNamespace(urgent=False))
         self.assertNotIn("staged", p.state)
+
+    def test_hosts_in_the_plan_without_any_deploy_branch_fail_the_run(self):
+        # The wrong remote, the branches deleted, or a token that can't read them.
+        self.git("push", "-q", "origin", ":refs/heads/deploy/s1")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error::fleet staging: None of staging's installed hosts in the plan has its deploy branch on origin (deploy/s1)", out)
+        self.assertEqual(self.state("staging"), {})
+
+    def test_hosts_not_installed_yet_without_a_deploy_branch_move_nothing(self):
+        # A lib.mkFleet environment whose hosts all wait to be installed runs
+        # on the fleet's schedule once another environment has one.
+        self.git("push", "-q", "origin", ":refs/heads/deploy/s1")
+        self.plan["hosts"]["s1"]["installed"] = False
+        self.write("plan.json", self.plan)
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("::error::", out)
+        self.assertIn("no host of this environment runs NixOS yet", out)
+        self.assertEqual(self.remote_ref("deploy/s1"), "")
+
+    def test_an_environment_the_plan_lists_no_host_for_moves_nothing(self):
+        self.plan["environments"]["staging"]["waves"] = []
+        del self.plan["hosts"]["s1"]
+        self.write("plan.json", self.plan)
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("::error::", out)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def test_an_unreachable_cluster_api_is_a_wait_on_the_host_in_flight(self):
+        # 30 minutes into kured's lock, whose budget is 125, and past the
+        # deploy budget (20) since it moved.
+        hs = self.in_flight("lock", 30)
+        (self.fake / "kubectl-down").write_text("")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertIn("staging: wait s1 lock: the cluster API doesn't answer", out)
+        self.assertIn("The connection to the server 198.51.100.7:6443 was refused", out)
+        state = self.state("staging")
+        self.assertNotIn("halted", state)
+        self.assertEqual((state["hosts"]["s1"]["state"], state["hosts"]["s1"]["stateSince"]), ("lock", hs["stateSince"]))
+
+    def test_an_unreachable_cluster_api_halts_the_host_in_flight_past_its_budget(self):
+        # 30 minutes into a drain, whose budget is 20.
+        self.in_flight("drain", 30)
+        (self.fake / "kubectl-down").write_text("")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 1, out)
+        halted = self.state("staging")["halted"]
+        self.assertEqual((halted["host"], halted["state"]), ("s1", "drain"))
+        self.assertEqual(halted["reason"], "past its drain budget: the cluster API doesn't answer")
+
+    def test_an_unreachable_cluster_api_with_no_host_in_flight_fails_and_moves_nothing(self):
+        (self.fake / "kubectl-down").write_text("")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error::fleet staging: The cluster API doesn't answer and no host is in flight, so nothing moves", out)
+        self.assertEqual((self.state("staging"), self.remote_ref("deploy/s1")), ({}, self.c0))
+        # Nor with a target whose hosts all settled.
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/s1")
+        settled = {"target": self.c1, "hosts": {"s1": {"target": self.c1, "advancedAt": 1, "settledAt": 2, "class": "switch"}}}
+        self.put_state("staging", settled)
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error::fleet staging: The cluster API doesn't answer and no host is in flight", out)
+        self.assertEqual(self.state("staging"), settled)
+        # resume rebaselines on the cluster, so it stops as before.
+        with self.assertRaises(promote.Unreachable):
+            self.run_env("staging", action="resume")
+
+    def test_an_answer_that_does_not_parse_is_an_error_not_a_wait(self):
+        self.in_flight("lock", 30)
+        (self.fake / "kubectl-garbage").write_text("")
+        with self.assertRaises(ValueError):
+            self.run_env("staging")
+
+    def test_fingerprints_are_evaluated_a_batch_of_hosts_at_a_time(self):
+        fps = promote.Fingerprints(promote.Repo(str(self.work), "origin"), 2)
+        self.assertEqual(fps.get(self.c1, ["s1", "p1", "p2"]), self.fps[self.c1])
+        self.assertEqual([c["names"] for c in self.nix_calls()], [["s1", "p1"], ["p2"]])
+        self.assertEqual(fps.get(self.c1, ["p2", "s1"]), {h: self.fps[self.c1][h] for h in ("p2", "s1")})
+        self.assertEqual(len(self.nix_calls()), 2)
+
+    def test_with_approve_every_a_later_environment_takes_only_an_approved_commit(self):
+        self.plan["approveEvery"] = ["production"]
+        self.write("plan.json", self.plan)
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1})
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        self.assertIn("production: nothing to roll", out)
+        self.assertEqual(self.remote_ref("deploy/p1"), self.c0)
+        self.run_env("production", action="approve", commit=self.c1[:12])
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote_ref("deploy/p1"), self.c1)
 
 
 class Notify(Fleet):
@@ -478,8 +654,8 @@ class Notify(Fleet):
     def url(self, path):
         return f"http://127.0.0.1:{self.server.server_port}{path}"
 
-    def main(self, env):
-        argv = ["host-promote", "--env", env, "--repo", str(self.work), "--apply"]
+    def main(self, env, *extra, apply=True):
+        argv = ["host-promote", "--env", env, "--repo", str(self.work), *(["--apply"] if apply else []), *extra]
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.main()
@@ -561,6 +737,105 @@ class Notify(Fleet):
         self.assertNotIn("gone", err)
         self.assertEqual(self.state("staging")["hosts"]["s1"]["target"], self.c1)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
+
+    def test_an_apply_run_without_a_webhook_refuses_to_start(self):
+        for extra in ([], ["--action", "resume"], ["--action", "abandon"], ["--action", "approve", "--commit", self.c1]):
+            with self.subTest(extra=extra):
+                code, err = self.main("production", *extra)
+                self.assertEqual(code, 1)
+                self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK", err)
+                # Before it read anything: not even the plan.
+                self.assertEqual(self.nix_calls(), [])
+                self.assertEqual(self.state("production"), {})
+        # A dry run, and the gate, need none.
+        code, err = self.main("staging", apply=False)
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"(dry run) fleet staging: moved s1 to {self.c1[:12]}", self.log)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        with mock.patch.object(sys, "argv", ["host-promote", "gate", "pre", "--node", "n-p1"]), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(promote.main(), 0)
+
+    def test_an_unreachable_cluster_api_halts_and_posts_past_the_budget_of_the_host_in_flight(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.in_flight("drain", 30)
+        (self.fake / "kubectl-down").write_text("")
+        code, err = self.main("staging")
+        self.assertEqual(code, 1, err)
+        embed = self.posts[-1][1]["embeds"][0]
+        self.assertEqual((embed["title"], embed["color"]), ("staging halted: s1 needs a person", promote.COLORS["critical"]))
+        self.assertIn("Past its drain budget: the cluster API doesn't answer.", embed["description"])
+
+    def test_a_halt_posts_again_once_the_repost_interval_passed(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.main("staging")
+        self.set_cluster({"s1": self.c0, "p1": self.c0, "p2": self.c0}, s1={"rollbacks": 1})
+        self.assertEqual(self.main("staging")[0], 1)
+        halted = self.state("staging")["halted"]
+        self.assertEqual(halted["postedAt"], halted["at"])
+        posts = len(self.posts)
+        # Within the interval (240 minutes): no post.
+        self.assertEqual(self.main("staging")[0], 1)
+        self.assertEqual(len(self.posts), posts)
+        # Past it: posted again, and recorded.
+        state = self.state("staging")
+        state["halted"]["at"] -= 300 * 60
+        state["halted"]["postedAt"] -= 241 * 60
+        self.put_state("staging", state)
+        self.assertEqual(self.main("staging")[0], 1)
+        self.assertEqual(len(self.posts), posts + 1)
+        embed = self.posts[-1][1]["embeds"][0]
+        self.assertEqual((embed["title"], embed["color"]), ("staging still halted: s1 rolled back", promote.COLORS["critical"]))
+        self.assertTrue(embed["description"].startswith("Halted for 5 h. It rolled back"), embed["description"])
+        self.assertIn("`resume`", embed["description"])
+        self.assertGreaterEqual(self.state("staging")["halted"]["postedAt"], state["halted"]["postedAt"] + 241 * 60)
+        # And not on the next run.
+        self.main("staging")
+        self.assertEqual(len(self.posts), posts + 1)
+
+    def test_a_long_wait_posts_again_once_the_repost_interval_passed(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.commit("hold", {"rollout/hold": "\n"}, push=True)
+        now = int(time.time())
+        wait = {"key": ": rollout/hold exists on master", "since": now - 6 * 3600, "notified": True, "notifiedAt": now - 3600}
+        self.put_state("staging", {"target": self.c1, "hosts": {}, "wait": wait})
+        code, err = self.main("staging")
+        self.assertEqual((code, self.posts), (0, []), err)
+        wait["notifiedAt"] = now - 241 * 60
+        self.put_state("staging", {"target": self.c1, "hosts": {}, "wait": wait})
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([p[1]["embeds"][0]["title"] for p in self.posts], ["staging waiting for 6 h"])
+        self.assertGreaterEqual(self.state("staging")["wait"]["notifiedAt"], now)
+
+    def test_eval_batch_bounds_the_hosts_a_nix_eval_evaluates(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1})
+        code, err = self.main("production", "--eval-batch", "1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.remote_ref("deploy/p1"), self.c1)
+        names = [c["names"] for c in self.nix_calls() if c["attr"] == "nixosConfigurations"]
+        self.assertEqual(sorted(names), [["p1"], ["p1"], ["p2"], ["p2"]])
+
+    def test_a_run_url_from_the_caller_links_the_notices(self):
+        os.environ.update(
+            {"ROLLOUT_DISCORD_WEBHOOK": self.url("/api/webhooks/1/tok"), "GITHUB_RUN_ID": "7", "ROLLOUT_RUN_URL": "https://logs.example.org/runs/42"}
+        )
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fields(self.posts[0][1])["Run"], "[log](https://logs.example.org/runs/42)")
+
+    def test_with_approve_every_convergence_says_how_to_approve(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.plan["approveEvery"] = ["production"]
+        self.write("plan.json", self.plan)
+        self.main("staging")
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        embed = self.posts[-1][1]["embeds"][0]
+        self.assertEqual((embed["title"], embed["color"]), (f"staging converged on {self.c1[:12]}; production needs approval", promote.COLORS["warning"]))
+        self.assertIn(f"with action `approve` and commit `{self.c1[:12]}`", embed["description"])
+        self.assertNotIn("needsApproval", self.state("staging")["staged"][-1])
 
 
 class Urgency(Fleet):
