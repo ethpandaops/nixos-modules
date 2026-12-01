@@ -62,6 +62,25 @@ updater_read_token() {
   fi
 }
 
+# from_file <name>: when the variable is empty and <name>_FILE names a file,
+# the variable gets the file's content, unexported, so no command's
+# environment carries it: an updater task's secrets arrive as files
+# (nixosModules.updater's credentials, <name>_FILE in the credentials
+# directory), never in its environment. A file that can't be read fails.
+# Otherwise, as in GitHub Actions, nothing changes.
+from_file() {
+  local from_file_var="$1_FILE" from_file_value
+  if [ -n "${!1:-}" ] || [ -z "${!from_file_var:-}" ]; then
+    return 0
+  fi
+  if ! from_file_value=$(cat -- "${!from_file_var}"); then
+    echo "::error::$from_file_var names ${!from_file_var}, which can't be read"
+    return 1
+  fi
+  printf -v "$1" '%s' "$from_file_value"
+  export -n "${1?}"
+}
+
 # utc <format> [relative]: date -u, now or at the relative time from now
 # ("-24 hours"). Now is UPDATER_NOW (epoch seconds) when it's set: a run's
 # clock is one of its inputs, so it can be replayed later as it ran.

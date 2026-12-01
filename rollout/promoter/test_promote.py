@@ -10,6 +10,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -876,6 +877,650 @@ class Urgency(Fleet):
         self.fps[c3] = {h: fp(toplevel="t9") for h in STAGING + PROD}
         self.write("fingerprints.json", self.fps)
         self.assertEqual(self.urgent(c2, c3, restore=self.c1), "")
+
+
+# The promoter as an updater task, its request reader, and its git pushes in
+# GitHub Actions. More stubs: `updater-push` (the pusher's client: it checks
+# the request as the pusher does where it matters here, compare-and-swap,
+# no creating, a toplevel for a deploy branch, then pushes or answers
+# dry-run), `updater-read-token`, a `gh` that also lists the request
+# workflow's runs, `nix build`, and a git that logs its commands.
+
+# Made up; never in the promoter's environment, so a process has it only if
+# the promoter handed it over.
+READ_TOKEN = "read-token-for-the-tests"
+
+# Prepended to a stub: it must not see the read token.
+NO_TOKEN = r"""import os, sys
+if "GH_TOKEN" in os.environ:
+    with open(os.environ["FAKE"] + "/problems", "a") as f:
+        f.write(os.path.basename(sys.argv[0]) + " ran with GH_TOKEN\n")
+"""
+
+NIX_BUILD = r"""import json, os, re, sys
+if sys.argv[1:2] == ["build"]:
+    with open(os.environ["FAKE"] + "/nix-builds", "a") as log:
+        log.write(json.dumps(sys.argv[1:]) + "\n")
+    if os.path.exists(os.environ["FAKE"] + "/build-fails"):
+        print("error: builder for the system failed", file=sys.stderr)
+        sys.exit(1)
+    m = re.fullmatch(r"git\+file://.+\?rev=([0-9a-f]{40})#nixosConfigurations\.([^.]+)\.config\.system\.build\.toplevel", sys.argv[-1])
+    print(f"/nix/store/{'0' * 32}-nixos-system-{m.group(2)}-{m.group(1)[:12]}")
+    sys.exit(0)
+"""
+
+UPDATER_PUSH = r"""import json, os, subprocess, sys
+fake, args = os.environ["FAKE"], sys.argv[1:]
+with open(fake + "/updater-push-calls", "a") as log:
+    log.write(json.dumps({"args": args, "cwd": os.getcwd()}) + "\n")
+opt = lambda name: args[args.index(name) + 1] if name in args else None
+ref, old, new, toplevel = opt("--ref"), opt("--old"), opt("--new"), opt("--toplevel")
+git, remote, zero = os.environ["REAL_GIT"], os.environ["FAKE_REMOTE"], "0" * 40
+current = subprocess.run([git, "--git-dir", remote, "rev-parse", "--verify", "--quiet", ref], capture_output=True, text=True).stdout.strip() or zero
+reasons = []
+if opt("--task") != os.environ.get("UPDATER_TASK"):
+    reasons.append(f"a push for {opt('--task')} comes from another task's unit")
+if current != old:
+    reasons.append(f"{ref} moved: the remote has {current[:12]}, the request expected {old[:12]}")
+elif old == zero:
+    reasons.append(f"{ref}: creating is only allowed under the proposal prefix")
+if ref.startswith("refs/heads/deploy/") and not (toplevel or "").startswith("/nix/store/"):
+    reasons.append(f"{ref}: a deploy needs the toplevel this host built")
+refuse = fake + "/refuse"
+if os.path.exists(refuse) and ref.startswith(open(refuse).read().strip()):
+    reasons.append("refused by the test")
+if reasons:
+    print(json.dumps({"result": "refused", "reasons": reasons}))
+    sys.exit(1)
+update = {"ref": ref, "old": old, "new": new}
+if os.environ.get("UPDATER_APPLY") != "1":
+    print(json.dumps({"result": "dry-run", "updates": [update]}))
+    sys.exit(0)
+subprocess.run([git, "push", "-q", remote, f"{new}:{ref}"], check=True, capture_output=True)
+print(json.dumps({"result": "pushed", "updates": [update]}))
+"""
+
+UPDATER_READ_TOKEN = f"""import json, os
+with open(os.environ["FAKE"] + "/read-tokens", "a") as f:
+    f.write("token\\n")
+print(json.dumps({{"result": "ok", "token": "{READ_TOKEN}", "expires_at": "2099-01-01T00:00:00Z"}}))
+"""
+
+# gh: the check workflow's runs (passed.json), the request workflow's
+# (runs.json, newest first as GitHub lists them) and the default branch.
+# Each call is logged with the token it had.
+GH_TASK = r"""import json, os, re, sys
+fake, args = os.environ["FAKE"], sys.argv[1:]
+with open(fake + "/gh-calls", "a") as log:
+    log.write(json.dumps({"args": args, "token": os.environ.get("GH_TOKEN")}) + "\n")
+if os.path.exists(fake + "/git-log-on"):
+    with open(fake + "/calls", "a") as log:
+        log.write("gh " + " ".join(args) + "\n")
+path = args[1] if args[:1] == ["api"] and len(args) > 1 else ""
+if "/actions/workflows/check.yaml/runs?" in path:
+    m = re.search(r"head_sha=([0-9a-f]+)", path)
+    print(1 if m and m.group(1) in json.load(open(fake + "/passed.json")) else 0)
+elif re.search(r"/actions/workflows/[^/]+/runs\?", path):
+    runs = json.load(open(fake + "/runs.json")) if os.path.exists(fake + "/runs.json") else []
+    page = int(re.search(r"[?&]page=([0-9]+)", path).group(1))
+    print(json.dumps({"total_count": len(runs), "workflow_runs": runs if page == 1 else []}))
+elif re.fullmatch(r"repos/[^/]+/[^/]+", path) and args[2:] == ["--jq", ".default_branch"]:
+    print("master")
+else:
+    print("gh stub: no answer for " + " ".join(args), file=sys.stderr)
+    sys.exit(1)
+"""
+
+
+class Stubbed(Fleet):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.dir / "bin"
+        real_git = shutil.which("git")
+        for name, text in (
+            ("nix", NO_TOKEN + NIX_BUILD + NIX),
+            ("kubectl", NO_TOKEN + KUBECTL),
+            ("gh", GH_TASK),
+            ("updater-push", NO_TOKEN + UPDATER_PUSH),
+            ("updater-read-token", UPDATER_READ_TOKEN),
+        ):
+            (self.bin / name).write_text(f"#!{sys.executable}\n{text}")
+            (self.bin / name).chmod(0o755)
+        # Every git command, while $FAKE/git-log-on exists.
+        (self.bin / "git").write_text(
+            f'#!{shutil.which("sh")}\nif [ -e "$FAKE/git-log-on" ]; then printf "git %s\\n" "$*" >>"$FAKE/calls"; fi\nexec {real_git} "$@"\n'
+        )
+        (self.bin / "git").chmod(0o755)
+        os.environ.update({"REAL_GIT": real_git, "FAKE_REMOTE": str(self.remote)})
+        for var in ("UPDATER_TASK", "UPDATER_APPLY", "UPDATER_DEFAULT_BRANCH", "GH_REPO", "GH_TOKEN", "UPDATER_GIT_URL", "ROLLOUT_DISCORD_WEBHOOK_FILE"):
+            os.environ.pop(var, None)
+        promote.NOTIFY_FAILED.clear()
+        self.runs = []
+
+    def logged(self, fn, *args, **kw):
+        """fn's result, its git and gh commands logged to $FAKE/calls."""
+        (self.fake / "git-log-on").write_text("")
+        try:
+            return fn(*args, **kw)
+        finally:
+            (self.fake / "git-log-on").unlink()
+
+    def remote_calls(self):
+        """The logged git commands that reach a remote, without -C and -c,
+        and every logged gh command, in order."""
+        path = self.fake / "calls"
+        calls = []
+        for line in path.read_text().splitlines() if path.exists() else []:
+            words = line.split(" ")
+            if words[0] == "git":
+                words = words[1:]
+                while words[:1] in (["-C"], ["-c"]):
+                    words = words[2:]
+                if words[0] not in ("fetch", "push", "pull", "ls-remote", "clone", "remote"):
+                    continue
+                words = ["git"] + words
+            calls.append(" ".join(words))
+        return calls
+
+    def jsonl(self, name):
+        path = self.fake / name
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def pushes(self):
+        """updater-push's arguments, one list per call."""
+        return [c["args"] for c in self.jsonl("updater-push-calls")]
+
+    def problems(self):
+        path = self.fake / "problems"
+        return path.read_text() if path.exists() else ""
+
+    def other_run(self, env, state):
+        """Another run, in its own clone, writes the environment's state."""
+        other = self.dir / f"other-{env}"
+        shutil.rmtree(other, ignore_errors=True)
+        self.sh("git", "clone", "-q", str(self.remote), str(other), cwd=self.dir)
+        theirs = promote.Repo(str(other), "origin")
+        theirs.fetch()
+        theirs.read_state("rollout-state", env)
+        theirs.write_state("rollout-state", env, state, f"{env}: test")
+
+    def webhook(self):
+        """A webhook that takes every post; its posts' bodies in self.posts."""
+        self.posts = []
+        posts = self.posts
+
+        class Webhook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Webhook)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/api/webhooks/1/tok"
+
+    def titles(self):
+        return [p["embeds"][0]["title"] for p in self.posts]
+
+    def fields(self, post):
+        return {f["name"]: f["value"] for f in post["embeds"][0]["fields"]}
+
+    def dispatch(self, run_id, title, actor="alice", triggering=None, branch="master", event="workflow_dispatch", path=None, hours=1):
+        """A run of the request workflow, as GitHub lists it."""
+        created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - hours * 3600))
+        self.runs.insert(
+            0,
+            {
+                "id": run_id,
+                "name": "request",
+                "display_title": title,
+                "event": event,
+                "head_branch": branch,
+                "path": path or ".github/workflows/request.yaml",
+                "actor": {"login": actor},
+                "triggering_actor": {"login": triggering or actor},
+                "created_at": created,
+                "html_url": f"https://github.com/example/fleet/actions/runs/{run_id}",
+            },
+        )
+        self.write("runs.json", sorted(self.runs, key=lambda r: r["created_at"], reverse=True))
+
+    def main(self, *argv):
+        """host-promote with these arguments: its exit code, and its log
+        and errors (self.log, self.err)."""
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", ["host-promote", *argv]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = promote.main()
+        self.log, self.err = out.getvalue(), err.getvalue()
+        return code
+
+
+class Task(Stubbed):
+    """The promoter as an updater task: it fetches nothing, gh reads with the
+    pusher's token in gh's environment alone, and every write goes through
+    updater-push, from what the run read."""
+
+    def setUp(self):
+        super().setUp()
+        # The state branch, which the updater can't create.
+        tree = subprocess.run(["git", "mktree"], input="", cwd=self.work, capture_output=True, text=True, check=True).stdout.strip()
+        start = self.git("commit-tree", tree, "-m", "rollout-state")
+        self.git("push", "-q", "origin", f"{start}:refs/heads/rollout-state")
+        os.environ.pop("GITHUB_REPOSITORY")
+        os.environ.update(
+            {
+                "UPDATER_TASK": "promote",
+                "UPDATER_APPLY": "1",
+                "UPDATER_DEFAULT_BRANCH": "master",
+                "GH_REPO": "example/fleet-a",
+                "UPDATER_GIT_URL": "https://github.com",
+            }
+        )
+        promote.READ_TOKEN.clear()
+        self.task = self.dir / "task"
+        self.fetch()
+
+    def fetch(self):
+        """The checkout as updater-run leaves it: every branch fetched as
+        origin/*, master's tip checked out, and an origin the task can't
+        reach."""
+        shutil.rmtree(self.task, ignore_errors=True)
+        self.sh("git", "init", "-q", str(self.task), cwd=self.dir)
+        self.sh("git", "remote", "add", "origin", str(self.dir / "no-credential.git"), cwd=self.task)
+        self.sh("git", "fetch", "-q", str(self.remote), "+refs/heads/*:refs/remotes/origin/*", cwd=self.task)
+        self.sh("git", "checkout", "-q", "--detach", "refs/remotes/origin/master", cwd=self.task)
+
+    def tracking(self, branch):
+        return self.sh("git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", cwd=self.task, check=False)
+
+    def run_task(self, env, apply=True, action="run", commit=None):
+        """A run in the task's checkout: its exit code; its log in self.out
+        (also when it raises)."""
+        args = argparse.Namespace(
+            env=env,
+            apply=apply,
+            action=action,
+            commit=commit,
+            context=None,
+            repo=str(self.task),
+            remote="origin",
+            plan="rolloutPlan",
+            max_steps=60,
+            eval_batch=10,
+        )
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return self.logged(lambda: promote.Promoter(args).step())
+        finally:
+            self.out = out.getvalue()
+
+    def toplevel(self, host, rev):
+        return f"/nix/store/{'0' * 32}-nixos-system-{host}-{rev[:12]}"
+
+    def test_a_move_goes_through_the_pusher_from_what_the_run_read_without_a_fetch_or_push_of_its_own(self):
+        start = self.remote_ref("rollout-state")
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        written = self.remote_ref("rollout-state")
+        self.assertEqual(
+            self.pushes(),
+            [
+                ["--task", "promote", "--ref", "refs/heads/rollout-state", "--old", start, "--new", written],
+                ["--task", "promote", "--ref", "refs/heads/deploy/s1", "--old", self.c0, "--new", self.c1, "--toplevel", self.toplevel("s1", self.c1)],
+            ],
+        )
+        # The state write is one commit on the parent it named.
+        self.assertEqual(self.sh("git", "--git-dir", str(self.remote), "rev-parse", f"{written}^@"), start)
+        self.assertEqual(self.state("staging")["hosts"]["s1"]["target"], self.c1)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
+        # The system, built for that host at the target, in the checkout.
+        self.assertEqual(
+            self.jsonl("nix-builds"),
+            [
+                [
+                    "build",
+                    "--no-link",
+                    "--print-out-paths",
+                    f"git+file://{self.task.resolve()}?rev={self.c1}#nixosConfigurations.s1.config.system.build.toplevel",
+                ]
+            ],
+        )
+        self.assertEqual({c["cwd"] for c in self.jsonl("updater-push-calls")}, {str(self.task.resolve())})
+        self.assertEqual([c for c in self.remote_calls() if c.startswith("git ")], [])
+        # The checkout's branches moved as git push moves them.
+        self.assertEqual((self.tracking("rollout-state"), self.tracking("deploy/s1")), (written, self.c1))
+
+    def test_the_next_environment_writes_on_what_the_one_before_wrote(self):
+        self.run_task("staging")
+        written = self.remote_ref("rollout-state")
+        # No fetch in between: the next environment of the same task.
+        self.assertEqual(self.run_task("production", action="approve", commit=self.c1), 0, self.out)
+        self.assertEqual(self.pushes()[-1][:6], ["--task", "promote", "--ref", "refs/heads/rollout-state", "--old", written])
+        self.assertEqual(self.state("production")["approved"], [self.c1])
+        self.assertEqual(self.state("staging")["hosts"]["s1"]["target"], self.c1)
+
+    def test_a_refused_state_write_stops_the_run_with_the_deploy_branch_unmoved(self):
+        # A run outside the task, by hand, writes another environment's
+        # state after the task's fetch: in GitHub Actions the write is
+        # rebuilt on top of it, but the task can't fetch to rebuild.
+        self.other_run("production", {"target": self.c0})
+        theirs = self.remote_ref("rollout-state")
+        with self.assertRaisesRegex(RuntimeError, r"rollout-state moved: .* this run stops without pushing anything"):
+            self.run_task("staging")
+        self.assertEqual([c[3] for c in self.pushes()], ["refs/heads/rollout-state"])
+        self.assertEqual((self.remote_ref("deploy/s1"), self.remote_ref("rollout-state")), (self.c0, theirs))
+        self.assertEqual(self.state("staging"), {})
+        self.assertEqual([c for c in self.remote_calls() if c.startswith("git ")], [])
+        # The next run's fresh fetch sees it, and moves.
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual((self.remote_ref("deploy/s1"), self.state("production")), (self.c1, {"target": self.c0}))
+
+    def test_a_refused_or_failed_deploy_push_fails_the_run_after_the_move_is_recorded(self):
+        (self.fake / "build-fails").write_text("")
+        with self.assertRaisesRegex(RuntimeError, "nix build"):
+            self.run_task("staging")
+        self.assertEqual([c[3] for c in self.pushes()], ["refs/heads/rollout-state"])
+        self.assertEqual((self.state("staging")["hosts"]["s1"]["target"], self.remote_ref("deploy/s1")), (self.c1, self.c0))
+        (self.fake / "build-fails").unlink()
+        (self.fake / "refuse").write_text("refs/heads/deploy/")
+        with self.assertRaisesRegex(RuntimeError, r"didn't move refs/heads/deploy/s1 \(refused\): refused by the test"):
+            self.run_task("staging")
+        self.assertEqual((self.remote_ref("deploy/s1"), self.tracking("deploy/s1")), (self.c0, self.c0))
+        (self.fake / "refuse").unlink()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertIn("staging: push s1", self.out)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
+
+    def test_dry_run_answers_succeed_and_move_nothing(self):
+        os.environ.update({"UPDATER_APPLY": "0", "ROLLOUT_DISCORD_WEBHOOK": self.webhook()})
+        start = self.remote_ref("rollout-state")
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual([c[3] for c in self.pushes()], ["refs/heads/rollout-state", "refs/heads/deploy/s1"])
+        self.assertIn("refs/heads/deploy/s1: a dry run, as the updater doesn't apply this repository", self.out)
+        self.assertEqual((self.remote_ref("rollout-state"), self.remote_ref("deploy/s1")), (start, self.c0))
+        self.assertEqual((self.tracking("rollout-state"), self.tracking("deploy/s1")), (start, self.c0))
+        # Nothing moved, so nothing is news: the notices are only printed.
+        self.assertIn(f"(dry run, as the updater doesn't apply this repository) Rolling {self.c1[:12]} to staging", self.out)
+        self.assertEqual((self.posts, promote.NOTIFY_FAILED), ([], []))
+        # And the next run, which reads the same, does the same.
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(len(self.pushes()), 4)
+
+    def test_the_read_token_reaches_gh_alone(self):
+        # A newer commit whose check hasn't passed: two lookups, one token.
+        self.commit("next", {"README": "fleet 2\n"}, push=True)
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
+        calls = self.jsonl("gh-calls")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({c["token"] for c in calls}, {READ_TOKEN})
+        # GH_REPO, as GITHUB_REPOSITORY isn't set, and no `gh repo view`.
+        self.assertEqual({c["args"][1].split("/actions/")[0] for c in calls}, {"repos/example/fleet-a"})
+        self.assertEqual(self.problems(), "")
+        self.assertNotIn("GH_TOKEN", os.environ)
+        self.assertNotIn(READ_TOKEN, self.out)
+        self.assertEqual((self.fake / "read-tokens").read_text(), "token\n")
+
+    def test_notices_say_to_ask_with_the_request_workflow(self):
+        self.plan["approveEvery"] = ["production"]
+        self.write("plan.json", self.plan)
+        self.run_task("staging")
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertIn(f"once a person asks for `production approve {self.c1}` with the request workflow", self.out)
+        self.in_flight("deploy", 30)
+        self.fetch()
+        self.set_cluster({"s1": self.c0, "p1": self.c0, "p2": self.c0}, s1={"rollbacks": 1})
+        self.assertEqual(self.run_task("staging"), 1, self.out)
+        self.assertIn(f"Fix it, then ask for `staging resume` with the request workflow, or `staging abandon` to drop {self.c1[:12]}.", self.out)
+        self.assertNotIn("promote workflow", self.out)
+
+    def test_the_reader_reads_with_the_token_and_writes_through_the_pusher(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.webhook()
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.dispatch(7001, "production resume")
+        self.fetch()
+        start = self.remote_ref("rollout-state")
+        code = self.logged(self.main, "requests", "--requesters", str(self.requesters()), "--repo", str(self.task), "--apply")
+        self.assertEqual(code, 0, self.err)
+        self.assertNotIn("halted", self.state("production"))
+        self.assertEqual(self.state("production")["requests"], [7001])
+        self.assertEqual(self.pushes(), [["--task", "promote", "--ref", "refs/heads/rollout-state", "--old", start, "--new", self.remote_ref("rollout-state")]])
+        calls = self.jsonl("gh-calls")
+        self.assertEqual({c["token"] for c in calls}, {READ_TOKEN})
+        # UPDATER_DEFAULT_BRANCH is the default branch: no lookup.
+        self.assertEqual([c["args"][1].split("?")[0] for c in calls], ["repos/example/fleet-a/actions/workflows/request.yaml/runs"])
+        self.assertEqual([c for c in self.remote_calls() if c.startswith("git ")], [])
+        self.assertEqual(self.problems(), "")
+        self.assertEqual(self.titles(), [f"production resumed on {self.c1[:12]}"])
+
+    def requesters(self):
+        path = self.fake / "requesters"
+        path.write_text("alice\n")
+        return path
+
+
+class Requests(Stubbed):
+    """host-promote requests, here with a plain gh token: each request a
+    listed person dispatched acts once, and every other gets one notice."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.webhook()
+        (self.fake / "requesters").write_text("# who may ask\nalice\nBob  # on call\n\n")
+
+    def requests(self, *extra, apply=True, repo=None):
+        argv = ["requests", "--requesters", str(self.fake / "requesters"), "--repo", str(repo or self.work), *(["--apply"] if apply else []), *extra]
+        return self.main(*argv)
+
+    def refusals(self):
+        return [
+            (self.fields(p)["Asked by"], self.fields(p)["Request"], p["embeds"][0]["description"]) for p in self.posts if "refused" in p["embeds"][0]["title"]
+        ]
+
+    def test_a_listed_persons_approve_acts_once(self):
+        self.plan["approveEvery"] = ["production"]
+        self.write("plan.json", self.plan)
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1})
+        self.dispatch(101, f"production approve {self.c1}")
+        self.assertEqual(self.requests(), 0, self.err)
+        self.assertEqual((self.state("production")["approved"], self.state("production")["requests"]), ([self.c1], [101]))
+        self.assertEqual(self.titles(), [f"{self.c1[:12]} approved for production"])
+        self.assertEqual(self.fields(self.posts[0])["Asked by"], "[alice](https://github.com/example/fleet/actions/runs/101)")
+        # Again, and from a fresh checkout: done already.
+        self.assertEqual(self.requests(), 0, self.err)
+        fresh = self.dir / "fresh"
+        self.sh("git", "clone", "-q", str(self.remote), str(fresh), cwd=self.dir)
+        self.assertEqual(self.requests(repo=fresh), 0, self.err)
+        self.assertEqual((len(self.posts), self.state("production")["approved"]), (1, [self.c1]))
+        # Its roll keeps the record, so the reader still doesn't act again.
+        self.assertEqual(self.run_env("production")[0], 0)
+        self.assertEqual(self.remote_ref("deploy/p1"), self.c1)
+        self.assertEqual(self.requests(), 0, self.err)
+        self.assertEqual(self.state("production")["approved"], [self.c1])
+        self.assertEqual([t for t in self.titles() if "approved" in t], [f"{self.c1[:12]} approved for production"])
+
+    def test_resume_and_abandon_act_in_the_order_they_were_asked(self):
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.dispatch(201, "production resume", actor="bob", hours=2)
+        self.dispatch(202, "production abandon", hours=1)
+        self.dispatch(203, "staging resume", hours=0.5)
+        self.assertEqual(self.requests(), 0, self.err)
+        state = self.state("production")
+        self.assertEqual((state.get("halted"), state["abandoned"], state["requests"]), (None, [self.c1], [201, 202]))
+        self.assertEqual(self.titles()[:2], [f"production resumed on {self.c1[:12]}", f"production abandoned {self.c1[:12]}"])
+        self.assertEqual(self.fields(self.posts[0])["Asked by"], "[bob](https://github.com/example/fleet/actions/runs/201)")
+        # staging isn't halted: refused, once.
+        self.assertEqual(
+            self.refusals(), [("[alice](https://github.com/example/fleet/actions/runs/203)", "`staging resume`", "Resume on staging: not halted.")]
+        )
+        self.assertEqual(self.state("_requests"), {"refused": [203]})
+        self.requests()
+        self.assertEqual(len(self.posts), 3)
+
+    def test_someone_not_listed_is_refused_with_one_notice(self):
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.dispatch(301, "production resume", actor="mallory", hours=2)
+        # Listed, but run again by someone who isn't.
+        self.dispatch(302, "production resume", actor="alice", triggering="mallory")
+        self.assertEqual(self.requests(), 0, self.err)
+        self.assertIn("halted", self.state("production"))
+        self.assertEqual(
+            self.refusals(),
+            [
+                ("[mallory](https://github.com/example/fleet/actions/runs/301)", "`production resume`", "The requesters file doesn't list mallory."),
+                (
+                    "[alice, run by mallory](https://github.com/example/fleet/actions/runs/302)",
+                    "`production resume`",
+                    "The requesters file doesn't list mallory.",
+                ),
+            ],
+        )
+        self.assertEqual(self.state("_requests"), {"refused": [301, 302]})
+        self.requests()
+        self.assertEqual(len(self.posts), 2)
+        self.assertIn("halted", self.state("production"))
+
+    def test_a_request_that_is_not_one_is_refused(self):
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        cases = {
+            "production approve": "The run-name `production approve` isn't `<environment> resume`",
+            f"production approve {self.c1[:12]}": f"Approve takes a commit's full 40-character id, not `{self.c1[:12]}`",
+            f"production approve {self.c1.upper()}": "Approve takes a commit's full 40-character id",
+            f"production approve {'f' * 40}": f"The repository has no commit {'f' * 40}",
+            f"staging approve {self.c1}": "Approve is for an environment after the first, and staging is the first",
+            "qa resume": "The plan has no environment `qa` (it has staging, production)",
+            "production resume now": "isn't `<environment> resume`",
+            "production  resume": "isn't `<environment> resume`",
+            "production resume ": "isn't `<environment> resume`",
+            "Production resume": "The plan has no environment `Production`",
+            "production restart": "isn't `<environment> resume`",
+        }
+        for i, title in enumerate(cases):
+            self.dispatch(400 + i, title, hours=1 - i / 100)
+        self.assertEqual(self.requests(), 0, self.err)
+        got = self.refusals()
+        self.assertEqual([r[1] for r in got], [promote.code(t, 200) for t in cases])
+        for (_, _, why), want in zip(got, cases.values()):
+            self.assertIn(want, why)
+        self.assertIn("halted", self.state("production"))
+        self.assertNotIn("approved", self.state("production"))
+        self.assertEqual(self.state("_requests")["refused"], list(range(400, 400 + len(cases))))
+
+    def test_runs_that_are_not_requests_are_ignored_and_old_ones_too(self):
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.dispatch(501, "production resume", branch="feature")
+        self.dispatch(502, "production resume", event="push")
+        self.dispatch(503, "production resume", path=".github/workflows/other.yaml")
+        self.dispatch(504, "production resume", path=".github/workflows/request.yaml@feature")
+        self.dispatch(505, "production resume", path="dynamic/request.yaml")
+        self.dispatch(506, "mallory was here", actor="mallory", branch="feature")
+        self.dispatch(507, "production resume", hours=25)
+        start = self.remote_ref("rollout-state")
+        self.assertEqual(self.requests(), 0, self.err)
+        self.assertEqual((self.posts, self.remote_ref("rollout-state")), ([], start))
+        self.assertNotIn("request", self.log)
+        # A wider window takes the one from 25 hours ago.
+        self.assertEqual(self.requests("--max-age-hours", "26"), 0, self.err)
+        self.assertEqual(self.state("production")["requests"], [507])
+
+    def test_a_dry_run_says_what_it_would_do_and_changes_nothing(self):
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.dispatch(601, "production resume", hours=2)
+        self.dispatch(602, "production resume", actor="mallory")
+        start = self.remote_ref("rollout-state")
+        self.assertEqual(self.requests(apply=False), 0, self.err)
+        self.assertEqual((self.posts, self.remote_ref("rollout-state")), ([], start))
+        self.assertIn(f"(dry run) production resumed on {self.c1[:12]}", self.log)
+        self.assertIn("(dry run) state: resume", self.log)
+        self.assertIn("(dry run) Request refused: production resume: The requesters file doesn't list mallory.", self.log)
+        self.assertIn("(dry run) state: refuse 602", self.log)
+        # Nothing was recorded, so applying does it all.
+        self.assertEqual(self.requests(), 0, self.err)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.state("production")["requests"], [601])
+
+    def test_with_apply_it_needs_a_webhook_and_a_requesters_file(self):
+        os.environ.pop("ROLLOUT_DISCORD_WEBHOOK")
+        self.dispatch(701, "production resume")
+        self.assertEqual(self.requests(), 1)
+        self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK", self.err)
+        self.assertEqual(self.jsonl("gh-calls"), [])
+        with self.assertRaisesRegex(SystemExit, "isn't a GitHub login"):
+            (self.fake / "requesters").write_text("alice bob\n")
+            self.requests(apply=False)
+
+
+class WebhookFile(Stubbed):
+    """The notices' webhook from ROLLOUT_DISCORD_WEBHOOK_FILE, as an updater
+    task's credential arrives, when ROLLOUT_DISCORD_WEBHOOK isn't set."""
+
+    def test_the_webhook_comes_from_the_file_when_the_variable_is_unset(self):
+        url = self.webhook()
+        secret = self.fake / "webhook"
+        secret.write_text(url + "\n")
+        os.environ["ROLLOUT_DISCORD_WEBHOOK_FILE"] = str(secret)
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.work), "--apply"), 0, self.err)
+        self.assertEqual(self.titles(), [f"Rolling {self.c1[:12]} to staging"])
+        self.assertNotIn(url, self.log + self.err)
+        # The variable, when it's set, wins.
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = url.replace("/tok", "/other")
+        secret.write_text("not a url\n")
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.work), "--apply"), 0, self.err)
+        self.assertEqual(len(self.posts), 2)
+
+    def test_an_empty_or_unreadable_file_refuses_to_start(self):
+        secret = self.fake / "webhook"
+        secret.write_text("")
+        os.environ["ROLLOUT_DISCORD_WEBHOOK_FILE"] = str(secret)
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.work), "--apply"), 1)
+        self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook) or ROLLOUT_DISCORD_WEBHOOK_FILE", self.err)
+        secret.unlink()
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.work)), 1)
+        self.assertIn("::error::ROLLOUT_DISCORD_WEBHOOK_FILE can't be read", self.err)
+        self.assertEqual((self.nix_calls(), self.remote_ref("deploy/s1")), ([], self.c0))
+
+
+# The git pushes and fetches, and gh reads, of GitHub Actions runs, as the
+# promoter issued them before it could run under the updater
+# (PROMOTER_RECORD=1 writes the file instead of comparing).
+ACTIONS_CALLS = Path(__file__).resolve().parent / "fixtures" / "actions-calls.txt"
+
+
+class Actions(Stubbed):
+    def test_in_github_actions_the_promoter_pushes_and_reads_as_before(self):
+        def run(env, **kw):
+            return self.logged(self.run_env, env, **kw)[0]
+
+        self.assertEqual(run("staging"), 0)
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.assertEqual(run("staging"), 0)
+        self.assertEqual(run("production", action="approve", commit=self.c1), 0)
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        self.assertEqual(run("production", action="resume"), 0)
+        self.assertEqual(run("production", action="abandon"), 0)
+        # A state write another environment's run beat, rebuilt on top.
+        repo = promote.Repo(str(self.work), "origin")
+        self.logged(repo.fetch)
+        repo.read_state("rollout-state", "staging")
+        self.other_run("production", {"target": self.c0})
+        self.logged(repo.write_state, "rollout-state", "staging", {"target": self.c1}, "staging: test")
+
+        names = {self.c0: "<c0>", self.c1: "<c1>"}
+        calls = [re.sub(r"\b[0-9a-f]{40}\b", lambda m: names.get(m.group(0), "<state>"), c) for c in self.remote_calls()]
+        if os.environ.get("PROMOTER_RECORD"):
+            ACTIONS_CALLS.parent.mkdir(exist_ok=True)
+            ACTIONS_CALLS.write_text("\n".join(calls) + "\n")
+        self.assertEqual(calls, ACTIONS_CALLS.read_text().splitlines())
+        self.assertEqual(self.pushes(), [])
 
 
 if __name__ == "__main__":

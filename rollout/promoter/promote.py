@@ -25,20 +25,71 @@ a host runs and how it is from the annotations on its Node.
   host-promote --env staging [--apply]
   host-promote --env production --action resume|abandon [--apply]
   host-promote --env production --action approve --commit <sha> [--apply]
+  host-promote requests --requesters FILE [--workflow request.yaml]
+               [--max-age-hours 24] [--context [ENV=]CONTEXT ...] [--apply]
   host-promote gate --node <node> pre|post [--target <sha>]
 
 From the environment:
   ROLLOUT_DISCORD_WEBHOOK  a plain Discord webhook URL for the notices; a run
-                           with --apply (a run or any action) refuses to start
-                           without one, as nobody would hear of what it did.
+                           with --apply (a run, any action or requests)
+                           refuses to start without one, as nobody would hear
+                           of what it did.
+  ROLLOUT_DISCORD_WEBHOOK_FILE
+                           a file holding that URL, read when
+                           ROLLOUT_DISCORD_WEBHOOK isn't set: an updater
+                           task's credential.
   ROLLOUT_RUN_URL          a link to this run's log, for the notices; without
                            it they link the GitHub Actions run, when there is
                            one (GITHUB_RUN_ID).
+  KUBECONFIG               as kubectl reads it.
+
+Under the updater (nixosModules.updater sets UPDATER_TASK) the run holds no
+credential, so:
+  - nothing fetches: the run's own fetch brought every branch, as
+    <remote>/<branch>;
+  - gh reads with updater-read-token's token, which only gh's own
+    environment gets, and GH_REPO names the repository;
+  - a deploy branch moves with updater-push, from where this run read it,
+    with the system the run built for the host at the target
+    (--toplevel); rollout-state likewise, on the commit this run built its
+    write on. A refused state write stops the run without pushing anything:
+    one updater task runs a fleet's environments in order (as the
+    workflow's matrix runs one at a time), so its own runs never race, and
+    a refusal means a run outside it, such as one by hand, wrote first. The
+    next run starts from a fresh fetch. After each push the checkout's
+    <remote>/<branch> moves as git push would move it, for the next
+    environment in the same task to read;
+  - with the repository's apply off every write answers dry-run: the run
+    succeeds having moved nothing, and posts no notice;
+  - notices tell people to ask with the request workflow, which `requests`
+    reads (below), instead of running the promote workflow.
+
+`requests` replaces GitHub's "Run workflow" button for resume, abandon and
+approve where the promoter runs as an updater task. A person dispatches the
+fleet's request workflow (--workflow, a workflow_dispatch workflow on the
+default branch whose one job never runs, so it needs no runner) with a
+run-name of `<environment> resume`, `<environment> abandon` or
+`<environment> approve <full commit id>`. requests lists that workflow's
+runs, oldest first, and acts on each once, through the actions above,
+crediting who asked, when the run was dispatched on the default branch from
+the workflow's file there, by a login in the requesters file (one per
+line, # comments; it belongs to whoever runs the promoter, never to the
+fleet repository) who also triggered it, under --max-age-hours ago, with a
+run-name exactly of that form. The run's id goes into the environment's
+state in the same write as the action, so neither a second reader nor a
+fresh checkout acts on it again; one it refuses gets one notice saying who
+asked for what and why not, and its id goes into the reader's own record,
+_requests.json on the state branch. Each keeps the last 200 ids; a run older
+than the window is never acted on, which bounds what a lost record could
+replay. Runs on other branches, from other events or files are ignored. An
+action that fails (a cluster that doesn't answer a resume, a refused state
+write) stops the pass with that run unrecorded, for the next pass to try.
 """
 
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -55,17 +106,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import logic  # noqa: E402
 
+ZERO = "0" * 40
 
-def run(*cmd: str, check: bool = True, input: str | None = None) -> str:
-    proc = subprocess.run(cmd, check=False, text=True, capture_output=True, input=input)
+
+def run(*cmd: str, check: bool = True, input: str | None = None, env: dict | None = None) -> str:
+    proc = subprocess.run(cmd, check=False, text=True, capture_output=True, input=input, env=env)
     if check and proc.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd[:4])} failed ({proc.returncode}): {proc.stderr.strip()[-2000:]}")
     return proc.stdout
 
 
 class Repo:
-    def __init__(self, path: str, remote: str):
-        self.path, self.remote = path, remote
+    def __init__(self, path: str, remote: str, task: str | None = None):
+        # task: the updater task this run is (UPDATER_TASK), which writes
+        # through the pusher; None in GitHub Actions, which pushes itself.
+        self.path, self.remote, self.task = path, remote, task
         # Each environment's state file as this run read it or last wrote it
         # (its blob, None for no file), which write_state expects to find.
         self.seen: dict[str, str | None] = {}
@@ -112,6 +167,40 @@ class Repo:
         out = self.file(f"{self.remote}/{branch}", f"{env}.json")
         return json.loads(out) if out else {}
 
+    def push_via_updater(self, branch: str, old: str | None, new: str, toplevel: str | None = None) -> bool:
+        """Ask the updater's pusher to move the branch from old, where this
+        run read it, to new (updater-push, in the checkout, which sends what
+        the remote lacks). True when it pushed, and the checkout's
+        <remote>/<branch> moves as git push would move it; False when it
+        answered dry-run (the updater doesn't apply the repository), and
+        nothing moves. A refusal or an error raises."""
+        ref = f"refs/heads/{branch}"
+        cmd = ["updater-push", "--task", self.task, "--ref", ref, "--old", old or ZERO, "--new", new] + (["--toplevel", toplevel] if toplevel else [])
+        proc = subprocess.run(cmd, cwd=self.path, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        try:
+            answer = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            answer = None
+        if not isinstance(answer, dict):
+            raise RuntimeError(f"the updater's pusher gave no answer for {ref} (updater-push exited {proc.returncode}): {proc.stderr.strip()[-500:]}")
+        print(f"updater-push {ref}: {json.dumps(answer)}")
+        result = answer.get("result")
+        if proc.returncode == 0 and result == "pushed":
+            self.git("update-ref", f"refs/remotes/{self.remote}/{branch}", new)
+            return True
+        if proc.returncode == 0 and result == "dry-run":
+            print(f"updater-push {ref}: a dry run, as the updater doesn't apply this repository: {branch} stays at {(old or ZERO)[:12]}")
+            return False
+        reasons = answer.get("reasons") if isinstance(answer.get("reasons"), list) else []
+        raise RuntimeError(f"the updater's pusher didn't move {ref} ({result}): {'; '.join(str(r) for r in reasons)}")
+
+    def state_commit(self, parent: str | None, env: str, blob: str, message: str) -> str:
+        """A commit on the parent with <env>.json at the blob."""
+        entries = self.git("ls-tree", parent).splitlines() if parent else []
+        entries = [e for e in entries if not e.endswith(f"\t{env}.json")] + [f"100644 blob {blob}\t{env}.json"]
+        tree = self.git("mktree", input="\n".join(entries) + "\n")
+        return self.git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)
+
     def write_state(self, branch: str, env: str, state: dict, message: str, attempts: int = 4) -> None:
         """Commit <env>.json on the state branch with plumbing and push it.
 
@@ -121,16 +210,19 @@ class Repo:
         this run read (or last wrote), another run of the same environment
         wrote it, by hand or on a second runner, though the workflow's
         concurrency group keeps its own runs apart: rebuilding would drop
-        that run's move, so this one stops without pushing."""
+        that run's move, so this one stops without pushing.
+
+        Under the updater the pusher writes it, from the commit this run
+        built on; the run can't fetch, so a refusal stops it (write_state_via_updater)."""
         blob = self.git("hash-object", "-w", "--stdin", input=json.dumps(state, indent=2, sort_keys=True) + "\n")
+        if self.task:
+            self.write_state_via_updater(branch, env, blob, message)
+            return
         for attempt in range(attempts):
             parent = self.ref(branch)
             if self.blob(parent, f"{env}.json") != self.seen.get(env):
                 raise RuntimeError(f"{env}.json on {branch} changed since this run read it: another run of {env} wrote it, so this one stops without pushing")
-            entries = self.git("ls-tree", parent).splitlines() if parent else []
-            entries = [e for e in entries if not e.endswith(f"\t{env}.json")] + [f"100644 blob {blob}\t{env}.json"]
-            tree = self.git("mktree", input="\n".join(entries) + "\n")
-            commit = self.git("commit-tree", tree, *(["-p", parent] if parent else []), "-m", message)
+            commit = self.state_commit(parent, env, blob, message)
             if self.ok("push", "--quiet", self.remote, f"{commit}:refs/heads/{branch}"):
                 self.git("update-ref", f"refs/remotes/{self.remote}/{branch}", commit)
                 self.seen[env] = blob
@@ -141,6 +233,36 @@ class Repo:
             self.git("fetch", "--quiet", self.remote, f"+refs/heads/{branch}:refs/remotes/{self.remote}/{branch}", check=False)
         raise RuntimeError(f"couldn't push {branch} after {attempts} tries")
 
+    def write_state_via_updater(self, branch: str, env: str, blob: str, message: str) -> None:
+        """The pusher moves the state branch from the commit this run built
+        on, as its fetch saw it or its own last write left it, which is what
+        the remote must still have. The run has no credential to fetch with
+        and rebuild on what's there now, so a refusal stops it without
+        pushing anything; the next run starts from a fresh fetch."""
+        parent = self.ref(branch)
+        if not parent:
+            raise RuntimeError(
+                f"there's no {branch} branch on {self.remote}, and the updater creates no branch outside a proposal prefix: create it once (an empty commit will do)"
+            )
+        if self.blob(parent, f"{env}.json") != self.seen.get(env):
+            raise RuntimeError(f"{env}.json on {branch} changed since this run read it: another run of {env} wrote it, so this one stops without pushing")
+        commit = self.state_commit(parent, env, blob, message)
+        try:
+            pushed = self.push_via_updater(branch, parent, commit)
+        except RuntimeError as err:
+            raced = (
+                f" {branch} moved since this run's fetch: one updater task runs the fleet's environments in order, so a run outside it, "
+                "such as one by hand, wrote first."
+                if " moved: " in str(err)
+                else ""
+            )
+            raise RuntimeError(
+                f"{err}. So this run stops without pushing anything: it can't fetch to build on what {branch} has now, and the next run "
+                f"starts from a fresh fetch.{raced}"
+            ) from None
+        if pushed:
+            self.seen[env] = blob
+
 
 # Facts
 
@@ -149,6 +271,67 @@ def nix_eval(repo: Repo, attr: str, rev: str | None = None, apply: str | None = 
     flake = f"git+file://{Path(repo.path).resolve()}" + (f"?rev={rev}" if rev else "")
     cmd = ["nix", "eval", "--json", f"{flake}#{attr}"] + (["--apply", apply] if apply else [])
     return json.loads(run(*cmd))
+
+
+def nix_build(repo: Repo, attr: str, rev: str) -> str:
+    """The store path of the attribute built at the commit."""
+    out = run("nix", "build", "--no-link", "--print-out-paths", f"git+file://{Path(repo.path).resolve()}?rev={rev}#{attr}").split()
+    if len(out) != 1 or not out[0].startswith("/nix/store/"):
+        raise RuntimeError(f"nix build of {attr} at {rev[:12]} printed no one store path: {' '.join(out)[:300]!r}")
+    return out[0]
+
+
+def under_updater() -> bool:
+    return bool(os.environ.get("UPDATER_TASK"))
+
+
+# Under the updater: gh's read token from the pusher, and when to ask for
+# another. It's kept in this process, never in its environment, so only the
+# gh processes it's handed to get it.
+READ_TOKEN: dict = {}
+
+
+def read_token() -> str:
+    """The pusher's read token (updater-read-token), asked for again with
+    under 10 minutes left, as ci/lib.sh's gh does: a run can outlast the
+    hour a token lasts."""
+    if READ_TOKEN.get("token") and time.time() < READ_TOKEN.get("until", 0):
+        return READ_TOKEN["token"]
+    proc = subprocess.run(["updater-read-token"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        answer = json.loads(proc.stdout)
+    except ValueError:
+        answer = None
+    token = answer.get("token") if isinstance(answer, dict) else None
+    if proc.returncode != 0 or not isinstance(token, str) or not token:
+        shown = {k: answer.get(k) for k in ("result", "reasons")} if isinstance(answer, dict) else proc.stderr.strip()[-300:]
+        raise RuntimeError(f"the updater's pusher gave no read token: {json.dumps(shown)}")
+    try:
+        # No expiry to go by: a new token for each call.
+        until = calendar.timegm(time.strptime(answer.get("expires_at") or "", "%Y-%m-%dT%H:%M:%SZ")) - 600
+    except (TypeError, ValueError):
+        until = 0
+    READ_TOKEN.update(token=token, until=until)
+    return token
+
+
+def gh(*args: str) -> str:
+    """gh; under the updater, gh with the pusher's read token in its own
+    environment alone."""
+    if not under_updater():
+        return run("gh", *args)
+    return run("gh", *args, env={**os.environ, "GH_TOKEN": read_token()})
+
+
+def repository() -> str:
+    """The repository, owner/name: GitHub Actions' GITHUB_REPOSITORY, or the
+    updater's GH_REPO."""
+    if under_updater():
+        name = os.environ.get("GH_REPO")
+        if not name:
+            raise RuntimeError("under the updater GH_REPO names the repository, and it isn't set")
+        return name
+    return os.environ.get("GITHUB_REPOSITORY") or run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
 
 
 class Fingerprints:
@@ -183,7 +366,7 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
     taking it for a failed check would halt the roll on a commit that
     passed."""
     if sha not in cache:
-        out = run("gh", "api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&status=success&per_page=1", "--jq", ".total_count").strip()
+        out = gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&status=success&per_page=1", "--jq", ".total_count").strip()
         if not out.isdigit():
             raise RuntimeError(f"can't tell whether {workflow} passed on {sha[:12]}: gh answered {out[:200]!r}")
         cache[sha] = int(out) > 0
@@ -315,14 +498,36 @@ def discord_webhook(url: str) -> bool:
     )
 
 
+def webhook() -> str:
+    """The notices' webhook URL: ROLLOUT_DISCORD_WEBHOOK, or else what the
+    file ROLLOUT_DISCORD_WEBHOOK_FILE names holds, as an updater task's
+    credentials arrive. An unreadable file raises OSError."""
+    url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
+    path = os.environ.get("ROLLOUT_DISCORD_WEBHOOK_FILE")
+    if url or not path:
+        return url or ""
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def updater_dry_run() -> bool:
+    """Under the updater with the repository's apply off, where the pusher
+    answers every write with what it would do: nothing moves, so nothing is
+    news, and each run would post the same notices again."""
+    return under_updater() and os.environ.get("UPDATER_APPLY") == "0"
+
+
 def notify(username: str, embed: dict, apply: bool) -> None:
-    """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK):
-    a Discord embed under the username, as nixhost-notify posts, with mentions
+    """Print, and with --apply post to the webhook too (webhook()): a
+    Discord embed under the username, as nixhost-notify posts, with mentions
     that never ping. main refuses an --apply run without the URL, or with a
     URL of another form, before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
+    if apply and updater_dry_run():
+        print(f"(dry run, as the updater doesn't apply this repository) {text}")
+        return
     print(text if apply else f"(dry run) {text}")
-    url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
+    url = webhook()
     if not url or not apply:
         return
     req = urllib.request.Request(
@@ -337,6 +542,26 @@ def notify(username: str, embed: dict, apply: bool) -> None:
         NOTIFY_FAILED.append(f"HTTP {err.code}: {err.read()[:300].decode(errors='replace')}")
     except OSError as err:
         NOTIFY_FAILED.append(str(err))
+
+
+def embed_of(title: str, severity: str, description: str, fields: list[tuple[str, str]], now: int) -> dict:
+    """A notice as a Discord embed, laid out as nixhost-notify's: the fields
+    given, then a link to the run."""
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    fields = list(fields)
+    if os.environ.get("ROLLOUT_RUN_URL"):
+        fields.append(("Run", f"[log]({os.environ['ROLLOUT_RUN_URL']})"))
+    elif os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
+        fields.append(("Run", f"[GitHub Actions]({server}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"))
+    embed = {
+        "title": title[:250],
+        "color": COLORS[severity],
+        "fields": [{"name": n, "value": v[:1000], "inline": True} for n, v in fields if v],
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+    }
+    if description:
+        embed["description"] = description[:3900]
+    return embed
 
 
 def sentence(text: str) -> str:
@@ -368,8 +593,14 @@ def views(plan: dict, cluster: logic.Cluster, hosts: list[str]) -> dict[str, log
 class Promoter:
     def __init__(self, args):
         self.args = args
-        self.repo = Repo(args.repo, args.remote)
-        self.repo.fetch()
+        self.repo = Repo(args.repo, args.remote, os.environ.get("UPDATER_TASK") or None)
+        # Under the updater the run's own fetch brought every branch, and
+        # the task has no credential to fetch with.
+        if not self.repo.task:
+            self.repo.fetch()
+        # A request the reader acts on (requests): its run's id, recorded in
+        # the state with the action, and who asked, credited in the notice.
+        self.request: dict | None = getattr(args, "request", None)
         self.plan = nix_eval(self.repo, args.plan)
         self.env = args.env
         self.source = self.plan["sourceBranch"]
@@ -380,7 +611,7 @@ class Promoter:
         self.state = self.repo.read_state(self.branch, self.env)
         self.saved = json.dumps(self.state, sort_keys=True)
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
-        self.repo_name = os.environ.get("GITHUB_REPOSITORY") or run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+        self.repo_name = repository()
         # A run waits on an API that doesn't answer while a host is in flight
         # (logic.plan_step); the actions stop as before (resume rebaselines
         # on the cluster).
@@ -406,31 +637,22 @@ class Promoter:
         """A notice for people: posted as a Discord embed, laid out as
         nixhost-notify's, with the fields given, then the fleet, environment
         and severity, and the run."""
-        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
         all_fields = list(fields) + [("Fleet", self.plan["fleet"]), ("Environment", self.env), ("Severity", severity)]
-        if os.environ.get("ROLLOUT_RUN_URL"):
-            all_fields.append(("Run", f"[log]({os.environ['ROLLOUT_RUN_URL']})"))
-        elif os.environ.get("GITHUB_RUN_ID") and os.environ.get("GITHUB_REPOSITORY"):
-            all_fields.append(("Run", f"[GitHub Actions]({server}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']})"))
-        embed = {
-            "title": title[:250],
-            "color": COLORS[severity],
-            "fields": [{"name": n, "value": v[:1000], "inline": True} for n, v in all_fields if v],
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now)),
-        }
-        if description:
-            embed["description"] = description[:3900]
-        notify(f"{self.plan['fleet']} promoter", embed, self.args.apply)
+        notify(f"{self.plan['fleet']} promoter", embed_of(title, severity, description, all_fields, self.now), self.args.apply)
 
     def commit(self, sha: str) -> str:
         """A commit as a link to it."""
-        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+        server = os.environ.get("GITHUB_SERVER_URL") or os.environ.get("UPDATER_GIT_URL", "").rstrip("/") or "https://github.com"
         return f"[{sha[:12]}]({server}/{self.repo_name}/commit/{sha})"
 
     def subject(self, sha: str) -> str:
         return self.repo.git("log", "-1", "--format=%s", sha, check=False)
 
     def save(self, message: str) -> None:
+        if self.request:
+            # In the same write as the action, so it's done once.
+            done = [i for i in self.state.get("requests", []) if i != self.request["id"]] + [self.request["id"]]
+            self.state["requests"] = done[-KEEP_REQUESTS:]
         self.saved = json.dumps(self.state, sort_keys=True)
         if self.args.apply:
             self.repo.write_state(self.branch, self.env, self.state, f"{self.env}: {message}")
@@ -438,8 +660,23 @@ class Promoter:
             print(f"(dry run) state: {message}")
 
     def push(self, host: str, target: str) -> None:
-        if self.args.apply:
-            self.repo.git("push", "--quiet", self.repo.remote, f"{target}:refs/heads/{self.plan['hosts'][host]['deployBranch']}")
+        if not self.args.apply:
+            return
+        branch = self.plan["hosts"][host]["deployBranch"]
+        if not self.repo.task:
+            self.repo.git("push", "--quiet", self.repo.remote, f"{target}:refs/heads/{branch}")
+            return
+        # The pusher moves a deploy branch only with the system this host
+        # built from the commit, and only from where this run read it.
+        toplevel = nix_build(self.repo, f"nixosConfigurations.{host}.config.system.build.toplevel", target)
+        self.repo.push_via_updater(branch, self.repo.ref(branch), target, toplevel)
+
+    def asked(self) -> list[tuple[str, str]]:
+        """Who asked for this action, for its notice: the request's actor,
+        linked to its run."""
+        if not self.request:
+            return []
+        return [("Asked by", self.request["by"])]
 
     def candidate(self) -> str | None:
         abandoned = set(self.state.get("abandoned", []))
@@ -455,7 +692,7 @@ class Promoter:
         return None if target in abandoned else target
 
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
-        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned") if k in self.state}
+        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests") if k in self.state}
         # Each host's "from" is a record for people reading rollout-state; the
         # promoter reads startedAt only to say how long the roll took.
         self.state = {**keep, "target": target, "startedAt": self.now, "baseline": logic.baseline(self.cluster), "hosts": {}, "lane": lane}
@@ -503,7 +740,7 @@ class Promoter:
                 raise SystemExit("approve takes --commit and applies to a later environment")
             commit = self.repo.git("rev-parse", "--verify", f"{self.args.commit}^{{commit}}")
             self.state.setdefault("approved", []).append(commit)
-            self.say(f"{commit[:12]} approved for {self.env}", "info", self.subject(commit), [("Commit", self.commit(commit))])
+            self.say(f"{commit[:12]} approved for {self.env}", "info", self.subject(commit), [("Commit", self.commit(commit))] + self.asked())
             self.save(f"approve {commit[:12]}")
             return 0
         if action == "resume":
@@ -522,7 +759,7 @@ class Promoter:
                 f"{self.env} resumed" + (f" on {target[:12]}" if target else ""),
                 "ok",
                 f"It was halted at {halted.get('host') or 'the roll'}: {halted['reason']}",
-                [("Target", self.commit(target) if target else "none")],
+                [("Target", self.commit(target) if target else "none")] + self.asked(),
             )
             self.save("resume")
             return 0
@@ -531,7 +768,7 @@ class Promoter:
                 raise SystemExit("no target to abandon")
             self.state.setdefault("abandoned", []).append(target)
             self.state.pop("halted", None)
-            self.say(f"{self.env} abandoned {target[:12]}", "info", "It waits for the next eligible commit.", [("Target", self.commit(target))])
+            self.say(f"{self.env} abandoned {target[:12]}", "info", "It waits for the next eligible commit.", [("Target", self.commit(target))] + self.asked())
             self.save(f"abandon {target[:12]}")
             return 0
         raise SystemExit(f"unknown action {action}")
@@ -613,7 +850,10 @@ class Promoter:
         # approveEvery isn't recorded as needsApproval: promote_target reads
         # it from the plan, so turning it on covers commits already staged.
         if entry.get("needsApproval") or nxt in self.plan["approveEvery"]:
-            run_it = f"runs the promote workflow with action `approve` and commit `{target[:12]}`"
+            if self.repo.task:
+                run_it = f"asks for `{nxt} approve {target}` with the request workflow"
+            else:
+                run_it = f"runs the promote workflow with action `approve` and commit `{target[:12]}`"
             if entry.get("needsApproval"):
                 why = f"It changes {nxt} more than {self.env} ({theirs}), so {nxt} takes it only once a person {run_it}."
             else:
@@ -672,11 +912,14 @@ class Promoter:
             return
         halted["postedAt"] = self.now
         rolled_back = "rolled back" in halted["reason"]
+        if self.repo.task:
+            how = f"Fix it, then ask for `{self.env} resume` with the request workflow, or `{self.env} abandon` to drop {target[:12]}."
+        else:
+            how = f"Fix it, then run the promote workflow with action `resume`, or `abandon` to drop {target[:12]}."
         self.say(
             f"{self.env} {'still halted' if again else 'halted'}: {halted.get('host') or 'the roll'} " + ("rolled back" if rolled_back else "needs a person"),
             "critical",
-            (f"Halted for {duration(self.now - halted.get('at', self.now))}. " if again else "")
-            + f"{sentence(halted['reason'])}.\nFix it, then run the promote workflow with action `resume`, or `abandon` to drop {target[:12]}.",
+            (f"Halted for {duration(self.now - halted.get('at', self.now))}. " if again else "") + f"{sentence(halted['reason'])}.\n{how}",
             [("Host", halted.get("host") or ""), ("Target", self.commit(target)), ("State", halted.get("state", ""))],
         )
 
@@ -851,6 +1094,200 @@ def gate(args) -> int:
     return 1 if problems else 0
 
 
+# Requests
+
+# The reader's own record on the state branch, of the requests it refused,
+# kept as an environment's state is (_requests.json): no environment's name
+# starts with _.
+REQUESTS = "_requests"
+# The run ids each record keeps.
+KEEP_REQUESTS = 200
+
+
+def code(text: str, limit: int = 100) -> str:
+    """Text a person typed, as inline code in a notice."""
+    return "`" + text.replace("`", "'")[:limit] + "`"
+
+
+def parse_request(title: str, plan: dict) -> tuple[dict | None, str]:
+    """A run-name as a request, strictly: `<environment> resume`,
+    `<environment> abandon` or `<environment> approve <full commit id>`, one
+    space apart and nothing else; or why it isn't one."""
+    parts = title.split(" ")
+    if len(parts) < 2 or parts[1] not in ("resume", "abandon", "approve") or len(parts) != (3 if parts[1] == "approve" else 2):
+        return None, f"the run-name {code(title)} isn't `<environment> resume`, `<environment> abandon` or `<environment> approve <full commit id>`"
+    env, action = parts[0], parts[1]
+    if env not in plan["environmentOrder"]:
+        return None, f"the plan has no environment {code(env)} (it has {', '.join(plan['environmentOrder'])})"
+    if action != "approve":
+        return {"env": env, "action": action, "commit": None}, ""
+    if logic.env_index(plan, env) == 0:
+        return None, f"approve is for an environment after the first, and {env} is the first"
+    if not re.fullmatch(r"[0-9a-f]{40}", parts[2]):
+        return None, f"approve takes a commit's full 40-character id, not {code(parts[2], 50)}"
+    return {"env": env, "action": action, "commit": parts[2]}, ""
+
+
+def read_requesters(path: str) -> set[str]:
+    """The logins that may ask, lowercased (GitHub's logins ignore case):
+    one per line; # starts a comment."""
+    logins = set()
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            login = line.split("#", 1)[0].strip()
+            if not login:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", login):
+                raise SystemExit(f"{path}:{n}: {login!r} isn't a GitHub login")
+            logins.add(login.lower())
+    return logins
+
+
+def request_runs(repo_name: str, workflow: str, branch: str, since: int) -> list[dict]:
+    """The workflow's runs dispatched on the branch since then, as GitHub
+    lists them (up to 1000), oldest first."""
+    query = urllib.parse.urlencode(
+        {"event": "workflow_dispatch", "branch": branch, "created": ">=" + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since)), "per_page": 100}
+    )
+    runs = []
+    for page in range(1, 11):
+        out = gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?{query}&page={page}")
+        try:
+            batch = json.loads(out)["workflow_runs"]
+        except (ValueError, KeyError, TypeError):
+            batch = None
+        if not isinstance(batch, list):
+            raise RuntimeError(f"gh's answer for {workflow}'s runs has no list of runs: {out[:200]!r}")
+        runs += [r for r in batch if isinstance(r, dict) and isinstance(r.get("id"), int)]
+        if len(batch) < 100:
+            break
+    return sorted(runs, key=lambda r: (logic.parse_time(r.get("created_at")), r["id"]))
+
+
+class Reader:
+    """One pass over the request workflow's runs (host-promote requests)."""
+
+    def __init__(self, args):
+        self.args = args
+        self.logins = read_requesters(args.requesters)
+        self.repo = Repo(args.repo, args.remote, os.environ.get("UPDATER_TASK") or None)
+        if not self.repo.task:
+            self.repo.fetch()
+        self.plan = nix_eval(self.repo, args.plan)
+        self.name = repository()
+        self.default = (os.environ.get("UPDATER_DEFAULT_BRANCH") if self.repo.task else None) or gh(
+            "api", f"repos/{self.name}", "--jq", ".default_branch"
+        ).strip()
+        self.now = int(time.time())
+        branch = self.plan["stateBranch"]
+        self.done: set[int] = set()
+        for env in self.plan["environmentOrder"]:
+            self.done.update(self.repo.read_state(branch, env).get("requests", []))
+        self.record = self.repo.read_state(branch, REQUESTS)
+        self.done.update(self.record.get("refused", []))
+        # [ENV=]CONTEXT: one environment's kubectl context, or every one's.
+        self.contexts = dict(("", c) if "=" not in c else c.split("=", 1) for c in args.context)
+
+    def pass_(self) -> int:
+        since = self.now - int(self.args.max_age_hours * 3600)
+        paths = {f".github/workflows/{self.args.workflow}{at}" for at in ("", f"@{self.default}", f"@refs/heads/{self.default}")}
+        for r in request_runs(self.name, self.args.workflow, self.default, since):
+            # Anything else, or older, isn't a request: no notice, no record.
+            if r.get("event") != "workflow_dispatch" or r.get("head_branch") != self.default or r.get("path") not in paths:
+                continue
+            if logic.parse_time(r.get("created_at")) <= since or r["id"] in self.done:
+                continue
+            if not self.handle(r):
+                return 1
+        return 0
+
+    def handle(self, r: dict) -> bool:
+        """Act on the run or refuse it; False when its refusal didn't post,
+        which stops the pass with the run unrecorded, to post next time."""
+        title = r.get("display_title") or ""
+        actor = (r.get("actor") or {}).get("login") or ""
+        trigger = (r.get("triggering_actor") or {}).get("login") or ""
+        who = (actor or "nobody") + (f", run by {trigger}" if trigger and trigger.lower() != actor.lower() else "")
+        by = f"[{who}]({r['html_url']})" if str(r.get("html_url", "")).startswith("https://") else who
+        unlisted = [w or "nobody" for w in dict.fromkeys([actor, trigger]) if not w or w.lower() not in self.logins]
+        if unlisted:
+            request, reason = None, f"the requesters file doesn't list {' or '.join(unlisted)}"
+        else:
+            request, reason = parse_request(title, self.plan)
+        if request and request["commit"] and not self.repo.has(request["commit"]):
+            request, reason = None, f"the repository has no commit {request['commit']}"
+        if request:
+            print(f"request {r['id']} by {who}: {title}")
+            env = request["env"]
+            args = argparse.Namespace(
+                env=env,
+                action=request["action"],
+                commit=request["commit"],
+                context=self.contexts.get(env, self.contexts.get("")),
+                repo=self.args.repo,
+                remote=self.args.remote,
+                plan=self.args.plan,
+                apply=self.args.apply,
+                max_steps=0,
+                eval_batch=10,
+                request={"id": r["id"], "by": by},
+            )
+            try:
+                Promoter(args).step()
+                return True
+            except SystemExit as err:  # not halted, no target to abandon
+                reason = f"{request['action']} on {env}: {err}"
+        print(f"request {r['id']} by {who} refused: {reason}")
+        failed = len(NOTIFY_FAILED)
+        embed = embed_of(
+            f"Request refused: {title[:100]}",
+            "warning",
+            f"{sentence(reason)}.",
+            [("Asked by", by), ("Request", code(title, 200)), ("Fleet", self.plan["fleet"]), ("Severity", "warning")],
+            self.now,
+        )
+        notify(f"{self.plan['fleet']} promoter", embed, self.args.apply)
+        if len(NOTIFY_FAILED) > failed:
+            return False
+        self.record["refused"] = ([i for i in self.record.get("refused", []) if i != r["id"]] + [r["id"]])[-KEEP_REQUESTS:]
+        if self.args.apply:
+            self.repo.write_state(self.plan["stateBranch"], REQUESTS, self.record, f"requests: refuse {r['id']}")
+        else:
+            print(f"(dry run) state: refuse {r['id']}")
+        return True
+
+
+def webhook_refused(apply: bool) -> bool:
+    """Whether the notices' webhook stops the run before it reads anything:
+    none with --apply, or one that isn't a plain Discord webhook URL."""
+    try:
+        url = webhook()
+    except OSError as err:
+        print(f"::error::ROLLOUT_DISCORD_WEBHOOK_FILE can't be read ({err.strerror}), so notices would be lost. Nothing ran.", file=sys.stderr)
+        return True
+    if apply and not url:
+        print(
+            "::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook) or ROLLOUT_DISCORD_WEBHOOK_FILE: a run that moves hosts or halts a "
+            "roll without it would tell nobody. Nothing ran.",
+            file=sys.stderr,
+        )
+        return True
+    if url and not discord_webhook(url):
+        print(
+            "::error::discord-webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>, without /slack), "
+            "so its notices would be lost. Nothing ran.",
+            file=sys.stderr,
+        )
+        return True
+    return False
+
+
+def notices_failed(status: int) -> int:
+    for err in NOTIFY_FAILED:
+        print(f"::error::A notice didn't post to the webhook (discord-webhook), so nobody saw it: {err}", file=sys.stderr)
+    return status or (1 if NOTIFY_FAILED else 0)
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "gate":
         ap = argparse.ArgumentParser(prog="host-promote gate")
@@ -859,6 +1296,26 @@ def main() -> int:
         ap.add_argument("--context")
         ap.add_argument("--target")
         return gate(ap.parse_args(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "requests":
+        ap = argparse.ArgumentParser(
+            prog="host-promote requests", description="Act on the resume, abandon and approve requests made with the request workflow."
+        )
+        ap.add_argument("--workflow", default="request.yaml", help="the request workflow's file name, in .github/workflows on the default branch")
+        ap.add_argument("--requesters", required=True, help="the GitHub logins that may ask, one per line (# comments), from outside the fleet repository")
+        ap.add_argument("--max-age-hours", type=float, default=24, help="act only on runs dispatched less than this long ago")
+        ap.add_argument("--context", action="append", default=[], help="[ENV=]CONTEXT: the kubectl context for one environment's actions, or every one's")
+        ap.add_argument("--repo", default=".")
+        ap.add_argument("--remote", default="origin")
+        ap.add_argument("--plan", default="rolloutPlan", help="the flake attribute holding the plan")
+        ap.add_argument("--apply", action="store_true", help="act and record; without it, only print")
+        args = ap.parse_args(sys.argv[2:])
+        if not re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", args.workflow):
+            ap.error("--workflow takes a workflow's file name, such as request.yaml")
+        if not args.max_age_hours > 0:
+            ap.error("--max-age-hours takes a positive number")
+        if webhook_refused(args.apply):
+            return 1
+        return notices_failed(Reader(args).pass_())
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--env", required=True)
     ap.add_argument("--action", default="run", choices=["run", "resume", "abandon", "approve"])
@@ -873,25 +1330,9 @@ def main() -> int:
     args = ap.parse_args()
     if args.eval_batch < 1:
         ap.error("--eval-batch takes 1 or more")
-    url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
-    if args.apply and not url:
-        print(
-            "::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook): a run that moves hosts or halts a roll without it "
-            "would tell nobody. Nothing ran.",
-            file=sys.stderr,
-        )
+    if webhook_refused(args.apply):
         return 1
-    if url and not discord_webhook(url):
-        print(
-            "::error::discord-webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>, without /slack), "
-            "so its notices would be lost. Nothing ran.",
-            file=sys.stderr,
-        )
-        return 1
-    status = Promoter(args).step()
-    for err in NOTIFY_FAILED:
-        print(f"::error::A notice didn't post to the webhook (discord-webhook), so nobody saw it: {err}", file=sys.stderr)
-    return status or (1 if NOTIFY_FAILED else 0)
+    return notices_failed(Promoter(args).step())
 
 
 if __name__ == "__main__":

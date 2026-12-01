@@ -11,10 +11,11 @@
 # system through the Nix daemon and moves a deploy branch with it); a hold
 # file holds; a push outside the task's paths is refused and counted; a's
 # user can read neither b nor the key, can't push with its own token, and
-# can't borrow another task's rules; a user outside group updater can't
-# connect, and one in it that's no repository's is refused; the metrics
-# carry only repository and task labels, and a failed run keeps the last
-# success.
+# can't borrow another task's rules; a task reads its own credential from
+# <name>_FILE, but no credential's file, nor b's credential while b's task
+# runs; a user outside group updater can't connect, and one in it that's no
+# repository's is refused; the metrics carry only repository and task
+# labels, and a failed run keeps the last success.
 {
   self,
   pkgs,
@@ -39,6 +40,7 @@ let
         runtimeInputs = with pkgs; [
           coreutils
           git
+          gnugrep
           jq
         ];
       }
@@ -105,6 +107,18 @@ let
     try "push with its token" with_token git push -q http://127.0.0.1:8080/example/fleet-a.git HEAD:refs/heads/master
     try "push as bump" updater-push --task bump --ref refs/heads/master --new HEAD
     try "push as b's tick" updater-push --task tick --ref refs/heads/master --new HEAD
+    try "read its credential" grep -qx a-secret "$SECRET_FILE"
+    try "find it in its credentials directory" test "$SECRET_FILE" = "$CREDENTIALS_DIRECTORY/SECRET"
+    try "read its credential's file" cat /var/lib/test-secrets/a
+    try "read b's credential's file" cat /var/lib/test-secrets/b
+    try "read b's credential" cat /run/credentials/updater-b-hold.service/SECRET
+  '';
+
+  # b's task with a credential, running until the test releases it; it
+  # says whether it read its own.
+  hold = script "test-hold" ''
+    if grep -qx b-secret "$SECRET_FILE"; then echo yes; else echo no; fi >"$STATE_DIRECTORY/hold/read-own"
+    while [ ! -e /run/updater-test/release ]; do sleep 1; done
   '';
 
   repository = slug: {
@@ -142,7 +156,9 @@ in
         tasks = {
           bump = task bump;
           sneak = task sneak;
-          probe = task probe;
+          probe = task probe // {
+            credentials.SECRET = "/var/lib/test-secrets/a";
+          };
           deploy = task deploy // {
             refs = [ "refs/heads/deploy/*" ];
             deployRefs = [ "refs/heads/deploy/*" ];
@@ -153,10 +169,15 @@ in
         tasks.tick = task bump // {
           schedule = "*:*:00";
         };
+        tasks.hold = task hold // {
+          credentials.SECRET = "/var/lib/test-secrets/b";
+        };
       };
     };
 
-    # The App's key, made at boot; a key in the store is refused.
+    # The App's key, made at boot (a key in the store is refused), and the
+    # tasks' credentials, which anyone may read: InaccessiblePaths, not
+    # their modes, keeps them out of the tasks.
     systemd.services.test-app-key = {
       wantedBy = [ "multi-user.target" ];
       before = [ "fake-github.service" ];
@@ -170,6 +191,10 @@ in
         openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /var/lib/test-app-key/app.pem
         chmod 0400 /var/lib/test-app-key/app.pem
         openssl pkey -in /var/lib/test-app-key/app.pem -pubout -out /var/lib/test-app-key/app.pub
+        mkdir -p /var/lib/test-secrets
+        echo a-secret >/var/lib/test-secrets/a
+        echo b-secret >/var/lib/test-secrets/b
+        chmod 0644 /var/lib/test-secrets/a /var/lib/test-secrets/b
       '';
     };
     systemd.services.fake-github = {
@@ -339,6 +364,11 @@ in
             "push with its token": "no",
             "push as bump": "no",
             "push as b's tick": "no",
+            "read its credential": "yes",
+            "find it in its credentials directory": "yes",
+            "read its credential's file": "no",
+            "read b's credential's file": "no",
+            "read b's credential": "no",
         }, found
         assert tip("fleet-a") == before
         reasons = [a["answer"]["reasons"][0] for a in outcome("a", "probe")["answers"]]
@@ -359,6 +389,26 @@ in
         assert probe()["read the key"] == "no"
         machine.succeed("runuser -u updater-a -- cat /var/lib/test-app-key/app.pem")
         machine.succeed("chmod 0400 /var/lib/test-app-key/app.pem")
+
+    with subtest("a task reads its own credential, and not another repository's while that one runs"):
+        machine.succeed("systemctl start --no-block updater-b-hold.service")
+        machine.wait_until_succeeds("test -s /var/lib/updater-b/hold/read-own", timeout=120)
+        assert machine.succeed("cat /var/lib/updater-b/hold/read-own").strip() == "yes"
+        # It's there, for root, while b's task runs.
+        machine.succeed("grep -qx b-secret /run/credentials/updater-b-hold.service/SECRET")
+        found = probe()
+        assert {k: v for k, v in found.items() if "credential" in k} == {
+            "read its credential": "yes",
+            "find it in its credentials directory": "yes",
+            "read its credential's file": "no",
+            "read b's credential's file": "no",
+            "read b's credential": "no",
+        }, found
+        machine.succeed("touch /run/updater-test/release")
+        machine.wait_until_succeeds("[ $(systemctl show -p ActiveState --value updater-b-hold.service) = inactive ]", timeout=60)
+        assert outcome("b", "hold")["outcome"] == "idle", outcome("b", "hold")
+        # The value is in no unit's environment, only its file's path.
+        machine.fail("systemctl show -p Environment updater-a-probe.service updater-b-hold.service | grep -e a-secret -e b-secret")
 
     with subtest("only group updater connects, and only a repository's user is answered"):
         out = machine.fail("runuser -u mallory -- ${client} read-token")

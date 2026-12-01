@@ -578,6 +578,17 @@ in
       unit = good.systemd.services.updater-a-bump.serviceConfig;
       pusher = good.systemd.services."updater-pusher@".serviceConfig;
       socket = good.systemd.sockets.updater-pusher.socketConfig;
+      # a's task with a credential; b's has none.
+      credentialed = configWith {
+        a = a // {
+          tasks.bump = task // {
+            credentials.WEBHOOK = "/run/secrets/webhook";
+          };
+        };
+        b = repo "b";
+      };
+      withCredential = credentialed.systemd.services.updater-a-bump;
+      without = credentialed.systemd.services.updater-b-bump;
       results = {
         "a key in the store is refused" =
           refused "ethpandaops.updater.repositories.a.keyFile is in the Nix store"
@@ -721,6 +732,39 @@ in
             "updater-read-token"
           ] == [ ];
         "a task's limit stops it" = unit.TimeoutStartSec == "1h" && unit.MemoryMax == "4G";
+        "a credential in the store is refused" = refusedTask "credentials.WEBHOOK is in the Nix store" {
+          credentials.WEBHOOK = "${pkgs.hello}/webhook";
+        };
+        "a credential as a Nix path is refused" = refusedTask "credentials.WEBHOOK is a Nix path" {
+          credentials.WEBHOOK = ./server.nix;
+        };
+        "a credential that can't name a variable is refused" = refusedTask "credentials.\"web-hook\"" {
+          credentials."web-hook" = "/run/secrets/webhook";
+        };
+        "a valid credential passes" = lib.all (x: x.assertion) credentialed.assertions;
+        "a credential reaches its task's unit as a file" =
+          withCredential.serviceConfig.LoadCredential == [ "WEBHOOK:/run/secrets/webhook" ]
+          && withCredential.environment.WEBHOOK_FILE == "%d/WEBHOOK";
+        # NixOS writes Environment= unescaped, so systemd expands %d.
+        "the file's variable names the credentials directory" =
+          lib.hasInfix ''Environment="WEBHOOK_FILE=%d/WEBHOOK"''
+            credentialed.systemd.units."updater-a-bump.service".text;
+        "another repository's task gets no credential" =
+          !(without.serviceConfig ? LoadCredential) && !(without.environment ? WEBHOOK_FILE);
+        "no task reaches a credential's file" =
+          lib.all
+            (
+              s:
+              s.serviceConfig.InaccessiblePaths == [
+                "-/run/keys/a.pem"
+                "-/run/keys/b.pem"
+                "-/run/secrets/webhook"
+              ]
+            )
+            [
+              withCredential
+              without
+            ];
         "the updater's users may use the daemon" =
           lib.subtractLists good.nix.settings.allowed-users [
             "@users"

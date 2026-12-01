@@ -5,7 +5,9 @@
 # Three parts:
 #   - a decider per task, updater-<repository>-<task>.service: a oneshot
 #     on a timer, as the repository's own user (updater-<repository>), with
-#     no credential. updater-run fetches the repository with a read token
+#     no credential for GitHub: only the secrets its task lists in
+#     credentials, such as a webhook URL, which systemd loads for that unit
+#     alone. updater-run fetches the repository with a read token
 #     the pusher gives it, holds while the hold file is on the default
 #     branch's tip, and otherwise runs the task's command at that tip. The
 #     command calls updater-push for each ref it wants moved, and
@@ -243,9 +245,31 @@ let
         }
     );
 
+  # A secret's file on the host (what: its option; noun: what it holds), as
+  # systemd loads it: never a Nix path or a path in the store, which every
+  # user on the host can read.
+  outsideStore = what: noun: path: {
+    assertion = !builtins.isPath path && !lib.hasPrefix "${builtins.storeDir}/" path;
+    message = "${what} is ${
+      if builtins.isPath path then "a Nix path, which goes to the store" else "in the Nix store"
+    }, where every user on the host can read it. Give the ${noun}'s path on the host, such as a sops secret's.";
+  };
+
+  # Every secret's file: the keys, and every task's credentials. No task can
+  # reach any of them: systemd reads a task's own credentials before it
+  # sandboxes the unit. toString: a Nix path (refused) must not reach the
+  # store here.
+  secretFiles = lib.unique (
+    lib.mapAttrsToList (_: r: toString r.keyFile) repos
+    ++ lib.concatMap (
+      r: lib.concatMap (t: map toString (lib.attrValues t.credentials)) (lib.attrValues r.tasks)
+    ) (lib.attrValues repos)
+  );
+
   # A task's refs each in one class, and no state branch or proposal that
   # could be a branch hosts apply: such a branch would take any content (a
   # state branch's paths are free) or be rewritten (a proposal's history is).
+  # Its credentials are named as variables, and outside the store.
   taskAssertions =
     name: r: task: t:
     let
@@ -263,6 +287,15 @@ let
     ++ map (p: hostBranch "stateRefs" p p) t.stateRefs
     ++ lib.optional (t.proposalPrefix != null) (
       hostBranch "proposalPrefix" t.proposalPrefix "${t.proposalPrefix}*"
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (cred: path: [
+        {
+          assertion = builtins.match "[A-Za-z_][A-Za-z0-9_]*" cred != null;
+          message = "${at}.credentials.\"${cred}\": a credential's name is an environment variable's (letters, digits and _, not starting with a digit): the command finds it at \$${cred}_FILE.";
+        }
+        (outsideStore "${at}.credentials.${cred}" "secret" path)
+      ]) t.credentials
     );
 
   # Sandboxing every decider and the pusher share.
@@ -305,7 +338,7 @@ let
           "run"
           ".#update"
         ];
-        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary) and GH_REPO (the slug).";
+        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary), GH_REPO (the slug), and <name>_FILE for each of its credentials.";
       };
       schedule = lib.mkOption {
         type = lib.types.str;
@@ -366,7 +399,20 @@ let
           GIT_COMMITTER_NAME = "updater";
           GIT_COMMITTER_EMAIL = "updater@example.org";
         };
-        description = "Environment for the command, such as the identity its commits carry.";
+        description = "Environment for the command, such as the identity its commits carry. It's in the Nix store, which every user on the host can read: a secret goes in credentials.";
+      };
+      credentials = lib.mkOption {
+        type = lib.types.attrsOf lib.types.path;
+        default = { };
+        example = {
+          ROLLOUT_DISCORD_WEBHOOK = "/run/secrets/promoter-webhook";
+          KUBECONFIG = "/run/secrets/promoter-kubeconfig";
+        };
+        description = ''
+          Secrets for the command, by name: each a file on the host, such as a sops secret's path, never a Nix path or a store path (evaluation fails for either). systemd loads each with LoadCredential into the run's own credentials directory, which only the repository's user in this unit can read; no task can read the files themselves, nor the keys.
+
+          The command finds each at the path in <name>_FILE: ROLLOUT_DISCORD_WEBHOOK above as $ROLLOUT_DISCORD_WEBHOOK_FILE, which is $CREDENTIALS_DIRECTORY/ROLLOUT_DISCORD_WEBHOOK. A name is an environment variable's (letters, digits and _). A program that takes a secret's path in a variable of its own gets it from environment with systemd's %d, the credentials directory: `environment.KUBECONFIG = "%d/KUBECONFIG"` for kubectl.
+        '';
       };
     };
   };
@@ -462,12 +508,7 @@ in
         lib.mapAttrsToList (
           name: r:
           [
-            {
-              assertion = !builtins.isPath r.keyFile && !lib.hasPrefix "${builtins.storeDir}/" r.keyFile;
-              message = "ethpandaops.updater.repositories.${name}.keyFile is ${
-                if builtins.isPath r.keyFile then "a Nix path, which goes to the store" else "in the Nix store"
-              }, where every user on the host can read it. Give the key's path on the host, such as a sops secret's.";
-            }
+            (outsideStore "ethpandaops.updater.repositories.${name}.keyFile" "key" r.keyFile)
             {
               assertion = builtins.match "[a-z0-9][a-z0-9-]*" name != null && name != "pusher";
               message = "ethpandaops.updater.repositories.\"${name}\": a repository's name is lowercase letters, digits and -, and not \"pusher\" (it names users and units).";
@@ -604,6 +645,9 @@ in
             NIX_REMOTE = "daemon";
           }
           // t.environment
+          # Each credential's file, by systemd's %d (the unit's credentials
+          # directory): the path, never the secret.
+          // lib.mapAttrs' (cred: _: lib.nameValuePair "${cred}_FILE" "%d/${cred}") t.credentials
           // {
             UPDATER_REPOSITORY = name;
             UPDATER_TASK = task;
@@ -630,8 +674,16 @@ in
             StateDirectory = "updater-${name}";
             StateDirectoryMode = "0700";
             ReadWritePaths = [ (stateOf name) ];
-            # The keys are the pusher's alone, whatever their files' modes.
-            InaccessiblePaths = lib.mapAttrsToList (_: r': "-${toString r'.keyFile}") repos;
+            # The task's own secrets, read by systemd before it sandboxes the
+            # unit. toString: a Nix path (refused above) must not reach the
+            # store here.
+            LoadCredential = lib.mkIf (t.credentials != { }) (
+              lib.mapAttrsToList (cred: path: "${cred}:${toString path}") t.credentials
+            );
+            # The keys are the pusher's alone, and a task's credentials reach
+            # it only through its own credentials directory, whatever their
+            # files' modes.
+            InaccessiblePaths = map (p: "-${p}") secretFiles;
             ProtectProc = "invisible";
             MemoryMax = t.memoryMax;
             # A oneshot's run is its start, so this is its RuntimeMaxSec,
