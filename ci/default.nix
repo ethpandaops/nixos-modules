@@ -1,6 +1,7 @@
 # The scripts behind the reusable workflows in .github/workflows (host-check,
 # host-deploy, host-promote, update-nixpkgs, refresh-keys, bump-modules,
-# cve-scan, kernel-series, nixos-release). A host repo's workflow runs the
+# cve-scan, kernel-series, nixos-release, and fleet-plan and
+# fleet-deploy-plan for lib.mkFleet's). A host repo's workflow runs the
 # ones its own flake.lock pins:
 #   nix run --inputs-from . nixos-modules#host-deploy -- --host <host> --sha <commit>
 # so they move with the repo's nixos-modules lock, not with the workflow's
@@ -73,5 +74,8 @@ in
     ]
   );
   kernel-series = script "kernel-series" [ pkgs.gh ];
+  # lib.mkFleet's plans, for host-fleet-plan and host-fleet-deploy-plan.
+  fleet-plan = script "fleet-plan" [ ];
+  fleet-deploy-plan = script "fleet-deploy-plan" [ pkgs.gh ];
   nixos-release = script "nixos-release" [ pkgs.gh ];
 }

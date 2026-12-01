@@ -1,0 +1,97 @@
+# fleet leak-check <public checkout> [file...]: checks what's about to go
+# public, such as a pull request to a public repository, for anything of
+# this fleet's: the lines a branch adds and its commit messages, from base
+# to HEAD, and the files given (a pull request's title and body, a review
+# comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
+# pools), the addresses, MACs and drive serials clusters/ records, public
+# IPv4 addresses, the endpoints fleet.nix points hosts at, fleet.nix's
+# leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
+# read what it checks: a clean result means it read everything.
+#
+#   FLEET_LEAK_BASE=origin/main fleet leak-check ...   another base (origin/master)
+set -euo pipefail
+here=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a fleet repository"
+checkout=${1:?usage: fleet leak-check <public checkout> [file...]}
+shift
+base=${FLEET_LEAK_BASE:-origin/master}
+# Relative to where it's run, before this moves to the fleet's root.
+checkout=$(cd "$checkout" && pwd) || exit 2
+files=()
+for f in "$@"; do
+  [ -r "$f" ] || {
+    echo "can't read $f" >&2
+    exit 2
+  }
+  files+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")")
+done
+set -- "${files[@]}"
+cd "$here"
+[ -f fleet.nix ] || die "$here has no fleet.nix: run this inside a fleet repository"
+
+git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
+  echo "$checkout has no $base: fetch it, or set FLEET_LEAK_BASE" >&2
+  exit 2
+}
+
+fleet_load
+terms=$(mktemp)
+trap 'rm -f "$terms"' EXIT
+{
+  jq -r '.name, .repository, .repoName' "$FLEET_FLEET"
+  # Hosts by directory and configuration name, and pools.
+  jq -r 'keys[], .[].name' "$FLEET_INVENTORY"
+  find clusters -path '*/pools/*.nix' -printf '%f\n' | sed 's/\.nix$//'
+  # What clusters/ records about the hardware and network.
+  git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters || true
+  git grep -h -o -I -i -E '\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b' -- clusters || true
+  git grep -h -o -I -E '\b[A-Z0-9]{2}[0-9A-Z]{8,18}\b' -- 'clusters/*.nix' 'clusters/**/*.nix' | grep -E '[0-9]' | grep -E '[A-Z]' || true
+  # The endpoints fleet.nix points hosts at.
+  jq -r '(.tailnet.loginServer?, .logs.endpoint?) | select(. != null) | sub("^https?://"; "") | sub("[/:].*"; "")' "$FLEET_FLEET"
+  jq -r '.leakCheck.terms[]' "$FLEET_FLEET"
+} | awk 'length($0) >= 4' | sort -u >"$terms"
+[ -s "$terms" ] || {
+  echo "no terms to look for: the fleet's names couldn't be read" >&2
+  exit 2
+}
+
+patterns=$(jq -r '.leakCheck.patterns[]' "$FLEET_FLEET")
+allow=$(jq -r '.leakCheck.allow[]' "$FLEET_FLEET")
+ipv4='\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
+# An agent's thread trailer or a link to a thread. ([D] keeps this file
+# from matching itself.)
+agent='[A-Za-z-]*Thread-I[D]:|/threads/T-[0-9a-f]{8}'
+ip_ok='^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|0\.0\.0\.0|169\.254\.|255\.)'
+
+fail=0
+scan() {
+  local label=$1 text hits
+  text=$(cat)
+  hits=$(
+    {
+      grep -n -i -F -f "$terms" <<<"$text" || true
+      if [ -n "$patterns" ]; then
+        grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" |
+          { if [ -n "$allow" ]; then grep -v -F -f <(printf '%s\n' "$allow"); else cat; fi; } || true
+      fi
+      grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok awk -F: '$2 !~ ENVIRON["IP_OK"]' || true
+      grep -n -o -i -E "$agent" <<<"$text" || true
+    } | sort -t: -k1,1n -u
+  )
+  if [ -n "$hits" ]; then
+    fail=1
+    echo "LEAK in $label:"
+    echo "$hits"
+  fi
+}
+
+added=$(git -C "$checkout" diff "$base...HEAD") || exit 2
+messages=$(git -C "$checkout" log --format=%B "$base..HEAD") || exit 2
+scan "lines added since $base" < <(grep '^+' <<<"$added" || true)
+scan "commit messages since $base" <<<"$messages"
+for f in "$@"; do
+  scan "file $f" <"$f"
+done
+if [ "$fail" = 0 ]; then
+  echo "clean: $(grep -v '^+++ ' <<<"$added" | grep -c '^+' || true) added lines, $(git -C "$checkout" rev-list --count "$base..HEAD") commit messages${*:+, $*}; $(wc -l <"$terms") terms"
+fi
+exit "$fail"

@@ -608,6 +608,165 @@ in
     paths = lib.attrValues self.packages.x86_64-linux;
   };
 
+  # The fleet commands' and plans' own tests (tests/fleet): the gate runner,
+  # lib.sh, and the commands that decide what CI deploys or passes, each
+  # against the inputs that must stop it.
+  fleet-scripts =
+    pkgs.runCommand "fleet-scripts"
+      {
+        nativeBuildInputs = with pkgs; [
+          bash
+          coreutils
+          diffutils
+          findutils
+          gawk
+          git
+          gnugrep
+          gnused
+          hostname
+          jq
+          procps
+          util-linux
+          yq-go
+        ];
+      }
+      ''
+        cd ${self}
+        bash tests/fleet/run.sh
+        touch $out
+      '';
+
+  # lib.mkFleet refuses each malformed layout in tests/fleet/fixtures with
+  # the problem it has, and builds the one that's fine.
+  fleet-rules =
+    let
+      fixture =
+        name:
+        self.lib.mkFleet {
+          self = { };
+          inherit nixpkgs;
+          root = ./fleet/fixtures + "/${name}";
+        };
+      refused = {
+        disabled-with-hosts = "staging is disabled in fleet.nix but has hosts";
+        enabled-without-hosts = "staging is enabled in fleet.nix but has no hosts";
+        orphan-environment = "clusters/qa isn't an environment in fleet.nix";
+        missing-cluster-nix = "clusters/production/cluster.nix is missing";
+        missing-host-json = "clusters/production/hosts/a/host.json is missing";
+        bad-host-json = "clusters/production/hosts/a/host.json needs \"installed\"";
+        installed-without-age = "an installed host has an age recipient";
+        duplicate-names = "two hosts are both configuration a";
+        unknown-layout = "fleet.nix is for layout 2";
+        unfilled = "fleet.nix: logs.endpoint is still REPLACE";
+      };
+      results =
+        lib.mapAttrsToList (
+          name: want:
+          let
+            f = fixture name;
+          in
+          {
+            inherit name;
+            ok =
+              !(builtins.tryEval (builtins.attrNames f.nixosConfigurations)).success
+              && lib.any (lib.hasInfix want) f.fleetProblems;
+            saw = f.fleetProblems;
+          }
+        ) refused
+        ++ [
+          {
+            name = "typo";
+            ok = !(builtins.tryEval (fixture "typo").fleet.name).success;
+            saw = [ "a misspelt key in fleet.nix should stop evaluation" ];
+          }
+          {
+            name = "example";
+            ok =
+              (fixture "example").fleetProblems == [ ]
+              &&
+                builtins.attrNames (fixture "example").nixosConfigurations == [
+                  "production-node-001"
+                  "staging-node-001"
+                ];
+            saw = (fixture "example").fleetProblems;
+          }
+        ];
+      bad = lib.filter (r: !r.ok) results;
+    in
+    assert lib.assertMsg (bad == [ ]) (
+      "lib.mkFleet let these fixtures through, or refused them for something else: "
+      + lib.concatMapStringsSep "; " (r: "${r.name}: ${toString r.saw}") bad
+    );
+    pkgs.writeText "fleet-rules" "${toString (builtins.length results)} fixtures\n";
+
+  # The example fleet as lib.mkFleet builds it: each host's system
+  # evaluates (instantiated, not built), the build-free views and
+  # .sops.yaml are what scripts expect, and the workflows it generates lint.
+  fleet-example =
+    let
+      example = self.lib.mkFleet {
+        self = { };
+        inherit nixpkgs;
+        root = ./fleet/fixtures/example;
+      };
+      files = example.fleetRender {
+        rev = "0123456789abcdef0123456789abcdef01234567";
+        hash = "0";
+      };
+      views =
+        assert lib.assertMsg (
+          example.inventory.staging-node-001.logsUser == "host-staging-node-001"
+          && example.inventory.staging-node-001.deployBranch == "deploy/staging-node-001"
+          &&
+            example.inventory.staging-node-001.secrets == {
+              cluster = [ "admin-webhook" ];
+              host = [
+                "comin-deploy-key"
+                "otlp-password"
+                "tailscale-authkey"
+              ];
+            }
+          && example.ci.autoTargets == [ ]
+          && example.fleet.webhooks.admin.production == "example-production admin"
+          && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
+        ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
+        builtins.toJSON {
+          inherit (example) inventory ci;
+        };
+    in
+    pkgs.runCommand "fleet-example"
+      {
+        nativeBuildInputs = [
+          pkgs.actionlint
+          pkgs.jq
+          pkgs.shellcheck
+          pkgs.yq-go
+        ];
+        # Instantiated at evaluation; without its context a drvPath doesn't
+        # make the check build each system.
+        systems = lib.mapAttrsToList (
+          _: h: builtins.unsafeDiscardStringContext h.config.system.build.toplevel.drvPath
+        ) example.nixosConfigurations;
+        inherit views;
+        files = builtins.toJSON files;
+        passAsFile = [ "files" ];
+      }
+      ''
+        mkdir -p repo && cd repo
+        n=$(jq -e 'length' "$filesPath")
+        [ "$n" -gt 0 ] || { echo "no generated files"; exit 1; }
+        jq -r 'keys[]' "$filesPath" >../paths
+        while IFS= read -r path; do
+          mkdir -p "$(dirname "$path")"
+          jq -er --arg p "$path" '.[$p]' "$filesPath" >"$path"
+          yq 'true' "$path" >/dev/null || { echo "$path doesn't parse"; exit 1; }
+        done <../paths
+        [ "$(find . -type f | wc -l)" -eq "$n" ] || { echo "wrote $(find . -type f | wc -l) of $n files"; exit 1; }
+        actionlint -config-file .github/actionlint.yaml .github/workflows/*.yaml
+        echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
+        touch $out
+      '';
+
   formatting = pkgs.runCommand "formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
     cd ${self}
     find . -name '*.nix' -print0 | xargs -0 nixfmt --check
