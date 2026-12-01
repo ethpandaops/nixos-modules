@@ -256,6 +256,12 @@ grep -q 'repository = "example/nixos-green";' fleet.nix && grep -q 'name = "gree
   grep -q 'nixpkgs/nixos-test"' flake.nix && [ -e flake.lock ] || fail_case "fleet.nix or flake.nix isn't what init writes"
 [ "$(grep -c '"REPLACE"' fleet.nix)" = 8 ] || fail_case "fleet.nix has $(grep -c '"REPLACE"' fleet.nix) REPLACE values, want 8"
 
+case_ "init: once its REPLACE values are filled, nothing it wrote holds back the deploy workflow or fleet placeholders"
+sed -i 's/"REPLACE"/"filled"/g' fleet.nix
+# What host-deploy and the other pushing workflows refuse to run past.
+expect_exit 0 bash -c 'source "$1"; placeholders error' _ "$ROOT/ci/lib.sh"
+expect_exit 0 fleet-placeholders && expect_out '^REPLACE markers: 0$'
+
 case_ "init: a checkout that has a fleet already is refused, and nothing changes"
 before=$(cat fleet.nix)
 expect_exit 2 env FLEET_NIXPKGS_REF=nixos-test fleet-init example/nixos-green && expect_out 'exists already'
