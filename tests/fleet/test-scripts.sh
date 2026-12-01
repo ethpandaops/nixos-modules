@@ -241,6 +241,44 @@ expect_exit 2 env FLEET_LEAK_BASE=origin/nowhere fleet-leak-check "$pub" && expe
 expect_exit 2 fleet-leak-check "$pub" "$WORK/missing.md" && expect_no_out '^clean'
 unset FLEET_FLEET FLEET_INVENTORY
 
+# ---------------------------------------------------------------- fleet new-host
+
+stub nix '
+case "$*" in
+"eval --json .#fleet") cat "$STUB/fleet.json" ;;
+"eval --json .#inventory.staging-b") echo "{\"env\": \"staging\", \"name\": \"b\"}" ;;
+*) echo "nix stub: no answer for $*" >&2; exit 1 ;;
+esac'
+nh=$WORK/new-host
+git init -q "$nh"
+cd "$nh" || exit 1
+echo '{ }' >fleet.nix
+# staging is off, so new-host writes the host and stops before the
+# generated files.
+fleet_json() { # [nixosRelease json]
+  jq -n --argjson r "${1:-\"26.11\"}" '{environments: [{name: "staging", enable: false, deploy: "auto"}],
+    naming: "env-node", modules: ["default", "static-network"], deployKey: "sops", logs: null,
+    tailnet: null, hosts: {staging: []}, nixosRelease: $r}' >"$STUB/fleet.json"
+}
+
+case_ "new-host: a new host's stateVersion is the locked nixpkgs's release"
+fleet_json
+expect_exit 0 fleet-new-host staging a --address 198.51.100.10
+grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/a/default.nix ||
+  fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/a/default.nix), want 26.11"
+
+case_ "new-host --from: the copy gets the locked release, not the source host's"
+mkdir -p clusters/staging/hosts/b
+printf '# b: a host\n{\n  system.stateVersion = "25.11";\n}\n' >clusters/staging/hosts/b/default.nix
+expect_exit 0 fleet-new-host staging c --from staging-b
+grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/c/default.nix ||
+  fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/c/default.nix), want 26.11"
+
+case_ "new-host: a fleet that doesn't say its release gets no host"
+fleet_json null
+expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
+[ ! -e clusters/staging/hosts/d ] && [ ! -e install-files/staging-d ] || fail_case "it wrote host d anyway"
+
 # ---------------------------------------------------------------- fleet init
 
 stub nix '[ "$1 $2" = "flake lock" ] && [ ! -e "$STUB/lock-fails" ] && echo "{}" >flake.lock'
