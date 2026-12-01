@@ -118,7 +118,8 @@ class Fleet(unittest.TestCase):
                 "GIT_CONFIG_NOSYSTEM": "1",
             }
         )
-        os.environ.pop("ROLLOUT_DISCORD_WEBHOOK", None)
+        for var in ("ROLLOUT_DISCORD_WEBHOOK", "GITHUB_RUN_ID", "GITHUB_SERVER_URL"):
+            os.environ.pop(var, None)
         for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
             os.environ[var] = "Test"
         for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
@@ -478,34 +479,72 @@ class Notify(Fleet):
 
     def main(self, env):
         argv = ["host-promote", "--env", env, "--repo", str(self.work), "--apply"]
-        err = io.StringIO()
-        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = promote.main()
+        self.log = out.getvalue()
         return code, err.getvalue()
 
-    def test_a_slack_url_gets_slack_json_and_a_plain_one_discord_json(self):
-        for path in ("/api/webhooks/1/tok/slack", "/api/webhooks/1/tok/slack?thread_id=2", "/api/webhooks/1/tok"):
+    def fields(self, body):
+        return {f["name"]: f["value"] for f in body["embeds"][0]["fields"]}
+
+    def test_a_slack_url_gets_text_and_a_plain_one_an_embed(self):
+        embed = {"title": "T", "description": "D", "color": 1, "fields": []}
+        for path in ("/api/webhooks/1/tok/slack?thread_id=2", "/api/webhooks/1/tok"):
             os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url(path)
-            promote.notify("fleet staging: moved s1", True)
+            promote.notify("fleet promoter", embed, True)
         self.assertEqual(
             self.posts,
             [
-                ("/api/webhooks/1/tok/slack", {"text": "fleet staging: moved s1"}),
-                ("/api/webhooks/1/tok/slack?thread_id=2", {"text": "fleet staging: moved s1"}),
-                ("/api/webhooks/1/tok", {"content": "fleet staging: moved s1"}),
+                ("/api/webhooks/1/tok/slack?thread_id=2", {"text": "fleet promoter: T\nD"}),
+                ("/api/webhooks/1/tok", {"username": "fleet promoter", "allowed_mentions": {"parse": []}, "embeds": [embed]}),
             ],
         )
-        self.assertEqual(promote.webhook_body("https://hooks.slack.com/services/T/B/x", "m"), {"text": "m"})
         self.assertEqual(promote.NOTIFY_FAILED, [])
 
-    def test_a_run_whose_notice_posts_succeeds(self):
-        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok/slack")
+    def test_a_roll_posts_its_start_and_its_end_and_logs_each_host(self):
+        os.environ.update({"ROLLOUT_DISCORD_WEBHOOK": self.url("/api/webhooks/1/tok"), "GITHUB_RUN_ID": "7"})
+        commit = f"[{self.c1[:12]}](https://github.com/example/fleet/commit/{self.c1})"
+        run = "[GitHub Actions](https://github.com/example/fleet/actions/runs/7)"
+
         code, err = self.main("staging")
         self.assertEqual(code, 0, err)
-        self.assertIn("moved s1", self.posts[-1][1]["text"])
+        self.assertEqual(len(self.posts), 1, self.posts)
+        path, body = self.posts[0]
+        self.assertEqual((body["username"], body["allowed_mentions"]), ("fleet promoter", {"parse": []}))
+        embed = body["embeds"][0]
+        self.assertEqual((embed["title"], embed["description"], embed["color"]), (f"Rolling {self.c1[:12]} to staging", "change", promote.COLORS["info"]))
+        self.assertEqual(
+            self.fields(body),
+            {"Target": commit, "Why": "new target", "Hosts": "1", "Fleet": "fleet", "Environment": "staging", "Severity": "info", "Run": run},
+        )
+        self.assertIn(f"fleet staging: moved s1 to {self.c1[:12]} (switch), from {self.c0[:12]}", self.log)
+
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.posts), 2, self.posts)
+        body = self.posts[1][1]
+        self.assertEqual(body["embeds"][0]["title"], f"staging converged on {self.c1[:12]}")
+        self.assertEqual(body["embeds"][0]["color"], promote.COLORS["ok"])
+        f = self.fields(body)
+        self.assertEqual((f["Target"], f["Hosts"], f["Class"]), (commit, "1 moved, 0 unchanged", "switch"))
+        self.assertRegex(f["Took"], r"^\d+ min$")
+        self.assertIn(f"fleet staging: s1 settled on {self.c1[:12]}", self.log)
+
+    def test_a_host_that_rolled_back_posts_a_halt(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok")
+        self.main("staging")
+        self.set_cluster({"s1": self.c0, "p1": self.c0, "p2": self.c0}, s1={"rollbacks": 1})
+        code, _ = self.main("staging")
+        self.assertEqual(code, 1)
+        embed = self.posts[-1][1]["embeds"][0]
+        self.assertEqual((embed["title"], embed["color"]), ("staging halted: s1 rolled back", promote.COLORS["critical"]))
+        self.assertIn("`resume`", embed["description"])
+        self.assertEqual(self.fields(self.posts[-1][1])["Host"], "s1")
 
     def test_a_refused_notice_fails_the_run_after_the_move_is_saved(self):
-        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone/slack")
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone")
         code, err = self.main("staging")
         self.assertEqual(code, 1)
         self.assertIn("::error::", err)
