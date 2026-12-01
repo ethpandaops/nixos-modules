@@ -1,4 +1,4 @@
 {
   nixpkgs.hostPlatform = "x86_64-linux";
-  networking.nameservers = [ "192.0.2.53" ];
+  networking.nameservers = [ "198.51.100.53" ];
 }
