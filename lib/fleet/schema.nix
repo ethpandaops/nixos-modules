@@ -195,7 +195,7 @@ in
       allow = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Fixed strings a pattern may match that are public anyway.";
+        description = "Fixed strings a term or pattern may match that are public anyway, such as a pool named by a common word.";
       };
     };
     ci = {

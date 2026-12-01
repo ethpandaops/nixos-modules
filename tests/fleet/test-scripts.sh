@@ -171,13 +171,16 @@ git -C "$pub" update-ref refs/remotes/origin/master HEAD
 cat >"$WORK/fleet.json" <<'JSON'
 {"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
  "tailnet": {"loginServer": "https://login.internal.example.org", "tags": ["tag:x"]}, "logs": null,
- "leakCheck": {"terms": ["Project Orion"], "patterns": ["example/nixos-[a-z0-9-]+"], "allow": ["example/nixos-modules"]}}
+ "leakCheck": {"terms": ["Project Orion"], "patterns": ["example/nixos-[a-z0-9-]+"], "allow": ["example/nixos-modules", "server"]}}
 JSON
 cat >"$WORK/inventory.json" <<'JSON'
 {"staging-blue-007": {"name": "blue-007", "env": "staging"}}
 JSON
 mkdir -p "$repo/clusters/staging/hosts/blue-007"
 printf '{ ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f"; }\n' >"$repo/clusters/staging/hosts/blue-007/default.nix"
+mkdir -p "$repo/clusters/staging/pools"
+echo '{ }' >"$repo/clusters/staging/pools/server.nix"
+echo '{ }' >"$repo/clusters/staging/pools/gpu-orion.nix"
 git add clusters && git commit -q -m hosts
 export FLEET_FLEET=$WORK/fleet.json FLEET_INVENTORY=$WORK/inventory.json
 leak() { # <file content> [commit message]
@@ -205,6 +208,11 @@ expect_exit 1 leak "for Project Orion" && expect_out 'LEAK'
 expect_exit 1 leak "like example/nixos-otherfleet does" && expect_out 'nixos-otherfleet'
 expect_exit 1 leak "generic" $'a change\n\nAgent-Thread-''ID: T-1' && expect_out 'commit messages'
 expect_exit 1 leak "see https://agent.example.org/threads/T-""0123abcd-0000" && expect_out 'threads/T-0123abcd'
+
+case_ "leak-check: a pool named by a word fleet.nix allows doesn't block prose; another pool, or a host on the same line, does"
+expect_exit 0 leak "the loginServer of a server's resolvers" && expect_out '^clean'
+expect_exit 1 leak "for the gpu-orion pool" && expect_out 'gpu-orion'
+expect_exit 1 leak "a server like blue-007" && expect_out 'blue-007' && expect_no_out ':server'
 
 case_ "leak-check: a pull request body given as a file is checked too"
 echo "Ported from blue-007" >"$WORK/body.md"
