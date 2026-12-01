@@ -845,6 +845,17 @@ in
             rev = "0123456789abcdef0123456789abcdef01234567";
             hash = "0";
           };
+      # With fleet.nix's promote job off, it runs only by dispatch.
+      promoterOffFiles =
+        (self.lib.mkFleet {
+          self = { };
+          inherit nixpkgs;
+          root = ./fleet/fixtures/promoter-off;
+        }).fleetRender
+          {
+            rev = "0123456789abcdef0123456789abcdef01234567";
+            hash = "0";
+          };
       views =
         assert lib.assertMsg (
           example.inventory.staging-node-001.logsUser == "host-staging-node-001"
@@ -863,6 +874,8 @@ in
           && !(promoterFiles ? ".github/workflows/deploy.yaml")
           && promoterFiles ? ".github/workflows/promote.yaml"
           && lib.hasInfix "schedule:" promoterFiles.".github/workflows/promote.yaml"
+          && !(lib.hasInfix "schedule:" promoterOffFiles.".github/workflows/promote.yaml")
+          && lib.hasInfix "workflow_dispatch:" promoterOffFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
@@ -886,9 +899,11 @@ in
         inherit views;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
+        promoterOffFiles = builtins.toJSON promoterOffFiles;
         passAsFile = [
           "files"
           "promoterFiles"
+          "promoterOffFiles"
         ];
       }
       ''
@@ -910,6 +925,7 @@ in
         }
         write "$filesPath" repo
         write "$promoterFilesPath" promoter
+        write "$promoterOffFilesPath" promoter-off
         n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out
