@@ -348,4 +348,51 @@ case_ "init: a lock that fails fails init"
 touch "$STUB/lock-fails"
 expect_exit 1 env FLEET_NIXPKGS_REF=nixos-test fleet-init example/nixos-green && expect_out 'nix flake lock failed'
 
+# ---------------------------------------------------------------- fleet install's gate
+
+# Only the gate runs: every check that needs the network or a key fails, so
+# the install stops there; what's asserted is the placeholders check's line.
+stub nix 'exit 1'
+stub gh 'exit 1'
+stub ssh 'exit 255'
+inst=$WORK/install
+git init -q "$inst"
+cd "$inst" || exit 1
+mkdir -p clusters/production/hosts/h1 clusters/production/hosts/h2 "$WORK/install-record"
+echo '{ }' >fleet.nix
+echo '{ }' >clusters/production/cluster.nix
+printf '{\n  ethpandaops.network.mac = "02:00:00:00:00:0a"; # REPLACE: the uplink MAC\n  # REPLACE: the deploy key, which ./secrets.yaml holds\n}\n' >clusters/production/hosts/h1/default.nix
+echo 'comin-deploy-key: REPLACE' >clusters/production/hosts/h1/secrets.yaml
+printf '{ x = 1; } # REPLACE: another host'"'"'s\n' >clusters/production/hosts/h2/default.nix
+git add -A && git commit -q -m fleet
+jq -n '{repository: "example/nixos-blue", externalChecks: []}' >"$WORK/install-fleet.json"
+jq -n '{h1: {name: "h1", env: "production", installed: false, address: "198.51.100.7",
+  deployKey: "sops", deployBranch: "deploy/h1", ageRecipient: "age1example", secrets: {}}}' >"$WORK/install-inventory.json"
+install_gate() {
+  env FLEET_FLEET="$WORK/install-fleet.json" FLEET_INVENTORY="$WORK/install-inventory.json" \
+    FLEET_RECORD_DIR="$WORK/install-record" timeout 120 fleet-install h1 --target root@198.51.100.7
+}
+
+case_ "install: a REPLACE marker in the host's files stops the gate, and names the line"
+expect_exit 2 install_gate && expect_out '^FAIL .*placeholders' &&
+  expect_out 'clusters/production/hosts/h1/default.nix:2:.*REPLACE: the uplink MAC' &&
+  expect_out 'clusters/production/hosts/h1/default.nix:3:.*which ./secrets.yaml holds'
+expect_no_out 'hosts/h2/' && expect_no_out 'hosts/h1/secrets.yaml'
+
+case_ "install: so do markers in fleet.nix and the environment's own files"
+echo '# REPLACE: the fleet' >>fleet.nix
+echo '# REPLACE: the environment' >>clusters/production/cluster.nix
+sed -i -e 's/"02:00:00:00:00:0a"; # REPLACE: the uplink MAC/"02:00:00:00:00:0a";/' -e '/which .\/secrets.yaml holds/d' clusters/production/hosts/h1/default.nix
+git commit -q -am markers
+expect_exit 2 install_gate && expect_out '^FAIL .*placeholders' && expect_out '^ *fleet.nix:2:' &&
+  expect_out 'clusters/production/cluster.nix:2:'
+
+case_ "install: with none left in what configures the host, the check passes and says what it read"
+git checkout -q HEAD~1 -- fleet.nix clusters/production/cluster.nix
+git commit -q -am filled
+expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'none in 3 files'
+# A host directory holding no secrets.yaml is counted all the same.
+git rm -q clusters/production/hosts/h1/secrets.yaml && git commit -q -m no-secrets
+expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'none in 3 files'
+
 finish
