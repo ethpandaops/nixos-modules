@@ -371,17 +371,13 @@ let
     // lib.optionalAttrs ci.promoter {
       ".github/workflows/promote.yaml" = header rev hash + ''
         # The promoter for the "promoter" environments: one node at a time to
-        # the target commit, behind rollout/plan.nix's gates. Every 10 minutes
-        # for each of them in turn once one has an installed host (fleet.nix
-        # ci.jobs.promote), and by dispatch to resume a halt, abandon a
-        # target or approve a commit; a dispatch with apply off is a dry run.
+        # the target commit, behind rollout/plan.nix's gates. ${promoteWhen}
         # Each environment's read-only kubeconfig is the secret
-        # KUBECONFIG_<ENVIRONMENT>; CI_WEBHOOK gets the notices.
+        # KUBECONFIG_<ENVIRONMENT>; CI_WEBHOOK gets the notices, and a run
+        # that applies without it fails.
         name: promote
         on:
-          schedule:
-            - cron: "*/10 * * * *"
-          workflow_dispatch:
+        ${promoteSchedule}  workflow_dispatch:
             inputs:
               environment:
                 description: Which environment
@@ -432,6 +428,15 @@ let
               discord-webhook: ''${{ secrets.CI_WEBHOOK }}
       '';
     };
+
+  # The promoter's schedule, only when fleet.nix lets it act: off, a run
+  # every 10 minutes would only say so.
+  promoteWhen =
+    if ci.jobs.promote then
+      "Every 10 minutes\n# for each of them in turn once one has an installed host (fleet.nix\n# ci.jobs.promote), and by dispatch to resume a halt, abandon a\n# target or approve a commit; a dispatch with apply off is a dry run."
+    else
+      "By dispatch only:\n# fleet.nix sets ci.jobs.promote = false. A run, or a resume, an abandon\n# or an approve; a dispatch with apply off is a dry run.";
+  promoteSchedule = lib.optionalString ci.jobs.promote "  schedule:\n    - cron: \"*/10 * * * *\"\n";
 
   runnerLabels =
     let

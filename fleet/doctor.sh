@@ -7,7 +7,10 @@
 # doesn't answer) FAILS. Nothing here writes anywhere but logs/.
 #
 #   fleet doctor                    repo, secrets, github, external
-#   fleet doctor --live             and the installed hosts over SSH
+#   fleet doctor --live             and the installed hosts over SSH: each
+#                                   runs its branch's tip, and a host whose
+#                                   deploy key is a file on it (fleet.nix
+#                                   deployKey) holds GitHub's "comin <config>"
 #   fleet doctor --only repo,github only those sections: a pass is PARTIAL and
 #                                   exits 3, never 0
 #
@@ -250,25 +253,47 @@ deploy_keys() {
   echo "$n installed hosts each have a read-only key \"comin <config>\"; $(jq length <<<"$keys") keys in all, none writable"
 }
 
+# ssh_user: who --live logs in to hosts as.
+ssh_user() {
+  echo "${FLEET_SSH_USER:-$(gh api user --jq .login 2>/dev/null || echo "$USER")}"
+}
+
+# deploy_key_matches <config>: GitHub's "comin <config>" is the key the host
+# holds: the one in its secrets.yaml (deployKey sops), or, with deployKey
+# file, the one on the host, read over SSH, so it's a --live check then.
 deploy_key_matches() {
-  local cfg=$1 host keys pub
+  local cfg=$1 host keys pub where address file
   host=$(host_json "$cfg") || return 2
-  [ "$(field "$host" .deployKey)" = sops ] || {
-    echo "$cfg's deploy key is a file on the host (fleet.nix deployKey); --live compares it"
-    return 0
-  }
-  keys=$(gh_json "repos/$repo/keys") || return 2
-  pub=$(decrypted "$(host_dir "$host")/secrets.yaml" comin-deploy-key | ssh-keygen -y -f /dev/stdin 2>/dev/null | cut -d' ' -f1,2) || true
-  [ -n "$pub" ] || {
-    echo "couldn't derive the public key from comin-deploy-key"
+  keys=$(gh_json "repos/$repo/keys") || {
+    echo "fix: this needs admin on $repo"
     return 2
   }
-  jq -e --arg t "comin $cfg" --arg k "$pub" 'any(.[]; .title == $t and (.key | startswith($k)))' <<<"$keys" >/dev/null || {
-    echo "GitHub's \"comin $cfg\" isn't the key in $cfg's secrets.yaml"
-    echo "fix: fleet secrets deploy-key $cfg after deleting the stale one on GitHub"
+  if [ "$(field "$host" .deployKey)" = sops ]; then
+    where="its secrets.yaml"
+    pub=$(decrypted "$(host_dir "$host")/secrets.yaml" comin-deploy-key | ssh-keygen -y -f /dev/stdin 2>/dev/null | cut -d' ' -f1,2) || true
+  else
+    file=$(field "$host" .deployKeyFile) || return 2
+    address=$(field "$host" .address) || {
+      echo "host.json has no address to read $file from"
+      return 2
+    }
+    where="$file on the host"
+    pub=$(FLEET_SSH_TIMEOUT=60 ssh_to "$(ssh_user)@$address" "sudo -n ssh-keygen -y -f $(printf %q "$file")" | cut -d' ' -f1,2) || true
+  fi
+  [ -n "$pub" ] || {
+    echo "couldn't derive the public key from $where"
+    return 2
+  }
+  jq -e --arg t "comin $cfg" --arg k "$pub" 'any(.[]; .title == $t and .read_only == true and (.key | startswith($k)))' <<<"$keys" >/dev/null || {
+    echo "GitHub has no read-only \"comin $cfg\" with the key in $where"
+    if [ "$(field "$host" .deployKey)" = sops ]; then
+      echo "fix: fleet secrets deploy-key $cfg after deleting the stale one on GitHub"
+    else
+      echo "fix: on GitHub, delete the host's key under any other title and add its public key (ssh-keygen -y -f $file on the host) as \"comin $cfg\", read-only"
+    fi
     return 1
   }
-  echo "GitHub's \"comin $cfg\" is the key in its secrets.yaml"
+  echo "GitHub's read-only \"comin $cfg\" is the key in $where"
 }
 
 deploy_branches() {
@@ -299,7 +324,9 @@ if on github; then
   check repo-settings "$repo is private and can't be forked" repo_settings
   check ci-webhook "the CI_WEBHOOK Actions secret is set" ci_webhook_secret
   check deploy-keys "each installed host has its read-only deploy key, and no key can write" deploy_keys
+  # A host whose key is a file on it is compared in --live, over SSH.
   for cfg in "${installed[@]}"; do
+    [ "$(host_json "$cfg" | jq -r .deployKey)" = sops ] || continue
     check "deploy-key-$cfg" "GitHub's deploy key is the one $cfg holds" deploy_key_matches "$cfg"
   done
   check deploy-branches "each installed host's deploy branch exists and is on master" deploy_branches
@@ -335,7 +362,7 @@ live_host() {
     echo "host.json has no address"
     return 2
   }
-  user=${FLEET_SSH_USER:-$(gh api user --jq .login 2>/dev/null || echo "$USER")}
+  user=$(ssh_user)
   out=$(FLEET_SSH_TIMEOUT=60 ssh_to "$user@$address" \
     'sudo -n cat /var/lib/nixhost-deploy/deployed.json; echo ---; sudo -n cat /run/nixhost/checks/status.json; echo ---; systemctl is-active comin') || {
     echo "couldn't read the host over SSH as $user@$address"
@@ -367,6 +394,8 @@ if on live; then
   require_some "installed hosts to check live" "${#installed[@]}"
   for cfg in "${installed[@]}"; do
     check "live-$cfg" "$cfg runs its deploy branch's tip and its health checks pass" live_host "$cfg"
+    [ "$(host_json "$cfg" | jq -r .deployKey)" != file ] ||
+      check "deploy-key-$cfg" "GitHub's deploy key is the one $cfg holds" deploy_key_matches "$cfg"
   done
 fi
 
