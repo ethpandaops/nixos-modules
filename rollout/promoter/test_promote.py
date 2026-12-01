@@ -540,6 +540,26 @@ class Promote(Fleet):
         self.assertIn("no host of this environment runs NixOS yet", out)
         self.assertEqual(self.remote_ref("deploy/s1"), "")
 
+    def test_an_installed_host_without_its_deploy_branch_fails_the_run(self):
+        # lib.mkFleet's fleet install pushes the branch first, so an installed
+        # host without one lost it; converging without it would stage a
+        # commit it never ran, though its sibling still has its branch.
+        self.git("push", "-q", "origin", ":refs/heads/deploy/p2")
+        self.plan["hosts"]["p2"]["installed"] = True
+        self.write("plan.json", self.plan)
+        code, out = self.run_env("production")
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error::fleet production: P2 is installed but origin has no deploy/p2", out)
+        self.assertEqual(self.state("production"), {})
+
+    def test_a_host_the_plan_cant_tell_is_installed_may_lack_its_deploy_branch(self):
+        # Outside lib.mkFleet a host without its branch isn't migrated yet,
+        # while its sibling's branch shows the remote is the right one.
+        self.git("push", "-q", "origin", ":refs/heads/deploy/p2")
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("::error::", out)
+
     def test_an_environment_the_plan_lists_no_host_for_moves_nothing(self):
         self.plan["environments"]["staging"]["waves"] = []
         del self.plan["hosts"]["s1"]

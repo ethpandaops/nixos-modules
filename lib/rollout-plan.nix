@@ -114,9 +114,12 @@ let
       node = c.ethpandaops.kubernetes.nodeName;
       deployBranch = c.ethpandaops.deploy.branch;
       # lib.mkFleet's host.json says whether the host runs this configuration
-      # yet; one that doesn't has no deploy branch. Any other host counts as
-      # installed, so the promoter fails when none of them has its branch.
-      installed = c.ethpandaops.fleet.inventory.installed or true;
+      # yet. `fleet install` pushes its deploy branch first, so an installed
+      # one without its branch is a fault, and one that isn't installed has
+      # none yet. For any other host it's null: a host without its branch
+      # may not be migrated yet, and the promoter fails only when none of
+      # them has one.
+      installed = c.ethpandaops.fleet.inventory.installed or null;
       readinessMinutes = (lib.foldl' lib.max 0 (map (check: check.timeout) readiness) + 59) / 60;
       trialMinutes = if trial.enable then (trial.deadline + 59) / 60 else 0;
       signers =
