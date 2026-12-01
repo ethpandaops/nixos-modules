@@ -44,6 +44,49 @@ if [ -n "$upstream" ] && [ -n "$source_head" ]; then
   fi
 fi
 
+# A tip comin won't deploy for its signature. With allowedSignersFile set,
+# comin skips a commit no listed key signed and keeps running what it has,
+# saying so only in its own journal at info level. So read comin's own
+# verdict (comin status) and say it where people look: a metric, and a
+# notice to the admins once per tip, again each day it stays.
+signed=$(setting .signed)
+signature_ok=""
+unsigned=""
+unsigned_file=$STATE_DIR/unsigned-tip
+if [ -n "$signed" ]; then
+  signature_ok=0
+  if status=$(timeout 30 comin status --json --unix-socket-path "$(setting .cominSocket)" 2>/dev/null) &&
+    repo=$(jq -ce '.fetcher.git_repository_status | objects' <<<"$status" 2>/dev/null); then
+    signature_ok=1
+    tip=$(jq -r '.selected_commit_id // ""' <<<"$repo")
+    if [ -n "$tip" ] && [ "$(jq -r '.selected_commit_should_be_signed' <<<"$repo")" = true ] &&
+      [ "$(jq -r '.selected_commit_signed' <<<"$repo")" != true ]; then
+      unsigned=1
+      tip_branch=$(jq -r '.selected_branch_name // ""' <<<"$repo")
+      tip_msg=$(jq -r '.selected_commit_msg // "" | split("\n")[0] | .[0:100]' <<<"$repo")
+      # unsigned-tip: "<tip> <when last noticed>", then since when.
+      noted_tip="" noted_at=0 since=$now
+      if [ -r "$unsigned_file" ]; then
+        read -r noted_tip noted_at <"$unsigned_file" || true
+        [ "$noted_tip" = "$tip" ] && since=$(sed -n 2p "$unsigned_file") || noted_at=0
+      fi
+      [[ $noted_at =~ ^[0-9]+$ ]] || noted_at=0
+      [[ $since =~ ^[0-9]+$ ]] || since=$now
+      if [ $((now - noted_at)) -ge 86400 ]; then
+        notify_admins warning "Deploy tip isn't signed" \
+          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running ${deployed:+${deployed:0:12}}${deployed:-what it runs now}. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
+        noted_at=$now
+      fi
+      printf '%s %s\n%s\n' "$tip" "$noted_at" "$since" >"$unsigned_file.new" && mv "$unsigned_file.new" "$unsigned_file"
+    else
+      unsigned=0
+      rm -f "$unsigned_file"
+    fi
+  else
+    echo "could not read comin's status, so whether the tip is signed is unknown"
+  fi
+fi
+
 {
   echo "# HELP nixhost_deploy_upstream_check_ok Whether the last read of the remote branch worked."
   echo "# TYPE nixhost_deploy_upstream_check_ok gauge"
@@ -64,6 +107,21 @@ fi
       echo "# HELP nixhost_deploy_source_ahead_since_timestamp_seconds Since when the source branch has differed from the deploy branch."
       echo "# TYPE nixhost_deploy_source_ahead_since_timestamp_seconds gauge"
       echo "nixhost_deploy_source_ahead_since_timestamp_seconds $(cat "$source_since_file")"
+    fi
+  fi
+  if [ -n "$signature_ok" ]; then
+    echo "# HELP nixhost_deploy_signature_check_ok Whether comin's status could be read, to tell whether the tip it selected is signed."
+    echo "# TYPE nixhost_deploy_signature_check_ok gauge"
+    echo "nixhost_deploy_signature_check_ok $signature_ok"
+  fi
+  if [ -n "$unsigned" ]; then
+    echo "# HELP nixhost_deploy_tip_unsigned Whether comin skipped the branch's tip because no key in the allowed signers signed it."
+    echo "# TYPE nixhost_deploy_tip_unsigned gauge"
+    echo "nixhost_deploy_tip_unsigned $unsigned"
+    if [ "$unsigned" = 1 ]; then
+      echo "# HELP nixhost_deploy_tip_unsigned_since_timestamp_seconds Since when the tip comin skipped for its signature has been the tip."
+      echo "# TYPE nixhost_deploy_tip_unsigned_since_timestamp_seconds gauge"
+      echo "nixhost_deploy_tip_unsigned_since_timestamp_seconds $(sed -n 2p "$unsigned_file")"
     fi
   fi
   echo "# HELP nixhost_deploy_last_deployed_timestamp_seconds When comin last deployed successfully."
