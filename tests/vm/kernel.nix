@@ -123,22 +123,22 @@ in
         server.succeed("${pkgs.python3.interpreter} ${bpfLoad}")
         def counted(_):
             out = metrics()
-            return 'loader="python3.13",known="false"' in out and value(out, 'nixhost_bpf_loads_total{loader="systemd",known="true"}') > 0
+            return 'loader="${pkgs.python3.executable}",known="false"' in out and value(out, 'nixhost_bpf_loads_total{loader="systemd",known="true"}') > 0
         retry(counted, timeout_seconds=30)
         out = metrics()
-        assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="false"}') == 1, out
-        assert re.search(r'^nixhost_bpf_last_unknown_load_timestamp_seconds\{exe="/nix/store/[^"]*/python3.13",comm="bpf-marker",auid="unset"\} \d+$', out, re.M), out
+        assert value(out, 'nixhost_bpf_loads_total{loader="${pkgs.python3.executable}",known="false"}') == 1, out
+        assert re.search(r'^nixhost_bpf_last_unknown_load_timestamp_seconds\{exe="/nix/store/[^"]*/${pkgs.python3.executable}",comm="bpf-marker",auid="unset"\} \d+$', out, re.M), out
         # Each run counts only what is new.
-        assert value(metrics(), 'nixhost_bpf_loads_total{loader="python3.13",known="false"}') == 1
+        assert value(metrics(), 'nixhost_bpf_loads_total{loader="${pkgs.python3.executable}",known="false"}') == 1
         # The same program copied outside the store, to a path in knownExecutables.
         server.succeed(
             "install -D ${pkgs.python3}/bin/${pkgs.python3.executable} /run/known-loader/${pkgs.python3.executable}",
             "PYTHONHOME=${pkgs.python3} /run/known-loader/${pkgs.python3.executable} ${bpfLoad}",
         )
-        retry(lambda _: 'loader="python3.13",known="true"' in metrics(), timeout_seconds=30)
+        retry(lambda _: 'loader="${pkgs.python3.executable}",known="true"' in metrics(), timeout_seconds=30)
         out = metrics()
-        assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="true"}') == 1, out
-        assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="false"}') == 1, out
+        assert value(out, 'nixhost_bpf_loads_total{loader="${pkgs.python3.executable}",known="true"}') == 1, out
+        assert value(out, 'nixhost_bpf_loads_total{loader="${pkgs.python3.executable}",known="false"}') == 1, out
 
     with subtest("a child executable is known only when its known parent runs it"):
         def loads(loader, known):
@@ -153,23 +153,23 @@ in
         retry(lambda _: loads("bpf-child", "false") == 1, timeout_seconds=30)
         # Run by its known parent, whose own load an earlier run read.
         server.succeed(f"systemd-run --unit=bpf-parent -E {env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} {child}")
-        retry(lambda _: loads("python3.13", "true") == 2, timeout_seconds=30)
+        retry(lambda _: loads("${pkgs.python3.executable}", "true") == 2, timeout_seconds=30)
         server.succeed("touch /run/bpf-go")
         server.wait_until_fails("systemctl is-active --quiet bpf-parent")
         retry(lambda _: loads("bpf-child", "true") == 1, timeout_seconds=30)
         # Another executable run by the same parent.
         server.succeed(f"{env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} ${pkgs.python3.interpreter} ${bpfLoad}")
-        retry(lambda _: loads("python3.13", "false") == 2, timeout_seconds=30)
+        retry(lambda _: loads("${pkgs.python3.executable}", "false") == 2, timeout_seconds=30)
         out = metrics()
         assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="true"}') == 1, out
         assert value(out, 'nixhost_bpf_loads_total{loader="bpf-child",known="false"}') == 1, out
-        assert value(out, 'nixhost_bpf_loads_total{loader="python3.13",known="true"}') == 3, out
+        assert value(out, 'nixhost_bpf_loads_total{loader="${pkgs.python3.executable}",known="true"}') == 3, out
         # Run by its known parent again, once with the parent's saved load
         # moved to another boot and once to 11 minutes before.
         for i, edit in enumerate(['$1 = "00000000000000000000000000000000"', "$3 -= 660"]):
             server.succeed("rm /run/bpf-go")
             server.succeed(f"systemd-run --unit=bpf-parent-{i} -E {env} /run/known-loader/${pkgs.python3.executable} ${bpfParent} {child}")
-            retry(lambda _: loads("python3.13", "true") == 4 + i, timeout_seconds=30)
+            retry(lambda _: loads("${pkgs.python3.executable}", "true") == 4 + i, timeout_seconds=30)
             pid = server.succeed(f"systemctl show -p MainPID --value bpf-parent-{i}").strip()
             server.succeed(
                 "cd /var/lib/nixhost-kernel && awk -F '\\037' -v OFS='\\037' -v pid=" + pid
