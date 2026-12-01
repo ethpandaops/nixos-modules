@@ -227,8 +227,12 @@ in
         message = "ethpandaops.reboot.trial needs GRUB with its default boot.loader.grub.default = 0.";
       }
       {
-        assertion = config.boot.initrd.systemd.enable && config.boot.initrd.systemd.shell.enable;
-        message = "ethpandaops.reboot.trial needs the systemd initrd (boot.initrd.systemd.enable), with its shell for the boot deadline.";
+        # NixOS 26.11 removed boot.initrd.systemd.enable (the systemd initrd
+        # is the only one) and fails evaluation when it's read.
+        assertion =
+          (lib.versionAtLeast config.system.nixos.release "26.11" || config.boot.initrd.systemd.enable)
+          && config.boot.initrd.systemd.shell.enable;
+        message = "ethpandaops.reboot.trial needs the systemd initrd (boot.initrd.systemd.enable before NixOS 26.11), with its shell for the boot deadline.";
       }
       {
         assertion = config.ethpandaops.deploy.healthCheck.enable or false;
