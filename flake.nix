@@ -4,7 +4,7 @@
   # Make these follow your own nixpkgs, so your flake.lock has one nixpkgs:
   #   inputs.nixos-modules.inputs.nixpkgs.follows = "nixpkgs";
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     srvos = {
       url = "github:nix-community/srvos";
       inputs.nixpkgs.follows = "nixpkgs";
