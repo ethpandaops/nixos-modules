@@ -184,6 +184,10 @@ outside GitHub Actions that holds its own credentials.
 - `nix eval .#ci` still gives `mode`, `minAgeHours` and `jobs`: they're the
   fleet's request to whatever lands the daily updates and runs the
   promoter.
+- `fleet doctor` doesn't ask for the `CI_WEBHOOK` Actions secret; it fails
+  while the repository holds any Actions secret at all, naming each, since
+  no workflow may read one and one left there is readable by any workflow
+  pushed to the repository.
 
 ## Checks that pass without running
 
