@@ -149,7 +149,10 @@ let
               sha: ''${{ github.sha }}
               runs-on: ${large}
       '';
-
+    }
+    # Only for environments a person deploys: a choice with no options is a
+    # workflow GitHub refuses.
+    // lib.optionalAttrs (manualEnvs != [ ]) {
       ".github/workflows/deploy.yaml" = header rev hash + ''
         # By hand: every installed host of one environment, to master's tip or
         # the commit given. The commit's check must have passed, and a "manual"
@@ -203,7 +206,8 @@ let
               sha: ''${{ needs.plan.outputs.sha }}
               runs-on: ${large}
       '';
-
+    }
+    // {
       ".github/workflows/update-nixpkgs.yaml" = daily {
         inherit rev hash;
         name = "update-nixpkgs";

@@ -713,6 +713,18 @@ in
         rev = "0123456789abcdef0123456789abcdef01234567";
         hash = "0";
       };
+      # A fleet whose environments all deploy with the promoter has no deploy
+      # workflow: its environment choice would have no options.
+      promoterFiles =
+        (self.lib.mkFleet {
+          self = { };
+          inherit nixpkgs;
+          root = ./fleet/fixtures/promoter;
+        }).fleetRender
+          {
+            rev = "0123456789abcdef0123456789abcdef01234567";
+            hash = "0";
+          };
       views =
         assert lib.assertMsg (
           example.inventory.staging-node-001.logsUser == "host-staging-node-001"
@@ -727,6 +739,9 @@ in
               ];
             }
           && example.ci.autoTargets == [ ]
+          && files ? ".github/workflows/deploy.yaml"
+          && !(promoterFiles ? ".github/workflows/deploy.yaml")
+          && promoterFiles ? ".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
