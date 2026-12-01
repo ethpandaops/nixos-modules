@@ -285,6 +285,7 @@ expect_exit 1 fleet-new-host staging f --from staging-e && expect_out 'stateVers
 mkdir -p clusters/staging/hosts/g
 printf '# g: a host\n{\n  system.stateVersion = lib.mkDefault "25.11";\n}\n' >clusters/staging/hosts/g/default.nix
 expect_exit 1 fleet-new-host staging h --from staging-g && expect_out 'stateVersion'
+[ ! -e clusters/staging/hosts/h ] && [ ! -e install-files/staging-h ] || fail_case "it wrote host h anyway"
 # A comment naming the fleet's release isn't the line that sets it.
 mkdir -p clusters/staging/hosts/i
 printf '# i: a host\n{\n  # system.stateVersion = "26.11";\n  system = {\n    stateVersion = "25.11";\n  };\n}\n' >clusters/staging/hosts/i/default.nix
