@@ -7,6 +7,10 @@
 #   --address  where people and `fleet install` reach it over SSH
 #   --from     copy default.nix from this host (same pool or hardware)
 #
+# A directory that's there already with host.json saying installed false
+# and ageRecipient null, written before its key, gets only the key and its
+# recipient.
+#
 # Then: fill the REPLACE markers it leaves (`fleet placeholders`), encrypt
 # its secrets (`fleet secrets host`), and open a pull request. It stays
 # "installed": false until `fleet install` has installed it.
@@ -42,8 +46,15 @@ jq -e --arg e "$env" '.environments[] | select(.name == $e)' <<<"$fleet" >/dev/n
   die "fleet.nix has no environment $env ($(jq -r '[.environments[].name] | join(", ")' <<<"$fleet"))"
 if [ "$(jq -r '.naming' <<<"$fleet")" = node ]; then config=$node; else config=$env-$node; fi
 dir=clusters/$env/hosts/$node
-[ ! -e "$dir" ] || die "$dir exists already"
-if [ "$(jq -r 'any(.hosts[][]; . == $c)' --arg c "$config" <<<"$fleet")" = true ]; then
+# A host directory written before its key (installed false, no age
+# recipient) gets only the key and its recipient: the rest is there already.
+existing=0
+if [ -e "$dir" ]; then
+  jq -e '.installed == false and .ageRecipient == null' "$dir/host.json" >/dev/null ||
+    die "$dir exists already, and isn't a host waiting for its key (host.json: installed false, ageRecipient null)"
+  [ -z "$from" ] || die "$dir exists already: --from only writes a new host's default.nix"
+  existing=1
+elif [ "$(jq -r 'any(.hosts[][]; . == $c)' --arg c "$config" <<<"$fleet")" = true ]; then
   die "the fleet has a host $config already"
 fi
 
@@ -54,68 +65,75 @@ chmod 0700 "install-files/$config"
 ssh-keygen -q -t ed25519 -N "" -C "root@$config" -f "$key"
 age=$(ssh-to-age <"$key.pub")
 
-mkdir -p "$dir"
-if [ -n "$from" ]; then
-  src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
-    die "no host $from to copy (nix eval .#inventory lists them)"
-  cp "$src/default.nix" "$dir/default.nix"
-  sed -i "1s/^# [^:]*:/# $node:/" "$dir/default.nix"
-  echo "$dir/default.nix: copied from $from; change what differs"
+if [ "$existing" = 1 ]; then
+  jq --arg age "$age" --arg address "$address" \
+    '.ageRecipient = $age | if $address == "" then . else .address = $address end' "$dir/host.json" >"$dir/host.json.tmp"
+  mv "$dir/host.json.tmp" "$dir/host.json"
+  echo "$dir/host.json: its age recipient, from the new host key"
 else
-  modules=$(jq -r '.modules | join(" ")' <<<"$fleet")
-  {
-    echo "# $node: REPLACE: what this host is for, its hardware, and what the"
-    echo "# next person needs to know about it. \`fleet new-host\` wrote this file."
-    echo "{"
-    echo "  # A pool (clusters/<env>/pools/<pool>.nix) holds what one hardware class"
-    echo "  # shares; import it here."
-    echo "  # imports = [ ../../pools/<pool>.nix ];"
-    echo
-    echo "  # The NixOS release the host was installed with. Never change it."
-    echo "  system.stateVersion = \"26.05\";"
-    if [[ " $modules " == *" raid1-disks "* ]] || [[ " $modules " == *" static-network "* ]]; then
+  mkdir -p "$dir"
+  if [ -n "$from" ]; then
+    src=$(nix eval --json ".#inventory.$from" 2>/dev/null | jq -er '"clusters/\(.env)/hosts/\(.name)"') ||
+      die "no host $from to copy (nix eval .#inventory lists them)"
+    cp "$src/default.nix" "$dir/default.nix"
+    sed -i "1s/^# [^:]*:/# $node:/" "$dir/default.nix"
+    echo "$dir/default.nix: copied from $from; change what differs"
+  else
+    modules=$(jq -r '.modules | join(" ")' <<<"$fleet")
+    {
+      echo "# $node: REPLACE: what this host is for, its hardware, and what the"
+      echo "# next person needs to know about it. \`fleet new-host\` wrote this file."
+      echo "{"
+      echo "  # A pool (clusters/<env>/pools/<pool>.nix) holds what one hardware class"
+      echo "  # shares; import it here."
+      echo "  # imports = [ ../../pools/<pool>.nix ];"
       echo
-      echo "  # nixos-anywhere --generate-hardware-config nixos-facter writes it at"
-      echo "  # install (fleet install --facter); commit it, and uncomment this. A bare"
-      echo "  # metal host without it may not find its disks or network card."
-      echo "  # hardware.facter.reportPath = ./facter.json;"
-    fi
-    if [[ " $modules " == *" raid1-disks "* ]]; then
-      echo
-      echo "  # Every disk of the root mirror, by id: nixos-anywhere's disko wipes"
-      echo "  # exactly these at install."
-      echo "  ethpandaops.raid1.disks = ["
-      echo "    \"/dev/disk/by-id/nvme-REPLACE-1\" # REPLACE: the first disk"
-      echo "    \"/dev/disk/by-id/nvme-REPLACE-2\" # REPLACE: the second disk"
-      echo "  ];"
-    fi
-    if [[ " $modules " == *" static-network "* ]]; then
-      echo
-      echo "  ethpandaops.network = {"
-      echo "    mac = \"02:00:00:00:00:01\"; # REPLACE: the uplink's MAC"
-      if [ -n "$address" ]; then
-        echo "    ipv4.address = \"$address\";"
-      else
-        echo "    ipv4.address = \"192.0.2.10\"; # REPLACE: the public IPv4 address"
+      echo "  # The NixOS release the host was installed with. Never change it."
+      echo "  system.stateVersion = \"26.05\";"
+      if [[ " $modules " == *" raid1-disks "* ]] || [[ " $modules " == *" static-network "* ]]; then
+        echo
+        echo "  # nixos-anywhere --generate-hardware-config nixos-facter writes it at"
+        echo "  # install (fleet install --facter); commit it, and uncomment this. A bare"
+        echo "  # metal host without it may not find its disks or network card."
+        echo "  # hardware.facter.reportPath = ./facter.json;"
       fi
-      echo "    ipv4.gateway = \"192.0.2.1\"; # REPLACE: its gateway"
-      echo "  };"
-    fi
-    echo "}"
-  } >"$dir/default.nix"
+      if [[ " $modules " == *" raid1-disks "* ]]; then
+        echo
+        echo "  # Every disk of the root mirror, by id: nixos-anywhere's disko wipes"
+        echo "  # exactly these at install."
+        echo "  ethpandaops.raid1.disks = ["
+        echo "    \"/dev/disk/by-id/nvme-REPLACE-1\" # REPLACE: the first disk"
+        echo "    \"/dev/disk/by-id/nvme-REPLACE-2\" # REPLACE: the second disk"
+        echo "  ];"
+      fi
+      if [[ " $modules " == *" static-network "* ]]; then
+        echo
+        echo "  ethpandaops.network = {"
+        echo "    mac = \"02:00:00:00:00:01\"; # REPLACE: the uplink's MAC"
+        if [ -n "$address" ]; then
+          echo "    ipv4.address = \"$address\";"
+        else
+          echo "    ipv4.address = \"192.0.2.10\"; # REPLACE: the public IPv4 address"
+        fi
+        echo "    ipv4.gateway = \"192.0.2.1\"; # REPLACE: its gateway"
+        echo "  };"
+      fi
+      echo "}"
+    } >"$dir/default.nix"
+  fi
+
+  jq -n --arg age "$age" --arg address "$address" \
+    '{installed: false, ageRecipient: $age} + (if $address == "" then {} else {address: $address} end)' >"$dir/host.json"
+
+  # The keys nixosModules.fleet reads from the host's own file, as placeholders.
+  {
+    echo "# A placeholder: \`fleet secrets\` replaces it with the sops-encrypted file."
+    echo "# Never put a real value here (checks.secrets-plaintext fails on one)."
+    [ "$(jq -r .deployKey <<<"$fleet")" != sops ] || echo "comin-deploy-key: REPLACE"
+    [ "$(jq -r .logs <<<"$fleet")" = null ] || echo "otlp-password: REPLACE"
+    [ "$(jq -r .tailnet <<<"$fleet")" = null ] || echo "tailscale-authkey: REPLACE"
+  } >"$dir/secrets.yaml"
 fi
-
-jq -n --arg age "$age" --arg address "$address" \
-  '{installed: false, ageRecipient: $age} + (if $address == "" then {} else {address: $address} end)' >"$dir/host.json"
-
-# The keys nixosModules.fleet reads from the host's own file, as placeholders.
-{
-  echo "# A placeholder: \`fleet secrets\` replaces it with the sops-encrypted file."
-  echo "# Never put a real value here (checks.secrets-plaintext fails on one)."
-  [ "$(jq -r .deployKey <<<"$fleet")" != sops ] || echo "comin-deploy-key: REPLACE"
-  [ "$(jq -r .logs <<<"$fleet")" = null ] || echo "otlp-password: REPLACE"
-  [ "$(jq -r .tailnet <<<"$fleet")" = null ] || echo "tailscale-authkey: REPLACE"
-} >"$dir/secrets.yaml"
 [ -e "clusters/$env/secrets.yaml" ] || printf '%s\n' \
   "# A placeholder: \`fleet secrets webhook $env\` replaces it with the" \
   "# sops-encrypted file. Never put a real value here." \
