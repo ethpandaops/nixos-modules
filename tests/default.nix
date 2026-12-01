@@ -78,6 +78,7 @@ in
   banlist = vmTest ./vm/banlist.nix;
   k3s = vmTest ./vm/k3s.nix;
   digitalocean = vmTest ./vm/digitalocean.nix;
+  updater = vmTest ./vm/updater.nix;
   digitalocean-disk = import ./vm/digitalocean-disk.nix {
     inherit
       self
@@ -451,6 +452,183 @@ in
         ruff check --no-cache .
         ruff format --no-cache --check .
         PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v
+        touch $out
+      '';
+
+  # The updater's pusher (updater/): every rule against real git
+  # repositories, the App JWT and token request against a fake GitHub that
+  # checks them, and requests from the real client over a Unix socket.
+  updater-pusher =
+    pkgs.runCommand "updater-pusher"
+      {
+        nativeBuildInputs = with pkgs; [
+          python3
+          ruff
+          git
+          openssl
+        ];
+      }
+      ''
+        export HOME=$TMPDIR
+        cp -r ${../updater} updater
+        chmod -R u+w updater
+        cd updater
+        ruff check --no-cache .
+        ruff format --no-cache --check .
+        PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v
+        touch $out
+      '';
+
+  # The updater's settings it refuses, each by the start of its message, and
+  # the units a valid one makes: no credential but the pusher's, the keys
+  # out of the deciders' reach. Evaluated, with the scripts built (which
+  # shellchecks them); the updater VM test runs them.
+  updater-config =
+    let
+      configWith =
+        repositories:
+        (server.extendModules {
+          modules = [
+            self.nixosModules.updater
+            {
+              ethpandaops.updater = {
+                enable = true;
+                inherit repositories;
+              };
+            }
+          ];
+        }).config;
+      task = {
+        command = [
+          "nix"
+          "run"
+          ".#update"
+        ];
+        schedule = "daily";
+        refs = [ "refs/heads/master" ];
+      };
+      repo = name: {
+        slug = "example/fleet-${name}";
+        appId = 1;
+        installationId = 2;
+        keyFile = "/run/keys/${name}.pem";
+        tasks.bump = task;
+      };
+      a = repo "a";
+      refused =
+        message: repositories:
+        lib.any (x: !x.assertion && lib.hasPrefix message x.message) (configWith repositories).assertions;
+      # A setting its option's type refuses.
+      invalid =
+        settings:
+        !(builtins.tryEval (
+          builtins.deepSeq
+            (configWith {
+              a = a // {
+                tasks.bump = task // settings;
+              };
+            }).ethpandaops.updater.repositories
+            null
+        )).success;
+      good = configWith {
+        inherit a;
+        b = repo "b";
+      };
+      unit = good.systemd.services.updater-a-bump.serviceConfig;
+      pusher = good.systemd.services."updater-pusher@".serviceConfig;
+      socket = good.systemd.sockets.updater-pusher.socketConfig;
+      results = {
+        "a key in the store is refused" =
+          refused "ethpandaops.updater.repositories.a.keyFile is in the Nix store"
+            {
+              a = a // {
+                keyFile = "${pkgs.hello}/key.pem";
+              };
+            };
+        "a key as a Nix path is refused" =
+          refused "ethpandaops.updater.repositories.a.keyFile is a Nix path"
+            {
+              a = a // {
+                keyFile = ./server.nix;
+              };
+            };
+        "a name that can't be a user is refused" = refused "ethpandaops.updater.repositories.\"Fleet_A\"" {
+          Fleet_A = a;
+        };
+        "the pusher's name is refused" = refused "ethpandaops.updater.repositories.\"pusher\"" {
+          pusher = a;
+        };
+        "a task name that can't be a unit is refused" =
+          refused "ethpandaops.updater.repositories.a.tasks.\"Bump\""
+            {
+              a = a // {
+                tasks.Bump = task;
+              };
+            };
+        "names that make one unit are refused" =
+          refused "ethpandaops.updater: two repository and task names make the same unit name"
+            {
+              a = a // {
+                tasks.b-c = task;
+              };
+              a-b = repo "x" // {
+                tasks.c = task;
+              };
+            };
+        "a ref that isn't a branch is refused" = invalid { refs = [ "master" ]; };
+        "a wildcard inside a ref is refused" = invalid { refs = [ "refs/heads/up*" ]; };
+        "a proposal prefix without its slash is refused" = invalid {
+          proposalPrefix = "refs/heads/update";
+        };
+        "a valid configuration passes" = lib.all (x: x.assertion) good.assertions;
+        "a task runs as its repository's user" = unit.User == "updater-a";
+        "a task has no credential" = !(unit ? LoadCredential);
+        "a task can't reach any key" =
+          unit.InaccessiblePaths == [
+            "-/run/keys/a.pem"
+            "-/run/keys/b.pem"
+          ];
+        "the pusher has every key" =
+          pusher.LoadCredential == [
+            "a-key:/run/keys/a.pem"
+            "b-key:/run/keys/b.pem"
+          ];
+        "the pusher runs as its own user" = pusher.User == "updater-pusher";
+        "only the updater group opens the socket" =
+          socket.SocketGroup == "updater" && socket.SocketMode == "0660" && socket.Accept;
+        "deciders are in the updater group" = good.users.users.updater-a.extraGroups == [ "updater" ];
+        "the pusher isn't" = good.users.users.updater-pusher.extraGroups == [ ];
+        "a missed run runs at boot" = good.systemd.timers.updater-a-bump.timerConfig.Persistent;
+        "a task is dry-run by default" =
+          good.systemd.services.updater-a-bump.environment.UPDATER_APPLY == "0";
+        "a task's limit stops it" = unit.TimeoutStartSec == "1h" && unit.MemoryMax == "4G";
+        "the updater's users may use the daemon" =
+          lib.subtractLists good.nix.settings.allowed-users [
+            "@users"
+            "@updater"
+            "updater-pusher"
+          ] == [ ];
+      };
+      failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
+    in
+    pkgs.runCommand "updater-config"
+      {
+        failed = lib.concatStringsSep "; " failed;
+        # Builds the scripts behind them, which shellchecks them.
+        scripts = [
+          unit.ExecStart
+          unit.ExecStopPost
+          pusher.ExecStart
+          pusher.ExecStopPost
+          socket.ExecStartPost
+        ];
+      }
+      ''
+        if [ -n "$failed" ]; then
+          echo "updater-config failed: $failed"
+          exit 1
+        fi
+        echo "${toString (lib.length (lib.attrNames results))} checks"
         touch $out
       '';
 

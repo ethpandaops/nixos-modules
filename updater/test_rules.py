@@ -1,0 +1,306 @@
+"""Tests for the pusher's rules, each with an update it refuses and one it
+lets through, against a real temporary git repository. Run: python3 -m
+unittest (in this directory).
+
+The repository stands for the pusher's mirror: master and the remote's
+other refs as `remote` says, every commit the tests make already in it.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+import rules
+from rules import ZERO, Update
+
+POLICY = {
+    "refs": ["refs/heads/master", "refs/heads/update/*", "refs/heads/deploy/*", "refs/heads/state"],
+    "paths": ["flake.lock", "keys/*.keys", "hosts/**/host.json"],
+    "proposalPrefix": "refs/heads/update/",
+    "deployRefs": ["refs/heads/deploy/*"],
+}
+TOPLEVEL = "/nix/store/" + "a" * 32 + "-nixos-system-host-26.11"
+
+
+def lock(**nixpkgs_over):
+    """A flake.lock with nixpkgs and one other input."""
+    nixpkgs = {
+        "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1" * 40, "narHash": "sha256-1", "lastModified": 1},
+        "original": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixos-26.11"},
+    }
+    for part, fields in nixpkgs_over.items():
+        nixpkgs[part] = {**nixpkgs[part], **fields}
+    nodes = {
+        "nixpkgs": nixpkgs,
+        "srvos": {
+            "inputs": {"nixpkgs": ["nixpkgs"]},
+            "locked": {"type": "git", "url": "https://example.org/srvos.git", "rev": "2" * 40, "narHash": "sha256-2"},
+            "original": {"type": "git", "url": "https://example.org/srvos.git"},
+        },
+        "root": {"inputs": {"nixpkgs": "nixpkgs", "srvos": "srvos"}},
+    }
+    return {"nodes": nodes, "root": "root", "version": 7}
+
+
+def text(data):
+    return json.dumps(data, indent=2) + "\n"
+
+
+class Rules(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="updater-rules-")
+        self.env = dict(os.environ)
+        os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+            os.environ[var] = "Test"
+        for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+            os.environ[var] = "t@example.org"
+        self.sh("git", "init", "-q", "-b", "master", ".")
+        self.git = rules.Git(self.dir)
+        self.c0 = self.commit({"flake.lock": text(lock()), "README": "fleet\n", "keys/a.keys": "ssh-ed25519 A\n"})
+        # The default branch has moved on once; deploy/a is still at c0.
+        self.c1 = self.commit({"keys/a.keys": "ssh-ed25519 B\n"})
+        self.p0 = self.commit({"flake.lock": text(lock(locked={"rev": "3" * 40}))}, parent=self.c0)
+        self.remote = {"refs/heads/master": self.c1, "refs/heads/deploy/a": self.c0, "refs/heads/update/nixpkgs": self.p0}
+        self.valid = {TOPLEVEL}
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.env)
+        shutil.rmtree(self.dir)
+
+    def sh(self, *cmd):
+        return subprocess.run(cmd, cwd=self.dir, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, parent=None):
+        if parent:
+            self.sh("git", "checkout", "-q", "--detach", parent)
+        for path, content in files.items():
+            full = os.path.join(self.dir, path)
+            if content is None:
+                self.sh("git", "rm", "-q", path)
+                continue
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w") as f:
+                f.write(content)
+            self.sh("git", "add", path)
+        self.sh("git", "commit", "-q", "--allow-empty", "-m", "change")
+        return self.sh("git", "rev-parse", "HEAD")
+
+    def check(self, update, policy=POLICY):
+        return rules.check(self.git, policy, "master", update, self.remote, lambda p: p in self.valid)
+
+    def refused(self, update, fragment, policy=POLICY):
+        problems = self.check(update, policy)
+        self.assertTrue(any(fragment in p for p in problems), f"wanted {fragment!r}, got {problems}")
+
+    def allowed(self, update, policy=POLICY):
+        self.assertEqual(self.check(update, policy), [])
+
+    # 1. The ref is one of the task's.
+
+    def test_ref_not_on_the_list(self):
+        new = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/other", self.c1, new), "isn't one of the task's refs")
+        self.refused(Update("refs/heads/update/../master", self.c1, new), "isn't a valid branch ref")
+        self.refused(Update("refs/tags/master", self.c1, new), "isn't a valid branch ref")
+        self.allowed(Update("refs/heads/master", self.c1, new))
+
+    def test_ref_patterns(self):
+        self.assertTrue(rules.ref_matches("refs/heads/update/a/b", "refs/heads/update/*"))
+        self.assertFalse(rules.ref_matches("refs/heads/update", "refs/heads/update/*"))
+        self.assertFalse(rules.ref_matches("refs/heads/update/", "refs/heads/update/*"))
+        self.assertFalse(rules.ref_matches("refs/heads/masterx", "refs/heads/master"))
+
+    # 2. Compare and swap.
+
+    def test_ref_moved(self):
+        new = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/master", self.c0, new), "moved: the remote has")
+        self.allowed(Update("refs/heads/master", self.c1, new))
+
+    def test_proposal_moved(self):
+        """A proposal created since the decider looked is a moved ref too."""
+        new = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c1)
+        self.refused(Update("refs/heads/update/nixpkgs", ZERO, new), "moved: the remote has")
+        self.allowed(Update("refs/heads/update/nixpkgs", self.p0, new))
+
+    # 3. Outside the proposal prefix, only fast-forwards.
+
+    def test_non_fast_forward(self):
+        side = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c0)
+        self.refused(Update("refs/heads/master", self.c1, side), "not a fast-forward")
+        ahead = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c1)
+        self.allowed(Update("refs/heads/master", self.c1, ahead))
+
+    def test_create_outside_the_prefix(self):
+        new = self.commit({"state.json": "{}\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/state", ZERO, new), "creating is only allowed under the proposal prefix")
+        proposal = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c1)
+        self.allowed(Update("refs/heads/update/other", ZERO, proposal))
+
+    def test_delete_outside_the_prefix(self):
+        self.refused(Update("refs/heads/master", self.c1, ZERO, delete=True), "deleting is only allowed under the proposal prefix")
+        self.refused(Update("refs/heads/deploy/a", self.c0, ZERO, delete=True), "deleting is only allowed under the proposal prefix")
+        self.allowed(Update("refs/heads/update/nixpkgs", self.p0, ZERO, delete=True))
+
+    def test_force_update_under_the_prefix(self):
+        """A proposal rebuilt on the newer default branch replaces the old one."""
+        rebuilt = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c1)
+        self.assertFalse(self.git.is_ancestor(self.p0, rebuilt))
+        self.allowed(Update("refs/heads/update/nixpkgs", self.p0, rebuilt))
+        no_prefix = dict(POLICY, proposalPrefix=None)
+        self.refused(Update("refs/heads/update/nixpkgs", self.p0, rebuilt), "not a fast-forward", no_prefix)
+
+    # 4. Deploy branches.
+
+    def test_deploy_target_not_on_the_default_branch(self):
+        side = self.commit({"keys/b.keys": "ssh-ed25519 C\n"}, parent=self.c0)
+        self.refused(Update("refs/heads/deploy/a", self.c0, side, TOPLEVEL), "isn't on the default branch")
+        self.allowed(Update("refs/heads/deploy/a", self.c0, self.c1, TOPLEVEL))
+
+    def test_deploy_toplevel(self):
+        self.refused(Update("refs/heads/deploy/a", self.c0, self.c1), "a deploy needs the toplevel")
+        other = "/nix/store/" + "b" * 32 + "-nixos-system-host-26.11"
+        self.refused(Update("refs/heads/deploy/a", self.c0, self.c1, other), "isn't a valid store path on this host")
+        self.valid.add(TOPLEVEL + "/bin")
+        self.refused(Update("refs/heads/deploy/a", self.c0, self.c1, TOPLEVEL + "/bin"), "isn't a valid store path on this host")
+        self.refused(Update("refs/heads/deploy/a", self.c0, self.c1, "--help"), "isn't a valid store path on this host")
+        self.allowed(Update("refs/heads/deploy/a", self.c0, self.c1, TOPLEVEL))
+
+    def test_deploy_stays_on_its_tip(self):
+        """A deploy branch at the default branch's tip may stay there; the
+        tip itself is on the default branch."""
+        self.remote["refs/heads/deploy/a"] = self.c1
+        self.allowed(Update("refs/heads/deploy/a", self.c1, self.c1, TOPLEVEL))
+
+    # 5. Paths.
+
+    def test_path_outside_paths(self):
+        new = self.commit({"README": "changed\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/master", self.c1, new), "changes paths outside the task's paths: README")
+        new = self.commit({"keys/b.keys": "ssh-ed25519 C\n", "hosts/x/y/host.json": "{}\n"}, parent=self.c1)
+        self.allowed(Update("refs/heads/master", self.c1, new))
+
+    def test_rename_counts_both_paths(self):
+        new = self.commit({"keys/a.keys": None, "a.keys": "ssh-ed25519 B\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/master", self.c1, new), "a.keys")
+
+    def test_globs(self):
+        self.assertTrue(rules.path_matches("keys/a.keys", ["keys/*.keys"]))
+        self.assertFalse(rules.path_matches("keys/x/a.keys", ["keys/*.keys"]))
+        self.assertTrue(rules.path_matches("hosts/host.json", ["hosts/**/host.json"]))
+        self.assertTrue(rules.path_matches("hosts/a/b/host.json", ["hosts/**/host.json"]))
+        self.assertFalse(rules.path_matches("sub/flake.lock", ["flake.lock"]))
+        self.assertTrue(rules.path_matches("sub/flake.lock", ["**/flake.lock"]))
+        self.assertFalse(rules.path_matches("flake.lockx", ["flake.lock"]))
+        self.assertFalse(rules.path_matches("flakeXlock", ["flake.lock"]))
+
+    def test_new_proposal_measured_from_its_merge_base(self):
+        bad = self.commit({"README": "changed\n"}, parent=self.c1)
+        self.refused(Update("refs/heads/update/readme", ZERO, bad), "changes paths outside the task's paths: README")
+        good = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c1)
+        self.allowed(Update("refs/heads/update/readme", ZERO, good))
+
+    def test_rebuilt_proposal_measured_from_its_merge_base(self):
+        """The default branch changed README since the proposal was made; the
+        proposal rebuilt on it changes only flake.lock, which is what its
+        pull request shows."""
+        master = self.commit({"README": "changed by a person\n"}, parent=self.c1)
+        self.remote["refs/heads/master"] = master
+        rebuilt = self.commit({"flake.lock": text(lock(locked={"rev": "5" * 40}))}, parent=master)
+        self.allowed(Update("refs/heads/update/nixpkgs", self.p0, rebuilt))
+        sneaky = self.commit({"README": "changed by the task\n"}, parent=rebuilt)
+        self.refused(Update("refs/heads/update/nixpkgs", self.p0, sneaky), "README")
+
+    def test_paths_not_checked_on_other_refs(self):
+        """A branch that's neither the default nor a proposal only
+        fast-forwards; its content is the task's own."""
+        self.remote["refs/heads/state"] = self.c1
+        new = self.commit({"state.json": "{}\n"}, parent=self.c1)
+        self.allowed(Update("refs/heads/state", self.c1, new))
+
+    # 6. flake.lock.
+
+    def lock_change(self, data):
+        return self.commit({"flake.lock": text(data)}, parent=self.c1)
+
+    def test_lock_adds_a_node(self):
+        data = lock()
+        data["nodes"]["extra"] = {
+            "locked": {"type": "github", "owner": "example", "repo": "extra"},
+            "original": {"type": "github", "owner": "example", "repo": "extra"},
+        }
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "adds nodes extra")
+
+    def test_lock_removes_a_node(self):
+        data = lock()
+        del data["nodes"]["srvos"]
+        data["nodes"]["root"]["inputs"].pop("srvos")
+        problems = self.check(Update("refs/heads/master", self.c1, self.lock_change(data)))
+        self.assertIn("flake.lock: removes nodes srvos", problems)
+        self.assertIn("flake.lock: root's inputs change", problems)
+
+    def test_lock_changes_owner(self):
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"owner": "someone"}))), "nixpkgs.locked.owner changes")
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(original={"owner": "someone"}))), "nixpkgs.original.owner changes")
+
+    def test_lock_changes_url(self):
+        data = lock()
+        data["nodes"]["srvos"]["locked"]["url"] = "https://example.org/elsewhere.git"
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "srvos.locked.url changes")
+
+    def test_lock_changes_type(self):
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"type": "tarball"}))), "nixpkgs.locked.type changes")
+
+    def test_lock_changes_root_inputs(self):
+        data = lock()
+        data["nodes"]["root"]["inputs"]["nixpkgs"] = "srvos"
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "root's inputs change")
+
+    def test_lock_moves_rev_and_narhash(self):
+        data = lock(locked={"rev": "9" * 40, "narHash": "sha256-9", "lastModified": 9})
+        data["nodes"]["srvos"]["locked"].update(rev="8" * 40, narHash="sha256-8")
+        self.allowed(Update("refs/heads/master", self.c1, self.lock_change(data)))
+
+    def test_lock_in_a_proposal(self):
+        """Proposals get the same lock rule, and so does a lock below the root."""
+        moved = self.commit({"flake.lock": text(lock(locked={"owner": "someone"}))}, parent=self.c1)
+        self.refused(Update("refs/heads/update/x", ZERO, moved), "nixpkgs.locked.owner changes")
+        policy = dict(POLICY, paths=POLICY["paths"] + ["sub/flake.lock"])
+        sub = self.commit({"sub/flake.lock": text(lock())}, parent=self.c1)
+        self.remote["refs/heads/master"] = sub
+        moved = self.commit({"sub/flake.lock": text(lock(locked={"owner": "someone"}))}, parent=sub)
+        self.refused(Update("refs/heads/master", sub, moved), "sub/flake.lock: nixpkgs.locked.owner changes", policy)
+
+    def test_lock_unreadable(self):
+        self.assertEqual(rules.lock_problems("{", text(lock())), ["flake.lock: the old one isn't JSON"])
+        self.assertEqual(rules.lock_problems(None, text(lock())), ["flake.lock is added"])
+        self.assertEqual(rules.lock_problems(text(lock()), None), ["flake.lock is removed"])
+
+    # The rest.
+
+    def test_new_commit_must_be_there(self):
+        self.refused(Update("refs/heads/master", self.c1, "f" * 40), "is neither in the bundle nor on the remote")
+
+    def test_parse_update(self):
+        ok, problems = rules.parse_update({"ref": "refs/heads/master", "old": self.c0, "new": self.c1})
+        self.assertEqual((ok, problems), (Update("refs/heads/master", self.c0, self.c1), []))
+        for bad in (
+            {"ref": "refs/heads/master", "old": "HEAD", "new": self.c1},
+            {"ref": "refs/heads/master", "old": self.c0, "new": self.c1, "delete": True},
+            {"ref": "refs/heads/master", "old": self.c0},
+            {"ref": "refs/heads/master", "old": self.c0, "new": self.c1, "toplevel": 1},
+            {"old": self.c0, "new": self.c1},
+            [],
+        ):
+            update, problems = rules.parse_update(bad)
+            self.assertIsNone(update, bad)
+            self.assertTrue(problems, bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

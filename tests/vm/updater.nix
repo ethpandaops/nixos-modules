@@ -1,0 +1,408 @@
+# The updater end to end, on one machine with two repositories and a fake
+# GitHub (updater/fake_github.py) on 127.0.0.1:8080: the App token endpoint,
+# which verifies the JWT against the App's public key, and git's smart HTTP
+# over bare repositories in /srv/git, which takes only a token minted for
+# that repository, with contents write for a push. So every fetch and push
+# here goes through the same token checks as on GitHub.
+#
+# Repository a applies; b is a dry run. Shown: a task run from its timer
+# (b's tick, a dry run that pushes nothing) and from systemctl start (a's
+# bump, which moves master through the pusher; a's deploy, which builds a
+# system through the Nix daemon and moves a deploy branch with it); a hold
+# file holds; a push outside the task's paths is refused and counted; a's
+# user can read neither b nor the key, can't push with its own token, and
+# can't borrow another task's rules; a user outside group updater can't
+# connect, and one in it that's no repository's is refused; the metrics
+# carry only repository and task labels, and a failed run keeps the last
+# success.
+{
+  self,
+  pkgs,
+  lib,
+  ...
+}:
+let
+  client = "${pkgs.python3.interpreter} ${../../updater/client.py}";
+  git = "git -c user.name=Test -c user.email=test@example.org";
+  identity = {
+    GIT_AUTHOR_NAME = "updater";
+    GIT_AUTHOR_EMAIL = "updater@example.org";
+    GIT_COMMITTER_NAME = "updater";
+    GIT_COMMITTER_EMAIL = "updater@example.org";
+  };
+
+  script =
+    name: text:
+    lib.getExe (
+      pkgs.writeShellApplication {
+        inherit name text;
+        runtimeInputs = with pkgs; [
+          coreutils
+          git
+          jq
+        ];
+      }
+    );
+
+  # Moves nixpkgs in flake.lock and asks to push master; fails instead while
+  # /run/updater-test/fail exists.
+  bump = script "test-bump" ''
+    if [ -e /run/updater-test/fail ]; then
+      echo "failing, as the test asks" >&2
+      exit 1
+    fi
+    rev=$(date +%s%N | sha1sum | cut -c1-40)
+    jq --arg rev "$rev" '.nodes.nixpkgs.locked.rev = $rev' flake.lock >flake.lock.new
+    mv flake.lock.new flake.lock
+    git commit -qam "flake.lock: move nixpkgs"
+    updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # A change outside the task's paths.
+  sneak = script "test-sneak" ''
+    echo "changed by a task" >README
+    git commit -qam "README: outside the task's paths"
+    updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # A "system" built through the daemon from the checkout's commit, as a
+  # real deploy task builds the host's toplevel.
+  system = pkgs.writeText "system.nix" ''
+    { rev }:
+    derivation {
+      name = "updater-test-system";
+      system = builtins.currentSystem;
+      builder = "''${builtins.storePath "${pkgs.bash}"}/bin/bash";
+      args = [ "-c" "echo $rev > $out" ];
+      inherit rev;
+    }
+  '';
+  deploy = script "test-deploy" ''
+    toplevel=$(nix --extra-experimental-features nix-command build --no-link --print-out-paths \
+      --file ${system} --argstr rev "$(git rev-parse HEAD)")
+    updater-push --ref refs/heads/deploy/a --new HEAD --toplevel "$toplevel"
+  '';
+
+  # What a's user can reach from inside its task's sandbox, one line each.
+  probe = script "test-probe" ''
+    out=$STATE_DIRECTORY/probe/probe.txt
+    : >"$out"
+    try() {
+      local what=$1
+      shift
+      if "$@" >/dev/null 2>&1; then echo "$what: yes" >>"$out"; else echo "$what: no" >>"$out"; fi
+    }
+    try "read the key" cat /var/lib/test-app-key/app.pem
+    token=$(${client} read-token | jq -r .token)
+    basic=$(printf 'x-access-token:%s' "$token" | base64 -w0)
+    with_token() {
+      GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+        GIT_CONFIG_VALUE_0="Authorization: Basic $basic" "$@"
+    }
+    try "read a with its token" with_token git ls-remote http://127.0.0.1:8080/example/fleet-a.git
+    try "read b with its token" with_token git ls-remote http://127.0.0.1:8080/example/fleet-b.git
+    git commit -q --allow-empty -m "straight to master"
+    try "push with its token" with_token git push -q http://127.0.0.1:8080/example/fleet-a.git HEAD:refs/heads/master
+    try "push as bump" updater-push --task bump --ref refs/heads/master --new HEAD
+    try "push as b's tick" updater-push --task tick --ref refs/heads/master --new HEAD
+  '';
+
+  repository = slug: {
+    inherit slug;
+    appId = 1234;
+    installationId = 5678;
+    keyFile = "/var/lib/test-app-key/app.pem";
+  };
+  task = command: {
+    command = [ command ];
+    # Never: these run when the test starts them.
+    schedule = "2099-01-01";
+    refs = [ "refs/heads/master" ];
+    paths = [ "flake.lock" ];
+    environment = identity;
+  };
+in
+{
+  name = "updater";
+
+  nodes.machine = {
+    imports = [
+      self.nixosModules.base
+      self.nixosModules.updater
+    ];
+    virtualisation.memorySize = 1536;
+
+    ethpandaops.updater = {
+      enable = true;
+      apiUrl = "http://127.0.0.1:8080";
+      gitUrl = "http://127.0.0.1:8080";
+      repositories.a = repository "example/fleet-a" // {
+        apply = true;
+        holdFile = ".hold";
+        tasks = {
+          bump = task bump;
+          sneak = task sneak;
+          probe = task probe;
+          deploy = task deploy // {
+            refs = [ "refs/heads/deploy/*" ];
+            deployRefs = [ "refs/heads/deploy/*" ];
+          };
+        };
+      };
+      repositories.b = repository "example/fleet-b" // {
+        tasks.tick = task bump // {
+          schedule = "*:*:00";
+        };
+      };
+    };
+
+    # The App's key, made at boot; a key in the store is refused.
+    systemd.services.test-app-key = {
+      wantedBy = [ "multi-user.target" ];
+      before = [ "fake-github.service" ];
+      path = [ pkgs.openssl ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        mkdir -p /var/lib/test-app-key
+        openssl genpkey -quiet -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /var/lib/test-app-key/app.pem
+        chmod 0400 /var/lib/test-app-key/app.pem
+        openssl pkey -in /var/lib/test-app-key/app.pem -pubout -out /var/lib/test-app-key/app.pub
+      '';
+    };
+    systemd.services.fake-github = {
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "test-app-key.service" ];
+      after = [ "test-app-key.service" ];
+      path = [
+        pkgs.git
+        pkgs.openssl
+      ];
+      serviceConfig.ExecStart = lib.concatStringsSep " " [
+        pkgs.python3.interpreter
+        "${../../updater/fake_github.py}"
+        "--port 8080"
+        "--public-key /var/lib/test-app-key/app.pub"
+        "--app-id 1234"
+        "--installation-id 5678"
+        "--git-root /srv/git"
+        "--log /var/log/fake-github.jsonl"
+      ];
+    };
+    systemd.tmpfiles.rules = [
+      "d /srv/git/example 0755 root root -"
+      "d /run/updater-test 0755 root root -"
+    ];
+
+    users.users.mallory.isNormalUser = true;
+    # In the socket's group, but no repository's user.
+    users.users.eve = {
+      isNormalUser = true;
+      extraGroups = [ "updater" ];
+    };
+    environment.systemPackages = [
+      pkgs.git
+      pkgs.jq
+    ];
+  };
+
+  testScript = ''
+    import json
+    import re
+
+    def value(text, series):
+        m = re.search("^" + re.escape(series) + r" (\S+)$", text, re.M)
+        assert m, f"{series} missing from:\n{text}"
+        return float(m.group(1))
+
+    def tip(repo, ref="refs/heads/master"):
+        return machine.succeed(f"git -C /srv/git/example/{repo}.git rev-parse {ref}").strip()
+
+    def outcome(repo, task):
+        return json.loads(machine.succeed(f"cat /var/lib/updater-{repo}/{task}/outcome.json"))
+
+    def metrics(name):
+        return machine.succeed(f"cat /var/lib/node-exporter/{name}.prom")
+
+    def refusals(repository, task, want):
+        """Wait for the pusher's count: its instance writes it once the
+        caller has its answer and the connection is closed."""
+        series = f'updater_pusher_refusals_total{{repository="{repository}",task="{task}"}}'
+        machine.wait_until_succeeds(f"grep -qxF '{series} {want}' /var/lib/node-exporter/updater-pusher.prom", timeout=60)
+
+    def run(repo, task, ok=True):
+        (machine.succeed if ok else machine.fail)(f"systemctl start updater-{repo}-{task}.service")
+        return outcome(repo, task)
+
+    def as_root_on(repo, files, message):
+        """A commit on master made straight in the remote, as a person would."""
+        w = f"/tmp/work-{repo}"
+        machine.succeed(f"rm -rf {w} && git clone -q /srv/git/example/{repo}.git {w}")
+        for path, content in files.items():
+            if content is None:
+                machine.succeed(f"git -C {w} rm -q {path}")
+            else:
+                machine.succeed(f"echo {content!r} > {w}/{path} && git -C {w} add {path}")
+        machine.succeed(f"${git} -C {w} commit -qm {message!r} && git -C {w} push -q origin HEAD:master")
+
+    lock = json.dumps({
+        "nodes": {
+            "nixpkgs": {
+                "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1" * 40},
+                "original": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"},
+            },
+            "root": {"inputs": {"nixpkgs": "nixpkgs"}},
+        },
+        "root": "root",
+        "version": 7,
+    })
+
+    start_all()
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_open_port(8080)
+    machine.wait_for_unit("updater-pusher.socket")
+
+    with subtest("the remotes"):
+        for repo in ("fleet-a", "fleet-b"):
+            w = f"/tmp/init-{repo}"
+            machine.succeed(
+                f"git init -q --bare -b master /srv/git/example/{repo}.git",
+                f"git init -q -b master {w}",
+                f"echo '{lock}' > {w}/flake.lock && echo fleet > {w}/README",
+                f"git -C {w} add . && ${git} -C {w} commit -qm start",
+                f"git -C {w} push -q /srv/git/example/{repo}.git HEAD:refs/heads/master HEAD:refs/heads/deploy/a",
+            )
+        start_b = tip("fleet-b")
+
+    with subtest("a task runs from its timer; with apply off it pushes nothing"):
+        # tick fires every minute; a run before the remotes existed failed.
+        machine.wait_until_succeeds("jq -e '.outcome == \"dry-run\"' /var/lib/updater-b/tick/outcome.json", timeout=300)
+        machine.succeed("systemctl stop updater-b-tick.timer")
+        machine.wait_until_succeeds("[ $(systemctl show -p ActiveState --value updater-b-tick.service) != activating ]")
+        o = outcome("b", "tick")
+        assert o["apply"] is False and o["installation_ok"] is True, o
+        assert [a["answer"]["result"] for a in o["answers"]] == ["dry-run"], o
+        assert tip("fleet-b") == start_b, "a dry run pushed"
+        out = metrics("updater-b-tick")
+        assert value(out, 'updater_outcome{repository="b",task="tick",outcome="dry-run"}') == 1, out
+        assert value(out, 'updater_apply{repository="b",task="tick"}') == 0, out
+
+    with subtest("a task pushes through the pusher"):
+        before = tip("fleet-a")
+        o = run("a", "bump")
+        assert o["outcome"] == "moved", o
+        assert o["read"] == before, o
+        after = tip("fleet-a")
+        assert after != before and o["answers"][0]["answer"]["updates"][0]["new"] == after, o
+        machine.succeed(f"git -C /srv/git/example/fleet-a.git merge-base --is-ancestor {before} {after}")
+        journal = machine.succeed("journalctl -o cat -u 'updater-pusher@*'")
+        records = [json.loads(line) for line in journal.splitlines() if line.startswith("{")]
+        assert {"repository": "a", "task": "bump", "ref": "refs/heads/master", "old": before, "new": after, "result": "pushed", "reasons": []} in records, records
+        out = metrics("updater-a-bump")
+        assert value(out, 'updater_outcome{repository="a",task="bump",outcome="moved"}') == 1, out
+        assert value(out, 'updater_installation_ok{repository="a",task="bump"}') == 1, out
+        assert value(out, 'updater_apply{repository="a",task="bump"}') == 1, out
+        assert value(out, 'updater_last_success_timestamp_seconds{repository="a",task="bump"}') > 0, out
+
+    with subtest("a deploy branch moves to a system built through the daemon"):
+        o = run("a", "deploy")
+        assert o["outcome"] == "moved", o
+        assert tip("fleet-a", "refs/heads/deploy/a") == tip("fleet-a"), o
+        toplevel = o["answers"][0]["request"]["toplevel"]
+        machine.succeed(f"grep -qx {tip('fleet-a')} {toplevel}")
+
+    with subtest("a push outside the task's paths is refused and counted"):
+        before = tip("fleet-a")
+        o = run("a", "sneak", ok=False)
+        assert o["outcome"] == "refused", o
+        assert "changes paths outside the task's paths: README" in o["answers"][0]["answer"]["reasons"][0], o
+        assert tip("fleet-a") == before
+        refusals("a", "sneak", 1)
+        refusals("b", "tick", 0)
+        assert value(metrics("updater-a-sneak"), 'updater_outcome{repository="a",task="sneak",outcome="refused"}') == 1
+
+    with subtest("a's user reaches neither b nor the key, nor writes past the pusher"):
+        machine.fail("runuser -u updater-a -- cat /var/lib/test-app-key/app.pem")
+        before = tip("fleet-a")
+
+        def probe():
+            run("a", "probe", ok=False)
+            return dict(line.split(": ") for line in machine.succeed("cat /var/lib/updater-a/probe/probe.txt").splitlines())
+
+        found = probe()
+        assert found == {
+            "read the key": "no",
+            "read a with its token": "yes",
+            "read b with its token": "no",
+            "push with its token": "no",
+            "push as bump": "no",
+            "push as b's tick": "no",
+        }, found
+        assert tip("fleet-a") == before
+        reasons = [a["answer"]["reasons"][0] for a in outcome("a", "probe")["answers"]]
+        assert reasons == [
+            "a push for bump comes from updater-a-bump.service, not from updater-a-probe.service",
+            "a has no task 'tick'",
+        ], reasons
+        # Every token the installation gave was for one repository.
+        tokens = [json.loads(line) for line in machine.succeed("cat /var/log/fake-github.jsonl").splitlines()]
+        tokens = [t for t in tokens if t["op"] == "access_tokens"]
+        assert tokens and all(len(t["repositories"]) == 1 for t in tokens), tokens
+        assert {json.dumps(t["permissions"], sort_keys=True) for t in tokens} == {
+            '{"actions": "read", "contents": "read", "metadata": "read"}',
+            '{"contents": "write"}',
+        }, tokens
+        # Even a key whose file anyone may read stays out of the deciders' units.
+        machine.succeed("chmod 0644 /var/lib/test-app-key/app.pem")
+        assert probe()["read the key"] == "no"
+        machine.succeed("runuser -u updater-a -- cat /var/lib/test-app-key/app.pem")
+        machine.succeed("chmod 0400 /var/lib/test-app-key/app.pem")
+
+    with subtest("only group updater connects, and only a repository's user is answered"):
+        out = machine.fail("runuser -u mallory -- ${client} read-token")
+        assert "Permission denied" in out, out
+        refusals("", "", 0)
+        out = json.loads(machine.fail("runuser -u eve -- ${client} read-token"))
+        assert out["result"] == "refused" and "isn't an updater repository's user" in out["reasons"][0], out
+        refusals("", "", 1)
+
+    with subtest("a hold file holds"):
+        as_root_on("fleet-a", {".hold": "holding"}, "hold")
+        held_at = tip("fleet-a")
+        o = run("a", "bump")
+        assert o["outcome"] == "held" and o["hold"] is True and o["pushes"] == 0, o
+        assert tip("fleet-a") == held_at
+        out = metrics("updater-a-bump")
+        assert value(out, 'updater_hold{repository="a",task="bump"}') == 1, out
+        assert value(out, 'updater_outcome{repository="a",task="bump",outcome="held"}') == 1, out
+        as_root_on("fleet-a", {".hold": None}, "unhold")
+        assert run("a", "bump")["outcome"] == "moved"
+
+    with subtest("a failed run keeps the last success"):
+        out = metrics("updater-a-bump")
+        success = value(out, 'updater_last_success_timestamp_seconds{repository="a",task="bump"}')
+        last_run = value(out, 'updater_last_run_timestamp_seconds{repository="a",task="bump"}')
+        machine.succeed("touch /run/updater-test/fail && sleep 1")
+        assert run("a", "bump", ok=False)["outcome"] == "error"
+        out = metrics("updater-a-bump")
+        assert value(out, 'updater_last_success_timestamp_seconds{repository="a",task="bump"}') == success, out
+        assert value(out, 'updater_last_run_timestamp_seconds{repository="a",task="bump"}') > last_run, out
+        assert value(out, 'updater_outcome{repository="a",task="bump",outcome="error"}') == 1, out
+        assert value(out, 'updater_hold{repository="a",task="bump"}') == 0, out
+        machine.succeed("rm /run/updater-test/fail")
+
+    with subtest("metrics carry only repository and task labels"):
+        for name in machine.succeed("ls /var/lib/node-exporter | grep '^updater'").split():
+            out = machine.succeed(f"cat /var/lib/node-exporter/{name}")
+            for line in out.splitlines():
+                if line.startswith("#"):
+                    continue
+                labels = set(re.findall(r'([a-z_]+)="', line))
+                assert labels <= {"repository", "task", "outcome"} and {"repository", "task"} <= labels, line
+
+    with subtest("no token reaches the journal"):
+        machine.fail("journalctl -o cat | grep -q ghs_")
+  '';
+}
