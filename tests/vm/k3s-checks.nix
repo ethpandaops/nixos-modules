@@ -199,5 +199,16 @@ in
         assert "failed-unit:alarm-test.service" in annotations()["alarms"].split(","), annotations()
         machine.succeed("systemctl reset-failed alarm-test.service", "systemctl start nixhost-node-report.service")
         assert "failed-unit:alarm-test.service" not in annotations()["alarms"].split(","), annotations()
+
+    with subtest("a report while the API is away waits for it instead of failing, as under a live switch that restarts k3s"):
+        before = annotations()["reported-at"]
+        machine.succeed("systemctl stop k3s.service", "rm /run/nixhost/node-report.last")
+        machine.succeed("systemctl start --no-block nixhost-node-report.service")
+        machine.sleep(15)
+        assert sh("systemctl show -p ActiveState --value nixhost-node-report.service") == "activating"
+        machine.succeed("systemctl start k3s.service")
+        machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-node-report.service | grep -qx inactive", timeout=200)
+        assert sh("systemctl show -p Result --value nixhost-node-report.service") == "success"
+        assert annotations()["reported-at"] != before, annotations()
   '';
 }

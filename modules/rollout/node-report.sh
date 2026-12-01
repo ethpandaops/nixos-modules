@@ -74,9 +74,21 @@ if [ "$(tail -n +2 "$LAST" 2>/dev/null)" = "$values" ] &&
   exit 0
 fi
 
-kubectl --kubeconfig "$KUBECONFIG_FILE" --request-timeout=10s --cache-dir=/run/nixhost/kubectl-cache \
+# The API is away for a while when the kubelet's unit restarts under a live
+# switch, which restarts this timer with it, and when an API server restarts.
+# So a write that fails is retried for 3 minutes, and only an API that stays
+# away fails the unit.
+give_up=$(($(cut -d. -f1 /proc/uptime) + 180))
+until err=$(kubectl --kubeconfig "$KUBECONFIG_FILE" --request-timeout=10s --cache-dir=/run/nixhost/kubectl-cache \
   annotate node "$NODE" --overwrite "${annotations[@]}" \
-  "${PREFIX}reported-at=$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
+  "${PREFIX}reported-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>&1 >/dev/null); do
+  if [ "$(cut -d. -f1 /proc/uptime)" -ge "$give_up" ]; then
+    echo "$err" >&2
+    exit 1
+  fi
+  echo "the API didn't take the report, retrying in 10 s: ${err##*$'\n'}"
+  sleep 10
+done
 mkdir -p "${LAST%/*}"
 printf '%s\n%s\n' "$now" "$values" >"$LAST"
 echo "reported: ${annotations[*]#"$PREFIX"}"
