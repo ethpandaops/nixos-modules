@@ -1,10 +1,17 @@
 # nixhost-notify [--severity critical|warning|info|ok] [--title <title>]
 # <admins|users|all> <message>: the one way the box tells people something
 # (deploy rollbacks, reboot notices, RAID events). Each notice posts under the
-# host's name as a Discord embed (or the Slack-compatible equivalent) coloured
-# by severity, with the host, fleet and environment. Every message is also
-# logged to the journal. Delivery failures are logged and never fail the
-# caller.
+# host's name as a Discord embed coloured by severity, with the host, fleet
+# and environment, to a plain Discord webhook URL; a discord target whose URL
+# has another form (such as Discord's /slack endpoint) is refused. Every
+# message is also logged to the journal. Delivery failures are logged and
+# never fail the caller.
+#
+# A notice the box can't deliver can't announce itself, so
+# nixhost-notify-check.service checks every target's URL after boot and every
+# 10 minutes, and fails while one can't be read or a discord target's has the
+# wrong form: a failed unit, which node-exporter's systemd collector and the
+# Node reporter's failed-unit alarm show off the box.
 {
   config,
   lib,
@@ -65,5 +72,20 @@ in
       message = "ethpandaops.notify: set exactly one of url and urlFile on every target.";
     }) (cfg.admins ++ lib.concatMap (u: u.notify) (lib.attrValues config.ethpandaops.users));
     environment.systemPackages = [ package ];
+
+    systemd.services.nixhost-notify-check = {
+      description = "Check that every notify target's URL is usable";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${lib.getExe package} --check";
+      };
+    };
+    systemd.timers.nixhost-notify-check = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "2min";
+        OnUnitActiveSec = "10min";
+      };
+    };
   };
 }

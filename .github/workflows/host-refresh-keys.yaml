@@ -31,7 +31,7 @@ on:
         default: ubuntu-latest
     secrets:
       webhook:
-        description: A Discord webhook URL (plain or ending in /slack) for the notices
+        description: A plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>) for the notices; a URL of any other form, such as one ending in /slack, fails the run before it changes anything
         required: false
 jobs:
   refresh:

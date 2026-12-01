@@ -442,7 +442,8 @@ class Promote(Fleet):
 
 
 class Notify(Fleet):
-    """A notice goes in the form of the webhook it's posted to, and one the
+    """A notice goes to a plain Discord webhook as a Discord embed; a URL
+    of another form stops the run before it does anything, and a notice the
     webhook refuses fails the run, once its state is saved."""
 
     def setUp(self):
@@ -488,20 +489,6 @@ class Notify(Fleet):
     def fields(self, body):
         return {f["name"]: f["value"] for f in body["embeds"][0]["fields"]}
 
-    def test_a_slack_url_gets_text_and_a_plain_one_an_embed(self):
-        embed = {"title": "T", "description": "D", "color": 1, "fields": []}
-        for path in ("/api/webhooks/1/tok/slack?thread_id=2", "/api/webhooks/1/tok"):
-            os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url(path)
-            promote.notify("fleet promoter", embed, True)
-        self.assertEqual(
-            self.posts,
-            [
-                ("/api/webhooks/1/tok/slack?thread_id=2", {"text": "fleet promoter: T\nD"}),
-                ("/api/webhooks/1/tok", {"username": "fleet promoter", "allowed_mentions": {"parse": []}, "embeds": [embed]}),
-            ],
-        )
-        self.assertEqual(promote.NOTIFY_FAILED, [])
-
     def test_a_roll_posts_its_start_and_its_end_and_logs_each_host(self):
         os.environ.update({"ROLLOUT_DISCORD_WEBHOOK": self.url("/api/webhooks/1/tok"), "GITHUB_RUN_ID": "7"})
         commit = f"[{self.c1[:12]}](https://github.com/example/fleet/commit/{self.c1})"
@@ -542,6 +529,28 @@ class Notify(Fleet):
         self.assertEqual((embed["title"], embed["color"]), ("staging halted: s1 rolled back", promote.COLORS["critical"]))
         self.assertIn("`resume`", embed["description"])
         self.assertEqual(self.fields(self.posts[-1][1])["Host"], "s1")
+
+    def test_a_plain_url_with_a_query_gets_the_embed(self):
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/tok?thread_id=2")
+        code, err = self.main("staging")
+        self.assertEqual(code, 0, err)
+        path, body = self.posts[-1]
+        self.assertEqual(path, "/api/webhooks/1/tok?thread_id=2")
+        self.assertEqual(body["embeds"][0]["title"], f"Rolling {self.c1[:12]} to staging")
+
+    def test_a_url_of_another_form_stops_the_run_before_it_does_anything(self):
+        for path in ("/api/webhooks/1/tok/slack", "/api/webhooks/1/tok/github", "/services/T/B/x", ""):
+            with self.subTest(path=path):
+                os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url(path)
+                code, err = self.main("staging")
+                self.assertEqual(code, 1)
+                self.assertIn("isn't a plain Discord webhook URL", err)
+                self.assertNotIn(str(self.server.server_port), err)
+                self.assertEqual(self.posts, [])
+                self.assertEqual(self.state("staging"), {})
+                self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = "REPLACE"
+        self.assertEqual(self.main("staging")[0], 1)
 
     def test_a_refused_notice_fails_the_run_after_the_move_is_saved(self):
         os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone")
