@@ -236,6 +236,10 @@ let
       targets = targetsOf (installedOf e.name);
     }) fleet.environments;
     promoter = lib.any (e: e.enable && e.deploy == "promoter") fleet.environments;
+    # Whether a scheduled promoter run has a host to move.
+    promoterInstalled = lib.any (
+      e: e.enable && e.deploy == "promoter" && installedOf e.name != [ ]
+    ) fleet.environments;
     promoterEnvironments = map (e: e.name) (
       lib.filter (e: e.enable && e.deploy == "promoter") fleet.environments
     );

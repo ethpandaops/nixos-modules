@@ -742,6 +742,7 @@ in
           && files ? ".github/workflows/deploy.yaml"
           && !(promoterFiles ? ".github/workflows/deploy.yaml")
           && promoterFiles ? ".github/workflows/promote.yaml"
+          && lib.hasInfix "schedule:" promoterFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
@@ -764,20 +765,32 @@ in
         ) example.nixosConfigurations;
         inherit views;
         files = builtins.toJSON files;
-        passAsFile = [ "files" ];
+        promoterFiles = builtins.toJSON promoterFiles;
+        passAsFile = [
+          "files"
+          "promoterFiles"
+        ];
       }
       ''
-        mkdir -p repo && cd repo
-        n=$(jq -e 'length' "$filesPath")
-        [ "$n" -gt 0 ] || { echo "no generated files"; exit 1; }
-        jq -r 'keys[]' "$filesPath" >../paths
-        while IFS= read -r path; do
-          mkdir -p "$(dirname "$path")"
-          jq -er --arg p "$path" '.[$p]' "$filesPath" >"$path"
-          yq 'true' "$path" >/dev/null || { echo "$path doesn't parse"; exit 1; }
-        done <../paths
-        [ "$(find . -type f | wc -l)" -eq "$n" ] || { echo "wrote $(find . -type f | wc -l) of $n files"; exit 1; }
-        actionlint -config-file .github/actionlint.yaml .github/workflows/*.yaml
+        # write <json file> <dir>: each generated file, parsed, then actionlint.
+        write() {
+          mkdir -p "$2" && (
+            cd "$2"
+            n=$(jq -e 'length' "$1")
+            [ "$n" -gt 0 ] || { echo "no generated files"; exit 1; }
+            jq -r 'keys[]' "$1" >../paths
+            while IFS= read -r path; do
+              mkdir -p "$(dirname "$path")"
+              jq -er --arg p "$path" '.[$p]' "$1" >"$path"
+              yq 'true' "$path" >/dev/null || { echo "$path doesn't parse"; exit 1; }
+            done <../paths
+            [ "$(find . -type f | wc -l)" -eq "$n" ] || { echo "wrote $(find . -type f | wc -l) of $n files"; exit 1; }
+            actionlint -config-file .github/actionlint.yaml .github/workflows/*.yaml
+          )
+        }
+        write "$filesPath" repo
+        write "$promoterFilesPath" promoter
+        n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out
       '';

@@ -89,6 +89,11 @@ git push -q origin --delete deploy/staging-a
 expect_exit 1 fleet-deploy-plan --env production --sha "$one" && expect_out "can't fetch staging-a"
 git push -q origin "$one:refs/heads/deploy/staging-a"
 
+case_ "an option without its value is a usage error, not a loop"
+expect_exit 2 timeout 20 fleet-deploy-plan --env && expect_out 'usage'
+expect_exit 2 timeout 20 fleet-deploy-plan --env production --sha && expect_out 'usage'
+expect_exit 2 timeout 20 fleet-install a --target && expect_out 'usage'
+
 case_ "a commit that isn't on master is refused, break-glass or not"
 git switch -q -c side
 git commit -q --allow-empty -m side
@@ -133,6 +138,16 @@ case_ "fleet-plan: with nothing installed, the building jobs don't act, and say 
 jq '.build = "" | .keysHost = ""' "$STUB/ci.json" >"$STUB/x" && mv "$STUB/x" "$STUB/ci.json"
 expect_exit 0 env GITHUB_REPOSITORY=example/nixos-this fleet-plan
 expect_out '"act":\{"updateNixpkgs":false,"refreshKeys":false,"bumpModules":false,"cveScan":false' && expect_out 'no installed host yet'
+
+case_ "fleet-plan: the promoter acts on its schedule only with an installed host in a promoter environment, and only if fleet.nix lets it"
+ci auto manual
+jq '.promoter = true | .promoterInstalled = true | .jobs.promote = true' "$STUB/ci.json" >"$STUB/x" && mv "$STUB/x" "$STUB/ci.json"
+expect_exit 0 env GITHUB_REPOSITORY=example/nixos-this fleet-plan && expect_out '"promote":true'
+jq '.promoterInstalled = false' "$STUB/ci.json" >"$STUB/x" && mv "$STUB/x" "$STUB/ci.json"
+expect_exit 0 env GITHUB_REPOSITORY=example/nixos-this fleet-plan && expect_out '"promote":false' &&
+  expect_out 'promote: \*\*nothing to act on\*\*: no installed host in a promoter'
+jq '.promoterInstalled = true | .jobs.promote = false' "$STUB/ci.json" >"$STUB/x" && mv "$STUB/x" "$STUB/ci.json"
+expect_exit 0 env GITHUB_REPOSITORY=example/nixos-this fleet-plan && expect_out '"promote":false' && expect_out 'promote: \*\*off\*\*'
 
 case_ "fleet-plan: a fleet that doesn't evaluate fails"
 rm -f "$STUB/ci.json"
@@ -181,6 +196,7 @@ printf '{ ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f"; }\n' >"$repo/clusters/s
 mkdir -p "$repo/clusters/staging/pools"
 echo '{ }' >"$repo/clusters/staging/pools/server.nix"
 echo '{ }' >"$repo/clusters/staging/pools/gpu-orion.nix"
+echo '{ }' >"$repo/clusters/staging/pools/server-storage.nix"
 git add clusters && git commit -q -m hosts
 export FLEET_FLEET=$WORK/fleet.json FLEET_INVENTORY=$WORK/inventory.json
 leak() { # <file content> [commit message]
@@ -213,6 +229,7 @@ case_ "leak-check: a pool named by a word fleet.nix allows doesn't block prose; 
 expect_exit 0 leak "the loginServer of a server's resolvers" && expect_out '^clean'
 expect_exit 1 leak "for the gpu-orion pool" && expect_out 'gpu-orion'
 expect_exit 1 leak "a server like blue-007" && expect_out 'blue-007' && expect_no_out ':server'
+expect_exit 1 leak "the server-storage pool" && expect_out ':server-storage'
 
 case_ "leak-check: a pull request body given as a file is checked too"
 echo "Ported from blue-007" >"$WORK/body.md"

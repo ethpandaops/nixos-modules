@@ -61,7 +61,9 @@ checkout.
    disabled one none) and how each deploys: `auto` once check passes on
    master, `manual` when a person dispatches the deploy workflow (once
    every host of the environment before has the commit), or `promoter` for
-   Kubernetes nodes rolled node by node. Add the people who log in to
+   Kubernetes nodes rolled node by node (`rollout/plan.nix`; the promoter
+   runs every 10 minutes once such an environment has an installed host,
+   unless `ci.jobs.promote = false`). Add the people who log in to
    `users.nix` and `keys/`; one account at least has sudo, or no host
    evaluates.
 3. **Hosts.** `fleet new-host <env> <node> --address <ip>` writes the

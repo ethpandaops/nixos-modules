@@ -371,12 +371,16 @@ let
     // lib.optionalAttrs ci.promoter {
       ".github/workflows/promote.yaml" = header rev hash + ''
         # The promoter for the "promoter" environments: one node at a time to
-        # the target commit, behind rollout/plan.nix's gates. By dispatch; a
-        # dispatch with apply off is a dry run. Each environment's read-only
-        # kubeconfig is the secret KUBECONFIG_<ENVIRONMENT>; CI_WEBHOOK gets
-        # the notices.
+        # the target commit, behind rollout/plan.nix's gates. Every 10 minutes
+        # for each of them in turn once one has an installed host (fleet.nix
+        # ci.jobs.promote), and by dispatch to resume a halt, abandon a
+        # target or approve a commit; a dispatch with apply off is a dry run.
+        # Each environment's read-only kubeconfig is the secret
+        # KUBECONFIG_<ENVIRONMENT>; CI_WEBHOOK gets the notices.
         name: promote
         on:
+          schedule:
+            - cron: "*/10 * * * *"
           workflow_dispatch:
             inputs:
               environment:
@@ -399,19 +403,32 @@ let
         permissions:
           contents: read
         jobs:
+          plan:
+            uses: ${source}/.github/workflows/host-fleet-plan.yaml@${rev}
+            with:
+              runs-on: ${small}
           promote:
+            needs: plan
+            if: github.event_name == 'workflow_dispatch' || ${plan}.act.promote
+            strategy:
+              fail-fast: false
+              # One environment at a time: each reads what the one before it
+              # staged, and all of them write the rollout-state branch.
+              max-parallel: 1
+              matrix:
+                environment: ''${{ fromJSON(github.event_name == 'schedule' && '${builtins.toJSON ci.promoterEnvironments}' || format('["{0}"]', inputs.environment)) }}
             permissions:
               contents: write
               actions: read
             uses: ${source}/.github/workflows/host-promote.yaml@${rev}
             with:
-              environment: ''${{ inputs.environment }}
-              action: ''${{ inputs.action }}
+              environment: ''${{ matrix.environment }}
+              action: ''${{ inputs.action || 'run' }}
               commit: ''${{ inputs.commit }}
-              apply: ''${{ inputs.apply }}
+              apply: ''${{ github.event_name == 'schedule' || inputs.apply }}
               runs-on: ${large}
             secrets:
-              kubeconfig: ''${{ secrets[format('KUBECONFIG_{0}', inputs.environment)] }}
+              kubeconfig: ''${{ secrets[format('KUBECONFIG_{0}', matrix.environment)] }}
               discord-webhook: ''${{ secrets.CI_WEBHOOK }}
       '';
     };

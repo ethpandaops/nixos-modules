@@ -195,7 +195,7 @@ in
       allow = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Fixed strings a term or pattern may match that are public anyway, such as a pool named by a common word.";
+        description = "Matches of a term or pattern that are public anyway, each the whole match (so an allowed word doesn't hide a name containing it), such as a pool named by a common word.";
       };
     };
     ci = {
@@ -212,14 +212,28 @@ in
       };
       jobs = mkOption {
         type = types.submodule {
-          options = lib.genAttrs [
-            "updateNixpkgs"
-            "refreshKeys"
-            "bumpModules"
-            "cveScan"
-            "kernelSeries"
-            "nixosRelease"
-          ] (_: mkOption { type = types.bool; });
+          options =
+            lib.genAttrs [
+              "updateNixpkgs"
+              "refreshKeys"
+              "bumpModules"
+              "cveScan"
+              "kernelSeries"
+              "nixosRelease"
+            ] (_: mkOption { type = types.bool; })
+            // {
+              promote = mkOption {
+                type = types.bool;
+                default = true;
+                description = ''
+                  Run the promoter every 10 minutes for the "promoter"
+                  environments, as host-promote expects: it moves at most one
+                  host a run. Off, the promoter moves hosts only when a person
+                  dispatches it. Nothing to act on without a promoter
+                  environment with an installed host.
+                '';
+              };
+            };
         };
         description = "Which scheduled workflows act. One that doesn't still runs its plan job, which says why.";
       };

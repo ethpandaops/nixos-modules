@@ -37,7 +37,9 @@ target="" facter=0 reinstall=0 keep=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --target)
-    target=${2:-}
+    # shift 2 with one argument left moves nothing, and the loop would spin.
+    [ "$#" -ge 2 ] || usage
+    target=$2
     shift 2
     ;;
   --facter)

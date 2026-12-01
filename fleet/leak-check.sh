@@ -62,10 +62,19 @@ ipv4='\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
 agent='[A-Za-z-]*Thread-I[D]:|/threads/T-[0-9a-f]{8}'
 ip_ok='^(127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|0\.0\.0\.0|169\.254\.|255\.)'
 
-# allowed [-i]: drops the "<line>:<match>" hits fleet.nix leakCheck.allow
-# names, such as a pool called by a word that's in every English text.
+# allowed [-i]: drops the "<line>:<match>" hits whose match is exactly an
+# entry of fleet.nix leakCheck.allow (with -i, ignoring case), such as a
+# pool called by a word that's in every English text. Exactly: an allowed
+# "server" mustn't hide a host "server-01" that contains it.
 allowed() {
-  if [ -n "$allow" ]; then grep -v "$@" -F -f <(printf '%s\n' "$allow"); else cat; fi
+  if [ -z "$allow" ]; then
+    cat
+    return
+  fi
+  ALLOW=$allow FOLD=${1:-} awk '
+    function key(s) { return ENVIRON["FOLD"] == "-i" ? tolower(s) : s }
+    BEGIN { n = split(ENVIRON["ALLOW"], a, "\n"); for (i = 1; i <= n; i++) ok[key(a[i])] = 1 }
+    !(key(substr($0, index($0, ":") + 1)) in ok)'
 }
 
 fail=0

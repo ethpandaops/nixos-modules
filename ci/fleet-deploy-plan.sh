@@ -22,11 +22,15 @@ env="" sha="" break_glass=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --env)
-    env=${2:-}
+    # shift 2 with one argument left moves nothing, and the loop would spin.
+    [ "$#" -ge 2 ] || usage
+    env=$2
     shift 2
     ;;
   --sha)
-    sha=${2:-}
+    # shift 2 with one argument left moves nothing, and the loop would spin.
+    [ "$#" -ge 2 ] || usage
+    sha=$2
     shift 2
     ;;
   --break-glass)

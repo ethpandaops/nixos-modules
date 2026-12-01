@@ -28,7 +28,7 @@ ci=$(jq -c '
       cveScan: (.jobs.cveScan and .vulnix and $built),
       kernelSeries: (.jobs.kernelSeries and $built),
       nixosRelease: .jobs.nixosRelease,
-      promote: .promoter
+      promote: (.jobs.promote and .promoterInstalled)
     }' <<<"$ci")
 
 {
@@ -37,9 +37,11 @@ ci=$(jq -c '
   jq -r '
     (.build != "") as $built
     | .vulnix as $vulnix
+    | .promoterInstalled as $promotable
     | .jobs | to_entries[]
     | "- \(.key): " + (if .value | not then "**off** in fleet.nix ci.jobs"
         elif .key == "cveScan" and ($vulnix | not) then "**off**: fleet.nix vulnix is false"
+        elif .key == "promote" and ($promotable | not) then "**nothing to act on**: no installed host in a promoter environment"
         elif ($built | not) and (.key != "nixosRelease") then "**nothing to act on**: no installed host yet (host.json installed)"
         else "on" end)' <<<"$ci"
   jq -r '"- deploy after check on master: " + (if .autoTargets == [] then "**nothing**: no installed host in an auto environment"
