@@ -82,6 +82,11 @@ else
     cp "$src/default.nix" "$dir/default.nix"
     sed -i "1s/^# [^:]*:/# $node:/" "$dir/default.nix"
     sed -i -E "s/^( *system\.stateVersion = )\"[^\"]*\";/\1\"$release\";/" "$dir/default.nix"
+    # The sed only rewrites the template's line: a copy from a host that
+    # writes its stateVersion another way keeps the source's release, and
+    # must not be reported as this fleet's.
+    grep -qF "stateVersion = \"$release\"" "$dir/default.nix" ||
+      die "$src/default.nix sets its stateVersion in a form the copy can't rewrite; set $dir/default.nix's to \"$release\" by hand"
     echo "$dir/default.nix: copied from $from, stateVersion $release; change what differs"
   else
     modules=$(jq -r '.modules | join(" ")' <<<"$fleet")

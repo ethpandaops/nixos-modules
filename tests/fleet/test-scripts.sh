@@ -247,6 +247,8 @@ stub nix '
 case "$*" in
 "eval --json .#fleet") cat "$STUB/fleet.json" ;;
 "eval --json .#inventory.staging-b") echo "{\"env\": \"staging\", \"name\": \"b\"}" ;;
+"eval --json .#inventory.staging-e") echo "{\"env\": \"staging\", \"name\": \"e\"}" ;;
+"eval --json .#inventory.staging-g") echo "{\"env\": \"staging\", \"name\": \"g\"}" ;;
 *) echo "nix stub: no answer for $*" >&2; exit 1 ;;
 esac'
 nh=$WORK/new-host
@@ -273,6 +275,16 @@ printf '# b: a host\n{\n  system.stateVersion = "25.11";\n}\n' >clusters/staging
 expect_exit 0 fleet-new-host staging c --from staging-b
 grep -qx '  system.stateVersion = "26.11";' clusters/staging/hosts/c/default.nix ||
   fail_case "default.nix: $(grep stateVersion clusters/staging/hosts/c/default.nix), want 26.11"
+
+case_ "new-host --from: a source whose stateVersion isn't in the template's form fails, not claims"
+mkdir -p clusters/staging/hosts/e
+printf '# e: a host\n{\n  system = {\n    stateVersion = "25.11";\n  };\n}\n' >clusters/staging/hosts/e/default.nix
+expect_exit 1 fleet-new-host staging f --from staging-e && expect_out 'stateVersion'
+grep -q 'stateVersion = "25.11"' clusters/staging/hosts/f/default.nix ||
+  fail_case "the copy isn't the source's file: $(grep stateVersion clusters/staging/hosts/f/default.nix)"
+mkdir -p clusters/staging/hosts/g
+printf '# g: a host\n{\n  system.stateVersion = lib.mkDefault "25.11";\n}\n' >clusters/staging/hosts/g/default.nix
+expect_exit 1 fleet-new-host staging h --from staging-g && expect_out 'stateVersion'
 
 case_ "new-host: a fleet that doesn't say its release gets no host"
 fleet_json null
