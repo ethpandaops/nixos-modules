@@ -16,6 +16,7 @@
 }:
 let
   cfg = config.ethpandaops.deploy;
+  branches = import ./branches.nix;
   hc = cfg.healthCheck;
   hostName = config.networking.hostName;
   fw = config.networking.firewall;
@@ -155,7 +156,7 @@ in
     };
     branch = lib.mkOption {
       type = lib.types.str;
-      default = "deploy";
+      default = branches.branch;
       description = "The branch comin deploys with switch. Only ever fast-forward it.";
     };
     sourceBranch = lib.mkOption {
@@ -172,7 +173,7 @@ in
     };
     testingBranch = lib.mkOption {
       type = lib.types.str;
-      default = "testing-${hostName}";
+      default = branches.testingBranch hostName;
       defaultText = lib.literalExpression ''"testing-''${config.networking.hostName}"'';
       description = "A branch comin applies with `test` (not kept across reboots) when it is ahead of the main branch.";
     };

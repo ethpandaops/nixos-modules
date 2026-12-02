@@ -1,0 +1,100 @@
+"""GitHub App installation tokens, minted per request and kept nowhere.
+
+The App's JWT is signed with openssl from the key systemd hands the pusher
+as a credential; the installation token is asked for one repository and the
+permissions one operation needs, so a token that leaks reaches no further.
+Nothing here logs or returns a token except to its caller.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+READ = {"contents": "read", "metadata": "read", "actions": "read"}
+WRITE = {"contents": "write"}
+# GitHub refuses a JWT that expires more than 10 minutes after it's issued;
+# iat is backdated a minute for clock drift, so exp stays 9 minutes out.
+BACKDATE = 60
+LIFETIME = 9 * 60
+TIMEOUT = 30
+USER_AGENT = "nixos-modules-updater"
+
+
+LEVELS = {"read": 1, "write": 2, "admin": 3}
+
+
+def wider(granted: dict, asked: dict) -> list[str]:
+    """Permissions granted beyond what was asked. Every installation token
+    can read metadata, so GitHub lists that one whether asked or not."""
+    floor = {"metadata": "read"}
+    return [k for k, v in granted.items() if LEVELS.get(v, 99) > LEVELS.get(asked.get(k, floor.get(k)), 0)]
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt(app_id: int, key_file: str, now: float | None = None) -> str:
+    """An RS256 JWT for the App, signed by `openssl dgst -sha256 -sign`."""
+    now = int(time.time() if now is None else now)
+    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = b64url(json.dumps({"iat": now - BACKDATE, "exp": now + LIFETIME, "iss": app_id}, separators=(",", ":")).encode())
+    signing_input = f"{header}.{claims}".encode()
+    proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_file], input=signing_input, capture_output=True)
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(f"openssl couldn't sign the App's JWT with {key_file}: {proc.stderr.decode(errors='replace').strip()[-500:]}")
+    return f"{header}.{claims}.{b64url(proc.stdout)}"
+
+
+def token_request(api_url: str, installation_id: int, slug: str, permissions: dict, jwt: str) -> urllib.request.Request:
+    """POST /app/installations/<id>/access_tokens for one repository (by
+    name, without its owner, as the API takes it) and the permissions."""
+    body = json.dumps({"repositories": [slug.split("/", 1)[1]], "permissions": permissions}).encode()
+    return urllib.request.Request(
+        f"{api_url.rstrip('/')}/app/installations/{installation_id}/access_tokens",
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {jwt}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+
+
+def mint(api_url: str, app_id: int, installation_id: int, key_file: str, slug: str, permissions: dict) -> dict:
+    """An installation token for one repository: {"token", "expires_at"}.
+
+    Raises with the API's status and message when GitHub refuses, and when
+    the token it returns is wider than asked: a token for more repositories
+    or permissions than this operation needs is not used."""
+    req = token_request(api_url, installation_id, slug, permissions, app_jwt(app_id, key_file))
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            answer = json.load(resp)
+    except urllib.error.HTTPError as e:
+        with e:
+            try:
+                message = json.load(e).get("message", "")
+            except (ValueError, AttributeError):
+                message = ""
+        raise RuntimeError(f"installation {installation_id} refused a token for {slug}: HTTP {e.code} {message}".rstrip()) from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(f"installation {installation_id}: no answer from {api_url}: {e}") from None
+    if not isinstance(answer, dict) or not isinstance(answer.get("token"), str) or not answer["token"]:
+        raise RuntimeError(f"installation {installation_id} answered without a token")
+    granted = answer.get("permissions")
+    if not isinstance(granted, dict) or wider(granted, permissions):
+        raise RuntimeError(f"installation {installation_id} granted {granted}, not {permissions}")
+    repos = answer.get("repositories")
+    # GitHub's names are case-insensitive, and it answers with the owner's spelling.
+    if repos is not None and [str(r.get("full_name")).lower() if isinstance(r, dict) else None for r in repos] != [slug.lower()]:
+        raise RuntimeError(f"installation {installation_id}'s token isn't for {slug} alone")
+    return {"token": answer["token"], "expires_at": answer.get("expires_at", "")}

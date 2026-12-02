@@ -103,7 +103,7 @@ in
       deploy = {
         repository = "ssh://git@github.com/${settings.repository}.git";
         # The deploy workflow or the promoter fast-forwards it; never a person.
-        branch = lib.mkDefault "deploy/${node.configName}";
+        branch = lib.mkDefault ((import ./deploy/branches.nix).fleetBranch node.configName);
         # The source branch keeping commits the deploy branch lacks is how a
         # stalled deploy shows (nixhost_deploy_source_ahead).
         sourceBranch = lib.mkDefault "master";
