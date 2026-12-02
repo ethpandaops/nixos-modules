@@ -7,7 +7,7 @@
 counts=$(cat "$STATE/refusals.json" 2>/dev/null || echo '{}')
 jq -r --argjson counts "$counts" '
   def count($r; $t): ($counts[$r][$t] | numbers) // 0;
-  "# HELP updater_pusher_refusals_total Push requests the pusher refused, by the repository and task they came from.",
+  "# HELP updater_pusher_refusals_total Push requests the pusher refused under its rules, by the repository and task they came from; not one that lost a race to a ref that moved.",
   "# TYPE updater_pusher_refusals_total counter",
   (to_entries[] | .key as $r | (.value + [""])[] as $t
     | "updater_pusher_refusals_total{repository=\"\($r)\",task=\"\($t)\"} \(count($r; $t))"),
