@@ -552,6 +552,25 @@ class Notify(Fleet):
         os.environ["ROLLOUT_DISCORD_WEBHOOK"] = "REPLACE"
         self.assertEqual(self.main("staging")[0], 1)
 
+    def test_no_webhook_stops_a_run_that_applies_before_it_does_anything(self):
+        code, err = self.main("staging")
+        self.assertEqual(code, 1)
+        self.assertIn("No discord-webhook", err)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state("staging"), {})
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = ""
+        self.assertEqual(self.main("staging")[0], 1)
+
+    def test_a_dry_run_needs_no_webhook(self):
+        argv = ["host-promote", "--env", "staging", "--repo", str(self.work)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = promote.main()
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("(dry run)", out.getvalue())
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
     def test_a_refused_notice_fails_the_run_after_the_move_is_saved(self):
         os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone")
         code, err = self.main("staging")

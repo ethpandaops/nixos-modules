@@ -276,7 +276,8 @@ def discord_webhook(url: str) -> bool:
 def notify(username: str, embed: dict, apply: bool) -> None:
     """Print, and with --apply post to the webhook too (ROLLOUT_DISCORD_WEBHOOK):
     a Discord embed under the username, as nixhost-notify posts, with mentions
-    that never ping. main refuses a URL of another form before the run."""
+    that never ping. main refuses a run with --apply and no webhook, and a URL
+    of another form, before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
     print(text if apply else f"(dry run) {text}")
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
@@ -763,6 +764,15 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=60)
     args = ap.parse_args()
     url = os.environ.get("ROLLOUT_DISCORD_WEBHOOK")
+    if args.apply and not url:
+        # Without it every notice would only reach the log: a halt or a
+        # promotion nobody hears about. A dry run has no notices to lose.
+        print(
+            "::error::No discord-webhook (the fleet's CI_WEBHOOK): a run that moves hosts posts what it does, "
+            "and this one's notices would reach nobody. Nothing ran.",
+            file=sys.stderr,
+        )
+        return 1
     if url and not discord_webhook(url):
         print(
             "::error::discord-webhook isn't a plain Discord webhook URL (https://discord.com/api/webhooks/<id>/<token>, without /slack), "
