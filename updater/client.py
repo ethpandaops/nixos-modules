@@ -27,8 +27,8 @@ open pull request or issue with the comment; or with --find, to say which
 pull request or issue is open for R, if any (action "found" with its kind
 and number, or "none"), changing nothing, with the apply off too. It
 prints the answer and exits 0 when it was done or would have been
-(dry-run), 1 when it was
-refused or failed; the answer goes to $UPDATER_ANSWERS too.
+(dry-run), 1 when it was refused or failed; the answer goes to
+$UPDATER_ANSWERS too, but for --find's, which changes nothing.
 
   client.py read-token
 
@@ -197,7 +197,10 @@ def propose(argv: list[str]) -> int:
     except (OSError, RuntimeError, ValueError) as e:
         answer = {"result": "error", "reasons": [f"updater-propose: {e}"]}
     print(json.dumps(answer))
-    record({"op": "propose", "action": request["action"], "head": args.head}, answer)
+    # A find changes nothing, so it isn't among what the run did: a run that
+    # only looked is idle, not proposed.
+    if request["action"] != "find":
+        record({"op": "propose", "action": request["action"], "head": args.head}, answer)
     return 0 if answer["result"] in ("ok", "dry-run") else 1
 
 
