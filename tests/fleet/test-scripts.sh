@@ -240,7 +240,8 @@ case_ "leak-check: a host's IPv6 /64 blocks however it's spelled, and only that 
 expect_exit 1 leak "it answers on 2001:db8::1" && expect_out ':2001:db8::1'
 expect_exit 1 leak "or on 2001:0DB8:0000:0000:0000:0000:0000:0009" && expect_out ':2001:0DB8:0000'
 expect_exit 1 leak "the host's net, 2001:db8:42:7::/64" && expect_out ':2001:db8:42:7::/64'
-expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1 and ::1 are other networks" && expect_out '^clean'
+expect_exit 1 leak "its last 32 bits dotted, 2001:db8:42:7:0:0:192.0.2.1" && expect_out ':2001:db8:42:7:0:0:192.0.2.1'
+expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1, 2001:db8:42:8:0:0:192.0.2.1 and ::1 are other networks" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
 # A public address, put together so this file holds none.

@@ -36,8 +36,9 @@ git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
 
 fleet_load
 
-# An IPv6 address, as written in a file or a text.
-ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}(/[0-9]{1,3})?'
+# An IPv6 address, as written in a file or a text, its last 32 bits in
+# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1).
+ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # net64 [nets file]: reads IPv6 addresses one a line and prints each global
 # unicast one's /64 spelled out (2001:db8:0:0), or, given a file of those,
 # reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
@@ -50,6 +51,12 @@ net64() {
       if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
       if (p < 64) return ""
       a = tolower(a)
+      # A dotted IPv4 tail is the last two hextets; only the first four count.
+      if (index(a, ".")) {
+        i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+        if (!i) return ""
+        a = substr(a, 1, i) "0:0"
+      }
       if (index(a, "::")) {
         l = substr(a, 1, index(a, "::") - 1); r = substr(a, index(a, "::") + 2)
         if (index(r, "::")) return ""
