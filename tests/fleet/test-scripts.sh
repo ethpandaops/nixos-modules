@@ -628,12 +628,14 @@ sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "
 SOPS_AGE_KEY_FILE=/nonexistent expect_exit 2 install_gate && expect_out 'FAIL +blue-1 +secrets .*couldn.t read it' && expect_no_out 'PASS +secrets '
 
 case_ "secrets host: a key holding a placeholder counts as lacking, so the fix the gate names fixes it"
-secrets_host() { env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/install-inventory.json" fleet-secrets host blue-1; }
+# setsid: a session of its own, with no terminal to prompt at, so a prompt
+# fails here as it does in CI rather than waiting for a person to type.
+secrets_host() { setsid -w env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/install-inventory.json" fleet-secrets host blue-1; }
 printf 'creation_rules:\n  - path_regex: secrets\\.yaml$\n    age: %s\n' "$(age-keygen -y "$WORK/age.key")" >.sops.yaml
 mkdir -p install-files/blue-1/var/lib/comin && echo key >install-files/blue-1/var/lib/comin/deploy_key
 expect_exit 0 secrets_host && expect_out 'has every secret it reads from its own file: tailscale-authkey'
 sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "PENDING"}'
-# It asks for the value at a terminal, which a test hasn't got.
+# It asks for the value at a terminal, which this session hasn't got.
 expect_exit nonzero secrets_host && expect_out 'lacks, or holds a placeholder for: tailscale-authkey'
 SOPS_AGE_KEY_FILE=/nonexistent expect_exit 1 secrets_host && expect_out "couldn't decrypt"
 rm -r .sops.yaml install-files
