@@ -153,6 +153,193 @@ case_ "fleet-plan: a fleet that doesn't evaluate fails"
 rm -f "$STUB/ci.json"
 expect_exit 1 env GITHUB_REPOSITORY=example/nixos-this fleet-plan
 
+# ---------------------------------------------------------------- workflows-read-only
+
+# What lib.mkFleet generates for ci.writer = "external", and a workflow of
+# the fleet's own that reads only.
+ok=$WORK/read-only
+mkdir -p "$ok/.github/workflows"
+cat >"$ok/.github/workflows/check.yaml" <<'YAML'
+# nixos-modules-rev: 0123456789abcdef0123456789abcdef01234567
+name: check
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    uses: example/nixos-modules/.github/workflows/host-check.yaml@0123456789abcdef0123456789abcdef01234567
+    with:
+      hosts: staging-a
+YAML
+cat >"$ok/.github/workflows/lint.yml" <<'YAML'
+name: lint
+on: pull_request
+permissions: read-all
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: none
+    steps:
+      - run: echo "reads the checkout only"
+YAML
+# read_only_with <file> <text>: the passing set and one more workflow.
+read_only_with() {
+  rm -rf "$WORK/wf" && cp -r "$ok" "$WORK/wf"
+  printf '%s\n' "$2" >"$WORK/wf/.github/workflows/$1"
+  workflows-read-only "$WORK/wf"
+}
+job='jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: make'
+
+case_ "workflows-read-only: workflows that only read pass, and it says how many it read"
+expect_exit 0 workflows-read-only "$ok" && expect_out '^2 workflows, each read-only'
+
+case_ "workflows-read-only: no top-level permissions fails: the repository's default may be write"
+expect_exit 1 read_only_with extra.yaml "on: push
+$job" && expect_out 'FAIL .github/workflows/extra.yaml: has no top-level permissions'
+
+case_ "workflows-read-only: write at the top, write in a job, or write-all fails"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: write
+$job" && expect_out 'extra.yaml: permissions.contents is write'
+expect_exit 1 read_only_with extra.yml "on: push
+permissions: {}
+$job
+    permissions:
+      contents: read
+      id-token: write" && expect_out 'extra.yml: jobs.build.permissions.id-token is write'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions: write-all
+$job" && expect_out 'extra.yaml: permissions is write-all'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions: read-all
+$job
+    permissions: write-all" && expect_out 'jobs.build.permissions is write-all'
+
+case_ "workflows-read-only: a write behind a YAML anchor counts where it's used"
+expect_exit 1 read_only_with extra.yaml "on: push
+x-grant: &grant
+  contents: write
+permissions: *grant
+$job" && expect_out 'extra.yaml: permissions.contents is write'
+
+case_ "workflows-read-only: a YAML merge key fails, written inline (which yq reads as empty) or from an anchor"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+    permissions: {<<: &grant {contents: write}}" && expect_out 'extra.yaml: uses a YAML merge key'
+expect_exit 1 read_only_with extra.yaml "on: push
+x-read: &read
+  contents: read
+permissions:
+  <<: *read
+$job" && expect_out 'extra.yaml: uses a YAML merge key'
+
+case_ "workflows-read-only: each way of naming a secret fails"
+for ref in '${{ secrets.CI_WEBHOOK }}' "\${{ secrets['CI_WEBHOOK'] }}" '${{ toJSON(secrets) }}' '${{ secrets }}' '${{secrets}}' \
+  '${{ Secrets.CI_WEBHOOK }}' '${{ SECRETS }}' "\${{ format('{0}', secrets.CI_WEBHOOK) }}"; do
+  expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: $ref" && expect_out 'extra.yaml: names a secret in jobs.build.steps.0.env.X'
+done
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: example/other/.github/workflows/x.yaml@main
+    secrets: inherit' && expect_out 'extra.yaml: jobs.call.secrets is a secrets key'
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: example/other/.github/workflows/x.yaml@main
+    secrets:
+      token: ${{ github.token }}' && expect_out 'extra.yaml: jobs.call.secrets is a secrets key'
+
+case_ "workflows-read-only: a secret named across lines, or in an if condition, fails"
+# The expression syntax ignores whitespace between tokens: no one line of
+# these names the secret the way a text search looks for it.
+expect_exit 1 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "${{ secrets
+            .DEPLOY_KEY }}"
+      - run: echo "${{ toJSON(
+          secrets
+          ) }}"' && expect_out 'names a secret in jobs.build.steps.0.run: secrets .DEPLOY_KEY' &&
+  expect_out 'names a secret in jobs.build.steps.1.run: toJSON\( secrets \)'
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        if: SECRETS.DEPLOY_KEY != ''" && expect_out 'names a secret in jobs.build.steps.0.if'
+
+case_ "workflows-read-only: a }} inside a string literal doesn't end the expression"
+# format() escapes a brace by doubling it, and a quote doubles to escape.
+for ref in "\${{ format('{{\"content\":\"{0}\"}}', secrets.WEBHOOK) }}" \
+  "\${{ format('it''s }} {0}', secrets.WEBHOOK) }}"; do
+  expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: $ref" && expect_out 'extra.yaml: names a secret in jobs.build.steps.0.env.X: format'
+done
+
+case_ "workflows-read-only: a \${{ that never closes fails: it can't be read"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: \${{ secrets.WEBHOOK" && expect_out "extra.yaml: has a \\$\\{\\{ in jobs.build.steps.0.env.X that never closes"
+
+case_ "workflows-read-only: the word outside an expression, or a property called secrets, passes"
+expect_exit 0 read_only_with extra.yaml 'on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # A comment about secrets.CI_WEBHOOK is no reference.
+      - run: echo "this job reads no secrets. ${{ inputs.secrets }} ${{ env.SECRETS_DIR }}"
+      - run: echo "${{ format('{{x}}', inputs.a) }} keeps secrets out"' &&
+  expect_out '^3 workflows, each read-only'
+
+case_ "workflows-read-only: a workflow that doesn't parse fails"
+expect_exit 1 read_only_with extra.yaml 'on: [push
+permissions: {}' && expect_out "extra.yaml: doesn't parse as YAML"
+expect_exit 1 read_only_with extra.yaml '- just
+- a list' && expect_out 'extra.yaml: is no workflow: array at its top level'
+expect_exit 1 read_only_with extra.yaml '' && expect_out 'extra.yaml: is no workflow: null at its top level'
+
+case_ "workflows-read-only: no workflows, or no directory, is a failure, not a pass"
+mkdir -p "$WORK/empty/.github/workflows"
+expect_exit 1 workflows-read-only "$WORK/empty" && expect_out 'no workflows in'
+expect_exit 1 workflows-read-only "$WORK/nothing" && expect_out 'nothing to check'
+expect_exit 2 workflows-read-only && expect_out 'usage'
+
 # ---------------------------------------------------------------- fleet eval-hosts
 
 case_ "eval-hosts: every host evaluates"
@@ -317,7 +504,7 @@ expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
 cd "$repo" || exit 1
 cat >"$WORK/doctor-fleet.json" <<'JSON'
 {"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
- "environments": [{"name": "production", "enable": true}]}
+ "environments": [{"name": "production", "enable": true}], "ci": {"writer": "workflows"}}
 JSON
 cat >"$WORK/doctor-inventory.json" <<'JSON'
 {"blue-1": {"name": "blue-1", "env": "production", "installed": true, "address": "192.0.2.10",

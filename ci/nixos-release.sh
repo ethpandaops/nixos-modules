@@ -9,6 +9,9 @@
 # It renames the release in flake.nix's input URLs (nixos-YY.MM, and
 # release-YY.MM for inputs such as home-manager that follow it) and locks
 # them again; system.stateVersion stays. One release at a time.
+#
+# UPDATER_NOW (epoch seconds) is the clock the month is measured at, so a
+# run can be replayed at its inputs.
 branch=master mode=push
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -53,15 +56,17 @@ if [ "$type" = tag ]; then
 else
   released=$(gh api "repos/NixOS/nixpkgs/git/commits/$sha" --jq .committer.date)
 fi
-if [ "$(date -u -d "$released + $min_days days" +%s)" -gt "$(date -u +%s)" ]; then
+now=$(utc +%s)
+if [ "$(date -u -d "$released + $min_days days" +%s)" -gt "$now" ]; then
   echo "NixOS $next came out on ${released:0:10}; proposing it from $(date -u -d "$released + $min_days days" +%Y-%m-%d)"
   close_proposal nixos-release "$branch" "$current."
   exit 0
 fi
 
-open=$(proposal nixos-release "$branch")
-if [ -n "$open" ] && git fetch -q origin refs/heads/nixos-release &&
-  [ "$(git show FETCH_HEAD:flake.lock | jq -r .nodes.nixpkgs.original.ref)" = "nixos-$next" ]; then
+pr_branch=$(proposal_branch nixos-release "$next")
+open=$(proposal "$pr_branch" "$branch")
+if [ -n "$open" ] && rev=$(fetched "$pr_branch") &&
+  [ "$(git show "$rev:flake.lock" | jq -r .nodes.nixpkgs.original.ref)" = "nixos-$next" ]; then
   echo "$open already moves to NixOS $next; close it for a fresh one"
   exit 0
 fi
@@ -90,4 +95,4 @@ message=$(mktemp)
 } >"$message"
 cat "$message"
 commit_as_bot "$message" flake.nix flake.lock
-propose "$mode" "$branch" "$message" nixos-release
+propose "$mode" "$branch" "$message" "$pr_branch"

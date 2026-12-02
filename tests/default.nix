@@ -314,6 +314,46 @@ in
         "touch $out"
     );
 
+  # fleet deploy's expression for the keys a host's comin takes
+  # (fleet/deploy-keys.nix), applied to ethpandaops.deploy as a host
+  # evaluates it. It takes a missing option as none, for hosts locked to an
+  # older nixos-modules, so one that names an option the module doesn't
+  # declare reads no keys and only this shows it. Evaluated, not built.
+  deploy-keys =
+    let
+      keysOf =
+        deploy:
+        import ../fleet/deploy-keys.nix
+          (server.extendModules { modules = [ { ethpandaops.deploy = deploy; } ]; })
+          .config.ethpandaops.deploy;
+      signers = builtins.toFile "allowed_signers" "alice@example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n";
+      gpg = builtins.toFile "alice.asc" "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
+      none = keysOf { };
+      both = keysOf {
+        allowedSignersFile = signers;
+        gpgPublicKeyFiles = [ gpg ];
+      };
+      show = v: lib.escapeShellArg (builtins.toJSON v);
+    in
+    pkgs.runCommand "deploy-keys" { } (
+      if
+        none != {
+          ssh = null;
+          gpg = [ ];
+        }
+      then
+        "echo 'with no keys set it read '${show none}; exit 1"
+      else if
+        both != {
+          ssh = builtins.readFile signers;
+          gpg = [ (builtins.readFile gpg) ];
+        }
+      then
+        "echo 'with allowedSignersFile and gpgPublicKeyFiles set it read '${show both}; exit 1"
+      else
+        "touch $out"
+    );
+
   # lib.rolloutPlan over a small fleet made from the example server: the
   # order it promises (canaries cheapest group first, groups in order with
   # their lead host first, `last` groups at the end), and the JSON the
@@ -360,6 +400,15 @@ in
           (self.lib.rolloutPlan {
             inherit hosts;
             alarms = a;
+          }).fleet
+        ).success;
+      # approveEvery lists environments after the first.
+      refusedApproval =
+        e:
+        !(builtins.tryEval
+          (self.lib.rolloutPlan {
+            inherit hosts;
+            approveEvery = e;
           }).fleet
         ).success;
       # Classes checked on stand-in hosts, which have just what rolloutPlan
@@ -559,6 +608,12 @@ in
         && refused true
         && refused [ "smart:sda" ]
         && !refused [ "failed-unit" ]
+        && plan.budgets.repost == 240
+        && plan.approveEvery == [ ]
+        && refusedApproval [ "staging" ]
+        && refusedApproval [ "elsewhere" ]
+        && refusedApproval "production"
+        && !refusedApproval [ "production" ]
         && classesChecked
         && gpgChecked;
     in
@@ -710,6 +765,17 @@ in
       unit = good.systemd.services.updater-a-bump.serviceConfig;
       pusher = good.systemd.services."updater-pusher@".serviceConfig;
       socket = good.systemd.sockets.updater-pusher.socketConfig;
+      # a's task with a credential; b's has none.
+      credentialed = configWith {
+        a = a // {
+          tasks.bump = task // {
+            credentials.WEBHOOK = "/run/secrets/webhook";
+          };
+        };
+        b = repo "b";
+      };
+      withCredential = credentialed.systemd.services.updater-a-bump;
+      without = credentialed.systemd.services.updater-b-bump;
       results = {
         "a key in the store is refused" =
           refused "ethpandaops.updater.repositories.a.keyFile is in the Nix store"
@@ -834,7 +900,58 @@ in
         "a missed run runs at boot" = good.systemd.timers.updater-a-bump.timerConfig.Persistent;
         "a task is dry-run by default" =
           good.systemd.services.updater-a-bump.environment.UPDATER_APPLY == "0";
+        "a task without proposals has no proposal prefix" =
+          good.systemd.services.updater-a-bump.environment.UPDATER_PROPOSAL_PREFIX == "";
+        "a task's proposal prefix reaches it" =
+          (configWith {
+            a = a // {
+              tasks.bump = task // {
+                proposalPrefix = "refs/heads/update/";
+              };
+            };
+          }).systemd.services.updater-a-bump.environment.UPDATER_PROPOSAL_PREFIX == "refs/heads/update/";
+        "a task's gh reads its own repository" =
+          good.systemd.services.updater-a-bump.environment.GH_REPO == "example/fleet-a";
+        "a task can ask the pusher to push, propose and read" =
+          lib.subtractLists (map (p: p.name or "") good.systemd.services.updater-a-bump.path) [
+            "updater-push"
+            "updater-propose"
+            "updater-read-token"
+          ] == [ ];
         "a task's limit stops it" = unit.TimeoutStartSec == "1h" && unit.MemoryMax == "4G";
+        "a credential in the store is refused" = refusedTask "credentials.WEBHOOK is in the Nix store" {
+          credentials.WEBHOOK = "${pkgs.hello}/webhook";
+        };
+        "a credential as a Nix path is refused" = refusedTask "credentials.WEBHOOK is a Nix path" {
+          credentials.WEBHOOK = ./server.nix;
+        };
+        "a credential that can't name a variable is refused" = refusedTask "credentials.\"web-hook\"" {
+          credentials."web-hook" = "/run/secrets/webhook";
+        };
+        "a valid credential passes" = lib.all (x: x.assertion) credentialed.assertions;
+        "a credential reaches its task's unit as a file" =
+          withCredential.serviceConfig.LoadCredential == [ "WEBHOOK:/run/secrets/webhook" ]
+          && withCredential.environment.WEBHOOK_FILE == "%d/WEBHOOK";
+        # NixOS writes Environment= unescaped, so systemd expands %d.
+        "the file's variable names the credentials directory" =
+          lib.hasInfix ''Environment="WEBHOOK_FILE=%d/WEBHOOK"''
+            credentialed.systemd.units."updater-a-bump.service".text;
+        "another repository's task gets no credential" =
+          !(without.serviceConfig ? LoadCredential) && !(without.environment ? WEBHOOK_FILE);
+        "no task reaches a credential's file" =
+          lib.all
+            (
+              s:
+              s.serviceConfig.InaccessiblePaths == [
+                "-/run/keys/a.pem"
+                "-/run/keys/b.pem"
+                "-/run/secrets/webhook"
+              ]
+            )
+            [
+              withCredential
+              without
+            ];
         "the updater's users may use the daemon" =
           lib.subtractLists good.nix.settings.allowed-users [
             "@users"
@@ -859,7 +976,10 @@ in
           pusher.ExecStart
           pusher.ExecStopPost
           socket.ExecStartPost
-        ];
+        ]
+        ++ lib.filter (
+          p: lib.hasPrefix "updater-" (p.name or "")
+        ) good.systemd.services.updater-a-bump.path;
       }
       ''
         if [ -n "$failed" ]; then
@@ -1080,7 +1200,10 @@ in
 
   # The fleet commands' and plans' own tests (tests/fleet): the gate runner,
   # lib.sh, and the commands that decide what CI deploys or passes, each
-  # against the inputs that must stop it.
+  # against the inputs that must stop it; and the daily jobs, host-deploy
+  # and fleet-deploy-auto (ci/), which issue the same git and gh commands in
+  # GitHub Actions as before and write only through the pusher as updater
+  # tasks.
   fleet-scripts =
     pkgs.runCommand "fleet-scripts"
       {
@@ -1093,10 +1216,13 @@ in
           git
           gnugrep
           gnused
+          gnupg # GPG-signed commits fleet deploy takes or refuses
           hostname
           jq
           openssh
           procps
+          # cve-scan reads TOML with it.
+          python3
           ssh-to-age
           util-linux
           yq-go
@@ -1185,6 +1311,18 @@ in
         rev = "0123456789abcdef0123456789abcdef01234567";
         hash = "0";
       };
+      # A fleet whose deploy branches move from outside GitHub Actions gets
+      # only the check workflow, which can't push or read a secret.
+      external = self.lib.mkFleet {
+        self = { };
+        inherit nixpkgs;
+        root = ./fleet/fixtures/external;
+      };
+      externalFiles = external.fleetRender {
+        rev = "0123456789abcdef0123456789abcdef01234567";
+        hash = "0";
+      };
+      externalCheck = externalFiles.".github/workflows/check.yaml";
       # A fleet whose environments all deploy with the promoter has no deploy
       # workflow: its environment choice would have no options.
       promoterFiles =
@@ -1233,10 +1371,27 @@ in
           && example.fleet.leakCheck.patterns == [ "example/nixos-[a-z0-9-]+" ]
           && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
+          && example.ci.writer == "workflows"
+          && !(example.checks.x86_64-linux ? workflows-read-only)
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {
           inherit (example) inventory ci;
         };
+      externalViews =
+        assert lib.assertMsg (
+          external.fleetProblems == [ ]
+          && external.ci.writer == "external"
+          &&
+            lib.attrNames externalFiles == [
+              ".github/actionlint.yaml"
+              ".github/workflows/check.yaml"
+            ]
+          && !lib.hasInfix "write" externalCheck
+          && !lib.hasInfix "secrets" externalCheck
+          && !lib.hasInfix "host-deploy" externalCheck
+          && external.checks.x86_64-linux ? workflows-read-only
+        ) "a fleet with ci.writer = \"external\" generates more than a check that only reads";
+        builtins.toJSON (lib.attrNames externalFiles);
     in
     pkgs.runCommand "fleet-example"
       {
@@ -1251,13 +1406,15 @@ in
         systems = lib.mapAttrsToList (
           _: h: builtins.unsafeDiscardStringContext h.config.system.build.toplevel.drvPath
         ) example.nixosConfigurations;
-        inherit views;
+        inherit views externalViews;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
+        externalFiles = builtins.toJSON externalFiles;
         promoterOffFiles = builtins.toJSON promoterOffFiles;
         passAsFile = [
           "files"
           "promoterFiles"
+          "externalFiles"
           "promoterOffFiles"
         ];
       }
@@ -1281,6 +1438,15 @@ in
         write "$filesPath" repo
         write "$promoterFilesPath" promoter
         write "$promoterOffFilesPath" promoter-off
+        write "$externalFilesPath" external
+        # checks.workflows-read-only passes what an external fleet
+        # generates, and fails what a fleet whose workflows push generates.
+        ${lib.getExe self.packages.x86_64-linux.workflows-read-only} external
+        if ${lib.getExe self.packages.x86_64-linux.workflows-read-only} repo >read-only.out; then
+          echo "workflows-read-only passed workflows that push"; exit 1
+        fi
+        grep -q 'contents is write' read-only.out || { cat read-only.out; exit 1; }
+        echo "workflows-read-only refuses the workflows that push: $(grep -c '^FAIL' read-only.out) problems"
         n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out

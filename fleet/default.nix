@@ -19,6 +19,10 @@ let
     yq-go
   ];
 
+  # The CI scripts `fleet deploy` runs from a person's checkout, so a
+  # deploy by hand takes the deploy workflow's gates and builds as it does.
+  ci = import ../ci { inherit pkgs lib; };
+
   # The nixpkgs branch this nixos-modules is locked to, which `fleet init`
   # starts a new fleet on.
   nixpkgsRef = (lib.importJSON ../flake.lock).nodes.nixpkgs.original.ref;
@@ -28,9 +32,18 @@ let
     name:
     builtins.readFile ./lib.sh
     + builtins.readFile ./gate.sh
-    + builtins.replaceStrings [ "@nixpkgsRef@" ] [ nixpkgsRef ] (
+    + builtins.replaceStrings [ "@nixpkgsRef@" "@deployKeys@" ] [ nixpkgsRef deployKeys ] (
       builtins.readFile (./. + "/${name}.sh")
     );
+
+  # deploy.sh's expression for the keys a host's comin takes, between single
+  # quotes there.
+  deployKeys =
+    let
+      expr = builtins.readFile ./deploy-keys.nix;
+    in
+    assert lib.assertMsg (!lib.hasInfix "'" expr) "fleet/deploy-keys.nix can't hold a single quote";
+    expr;
 
   command =
     name: runtimeInputs:
@@ -78,6 +91,12 @@ let
         ssh-to-age
       ]
     );
+    deploy = command "deploy" [
+      ci.fleet-deploy-plan
+      ci.host-deploy
+      pkgs.gnupg # gpg, for git verify-commit against a host's GPG keys
+      pkgs.openssh # ssh-keygen, for git verify-commit
+    ];
     doctor = command "doctor" (
       with pkgs;
       [

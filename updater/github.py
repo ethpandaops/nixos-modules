@@ -3,7 +3,8 @@
 The App's JWT is signed with openssl from the key systemd hands the pusher
 as a credential; the installation token is asked for one repository and the
 permissions one operation needs, so a token that leaks reaches no further.
-Nothing here logs or returns a token except to its caller.
+api() makes a REST call with one. Nothing here logs or returns a token
+except to its caller.
 """
 
 from __future__ import annotations
@@ -17,6 +18,13 @@ import urllib.request
 
 READ = {"contents": "read", "metadata": "read", "actions": "read"}
 WRITE = {"contents": "write"}
+# Opening, updating and closing the pull request or issue that proposes a
+# branch; an installation without pull requests proposes with an issue.
+PROPOSE = {"pull_requests": "write", "issues": "write"}
+ISSUES = {"issues": "write"}
+# Finding a branch's open pull request or issue, which changes nothing.
+FIND = {"pull_requests": "read", "issues": "read"}
+FIND_ISSUES = {"issues": "read"}
 # GitHub refuses a JWT that expires more than 10 minutes after it's issued;
 # iat is backdated a minute for clock drift, so exp stays 9 minutes out.
 BACKDATE = 60
@@ -26,6 +34,22 @@ USER_AGENT = "nixos-modules-updater"
 
 
 LEVELS = {"read": 1, "write": 2, "admin": 3}
+
+
+class APIError(RuntimeError):
+    """GitHub answered, with an HTTP error status."""
+
+    def __init__(self, message: str, status: int):
+        super().__init__(message)
+        self.status = status
+
+
+def error_message(e: urllib.error.HTTPError) -> str:
+    with e:
+        try:
+            return str(json.load(e).get("message", ""))
+        except (ValueError, AttributeError):
+            return ""
 
 
 def wider(granted: dict, asked: dict) -> list[str]:
@@ -80,12 +104,8 @@ def mint(api_url: str, app_id: int, installation_id: int, key_file: str, slug: s
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             answer = json.load(resp)
     except urllib.error.HTTPError as e:
-        with e:
-            try:
-                message = json.load(e).get("message", "")
-            except (ValueError, AttributeError):
-                message = ""
-        raise RuntimeError(f"installation {installation_id} refused a token for {slug}: HTTP {e.code} {message}".rstrip()) from None
+        message = error_message(e)
+        raise APIError(f"installation {installation_id} refused a token for {slug}: HTTP {e.code} {message}".rstrip(), e.code) from None
     except (urllib.error.URLError, OSError, ValueError) as e:
         raise RuntimeError(f"installation {installation_id}: no answer from {api_url}: {e}") from None
     if not isinstance(answer, dict) or not isinstance(answer.get("token"), str) or not answer["token"]:
@@ -98,3 +118,33 @@ def mint(api_url: str, app_id: int, installation_id: int, key_file: str, slug: s
     if repos is not None and [str(r.get("full_name")).lower() if isinstance(r, dict) else None for r in repos] != [slug.lower()]:
         raise RuntimeError(f"installation {installation_id}'s token isn't for {slug} alone")
     return {"token": answer["token"], "expires_at": answer.get("expires_at", "")}
+
+
+def api(api_url: str, token: str, method: str, path: str, body: dict | None = None):
+    """One REST call with an installation token, path from the API's root
+    (/repos/...): the answer's JSON, or None for an empty one. Raises
+    APIError with the status and GitHub's message when it isn't a success."""
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}{path}",
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        message = error_message(e)
+        raise APIError(f"{method} {path}: HTTP {e.code} {message}".rstrip(), e.code) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise RuntimeError(f"{method} {path}: no answer from {api_url}: {e}") from None
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        raise RuntimeError(f"{method} {path}: the answer isn't JSON") from None

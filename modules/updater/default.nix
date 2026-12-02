@@ -5,10 +5,13 @@
 # Three parts:
 #   - a decider per task, updater-<repository>-<task>.service: a oneshot
 #     on a timer, as the repository's own user (updater-<repository>), with
-#     no credential. updater-run fetches the repository with a read token
+#     no credential for GitHub: only the secrets its task lists in
+#     credentials, such as a webhook URL, which systemd loads for that unit
+#     alone. updater-run fetches the repository with a read token
 #     the pusher gives it, holds while the hold file is on the default
 #     branch's tip, and otherwise runs the task's command at that tip. The
-#     command calls updater-push for each ref it wants moved.
+#     command calls updater-push for each ref it wants moved, and
+#     updater-propose for the pull request of each proposal it pushed.
 #   - the pusher (updater/pusher.py), one instance per connection on
 #     /run/updater/pusher.sock, which only the deciders' group `updater`
 #     may open. It's the only process with the keys: the caller's uid says
@@ -18,8 +21,10 @@
 #     depends on the ref's class (the default branch, a proposal, a deploy
 #     branch or a state branch), which this module works out for each of a
 #     task's refs, refusing a configuration that leaves one in no class or
-#     in two. A repository whose apply is false only says what it would
-#     push.
+#     in two. Likewise it opens, updates and closes the pull request (or
+#     issue) proposing one of the task's proposal branches into the default
+#     branch, with a token for that repository's pull requests and issues.
+#     A repository whose apply is false only says what it would do.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
 #     outcome, and the pusher's turns the refusals it counted into
@@ -61,16 +66,24 @@ let
   };
   python = pkgs.python3;
 
-  push = pkgs.writeShellApplication {
-    name = "updater-push";
-    runtimeInputs = [
-      pkgs.git
-      python
-    ];
-    text = ''
-      exec python3 ${src}/client.py push "$@"
-    '';
-  };
+  # The client's commands on each task's PATH: updater-push and
+  # updater-propose ask the pusher to write, updater-read-token for a token
+  # to read the repository with (as ci/lib.sh's gh does).
+  client =
+    name: op:
+    pkgs.writeShellApplication {
+      inherit name;
+      runtimeInputs = [
+        pkgs.git
+        python
+      ];
+      text = ''
+        exec python3 ${src}/client.py ${op} "$@"
+      '';
+    };
+  push = client "updater-push" "push";
+  propose = client "updater-propose" "propose";
+  readToken = client "updater-read-token" "read-token";
   run = pkgs.writeShellApplication {
     name = "updater-run";
     runtimeInputs = with pkgs; [
@@ -239,9 +252,31 @@ let
         }
     );
 
+  # A secret's file on the host (what: its option; noun: what it holds), as
+  # systemd loads it: never a Nix path or a path in the store, which every
+  # user on the host can read.
+  outsideStore = what: noun: path: {
+    assertion = !builtins.isPath path && !lib.hasPrefix "${builtins.storeDir}/" path;
+    message = "${what} is ${
+      if builtins.isPath path then "a Nix path, which goes to the store" else "in the Nix store"
+    }, where every user on the host can read it. Give the ${noun}'s path on the host, such as a sops secret's.";
+  };
+
+  # Every secret's file: the keys, and every task's credentials. No task can
+  # reach any of them: systemd reads a task's own credentials before it
+  # sandboxes the unit. toString: a Nix path (refused) must not reach the
+  # store here.
+  secretFiles = lib.unique (
+    lib.mapAttrsToList (_: r: toString r.keyFile) repos
+    ++ lib.concatMap (
+      r: lib.concatMap (t: map toString (lib.attrValues t.credentials)) (lib.attrValues r.tasks)
+    ) (lib.attrValues repos)
+  );
+
   # A task's refs each in one class, and no state branch or proposal that
   # could be a branch hosts apply: such a branch would take any content (a
   # state branch's paths are free) or be rewritten (a proposal's history is).
+  # Its credentials are named as variables, and outside the store.
   taskAssertions =
     name: r: task: t:
     let
@@ -259,6 +294,15 @@ let
     ++ map (p: hostBranch "stateRefs" p p) t.stateRefs
     ++ lib.optional (t.proposalPrefix != null) (
       hostBranch "proposalPrefix" t.proposalPrefix "${t.proposalPrefix}*"
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (cred: path: [
+        {
+          assertion = builtins.match "[A-Za-z_][A-Za-z0-9_]*" cred != null;
+          message = "${at}.credentials.\"${cred}\": a credential's name is an environment variable's (letters, digits and _, not starting with a digit): the command finds it at \$${cred}_FILE.";
+        }
+        (outsideStore "${at}.credentials.${cred}" "secret" path)
+      ]) t.credentials
     );
 
   # Sandboxing every decider and the pusher share.
@@ -301,7 +345,7 @@ let
           "run"
           ".#update"
         ];
-        description = "What to run in the checkout, at the default branch's tip, as the repository's user. It calls `updater-push` for each ref it wants moved, and sees UPDATER_REPOSITORY, UPDATER_TASK and UPDATER_APPLY (1 or 0).";
+        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary), GH_REPO (the slug), and <name>_FILE for each of its credentials.";
       };
       schedule = lib.mkOption {
         type = lib.types.str;
@@ -362,7 +406,22 @@ let
           GIT_COMMITTER_NAME = "updater";
           GIT_COMMITTER_EMAIL = "updater@example.org";
         };
-        description = "Environment for the command, such as the identity its commits carry.";
+        description = "Environment for the command, such as the identity its commits carry. It's in the Nix store, which every user on the host can read: a secret goes in credentials.";
+      };
+      credentials = lib.mkOption {
+        type = lib.types.attrsOf lib.types.path;
+        default = { };
+        example = {
+          ROLLOUT_DISCORD_WEBHOOK = "/run/secrets/promoter-webhook";
+          KUBECONFIG = "/run/secrets/promoter-kubeconfig";
+        };
+        description = ''
+          Secrets for the command, by name: each a file on the host, such as a sops secret's path, never a Nix path or a store path (evaluation fails for either). systemd loads each with LoadCredential into the run's credentials directory, which the repository's user can read; no task can read the files themselves, nor the keys.
+
+          A repository is the boundary a credential is kept within, not a task: every task of a repository runs as its user, so while this task runs, the repository's other tasks can read its credentials directory too. Another repository's tasks can't. That is the boundary that holds anyway: every task of a repository runs code its own flake.lock picks, so whoever controls that repository could have this task itself read the credential. Give a task a secret only if the repository it runs for may have it.
+
+          The command finds each at the path in <name>_FILE: ROLLOUT_DISCORD_WEBHOOK above as $ROLLOUT_DISCORD_WEBHOOK_FILE, which is $CREDENTIALS_DIRECTORY/ROLLOUT_DISCORD_WEBHOOK. A name is an environment variable's (letters, digits and _). A program that takes a secret's path in a variable of its own gets it from environment with systemd's %d, the credentials directory: `environment.KUBECONFIG = "%d/KUBECONFIG"` for kubectl.
+        '';
       };
     };
   };
@@ -458,12 +517,7 @@ in
         lib.mapAttrsToList (
           name: r:
           [
-            {
-              assertion = !builtins.isPath r.keyFile && !lib.hasPrefix "${builtins.storeDir}/" r.keyFile;
-              message = "ethpandaops.updater.repositories.${name}.keyFile is ${
-                if builtins.isPath r.keyFile then "a Nix path, which goes to the store" else "in the Nix store"
-              }, where every user on the host can read it. Give the key's path on the host, such as a sops secret's.";
-            }
+            (outsideStore "ethpandaops.updater.repositories.${name}.keyFile" "key" r.keyFile)
             {
               assertion = builtins.match "[a-z0-9][a-z0-9-]*" name != null && name != "pusher";
               message = "ethpandaops.updater.repositories.\"${name}\": a repository's name is lowercase letters, digits and -, and not \"pusher\" (it names users and units).";
@@ -587,6 +641,8 @@ in
           startLimitIntervalSec = 0;
           path = [
             push
+            propose
+            readToken
             pkgs.bash
             pkgs.coreutils
             pkgs.git
@@ -598,6 +654,9 @@ in
             NIX_REMOTE = "daemon";
           }
           // t.environment
+          # Each credential's file, by systemd's %d (the unit's credentials
+          # directory): the path, never the secret.
+          // lib.mapAttrs' (cred: _: lib.nameValuePair "${cred}_FILE" "%d/${cred}") t.credentials
           // {
             UPDATER_REPOSITORY = name;
             UPDATER_TASK = task;
@@ -606,7 +665,11 @@ in
             UPDATER_GIT_URL = cfg.gitUrl;
             UPDATER_DEFAULT_BRANCH = r.defaultBranch;
             UPDATER_HOLD_FILE = toString r.holdFile;
+            # Empty for a task without proposals.
+            UPDATER_PROPOSAL_PREFIX = toString t.proposalPrefix;
             UPDATER_SOCKET = socketPath;
+            # The repository gh reads, with updater-read-token's token.
+            GH_REPO = r.slug;
           };
           serviceConfig = sandbox // {
             # One run at a time: starting a oneshot that's running waits for it.
@@ -622,8 +685,18 @@ in
             StateDirectory = "updater-${name}";
             StateDirectoryMode = "0700";
             ReadWritePaths = [ (stateOf name) ];
-            # The keys are the pusher's alone, whatever their files' modes.
-            InaccessiblePaths = lib.mapAttrsToList (_: r': "-${toString r'.keyFile}") repos;
+            # The task's own secrets, read by systemd before it sandboxes the
+            # unit. toString: a Nix path (refused above) must not reach the
+            # store here.
+            LoadCredential = lib.mkIf (t.credentials != { }) (
+              lib.mapAttrsToList (cred: path: "${cred}:${toString path}") t.credentials
+            );
+            # The keys are the pusher's alone, and credentials reach a task
+            # only through a credentials directory, whatever their files'
+            # modes: its own, or one of its repository's other tasks' while
+            # that runs (the credentials option says why that's the
+            # boundary).
+            InaccessiblePaths = map (p: "-${p}") secretFiles;
             ProtectProc = "invisible";
             MemoryMax = t.memoryMax;
             # A oneshot's run is its start, so this is its RuntimeMaxSec,

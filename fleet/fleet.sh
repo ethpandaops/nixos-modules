@@ -12,6 +12,8 @@ usage: fleet <command> [args]
   secrets <...>            webhooks, deploy keys and other secrets, never printed
   install <config> --target <user@address>
                            install a host behind a gate and a person's go
+  deploy <env> [--sha <commit>] [--break-glass]
+                           move an environment's hosts to a commit behind the deploy gates and a person's go
   doctor [--live]          is the fleet wired up: repository, secrets, GitHub, Discord, external checks
   record <...>             the records branch: what was done to each host
   eval-hosts [<config>...] every host's system evaluates
@@ -27,7 +29,7 @@ USAGE
 cmd=${1:-help}
 shift || true
 case "$cmd" in
-init | new-host | secrets | install | doctor | record | eval-hosts | placeholders | sops-config | same-systems | leak-check | upgrade | status)
+init | new-host | secrets | install | deploy | doctor | record | eval-hosts | placeholders | sops-config | same-systems | leak-check | upgrade | status)
   exec "fleet-$cmd" "$@"
   ;;
 help | -h | --help) usage ;;

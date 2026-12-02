@@ -91,9 +91,10 @@ PLAN = {
     "canaryExtra": {"switch": 30, "k3s-restart": 60, "reboot": 240, "kernel-series": 1440, "release": 1440, "k3s-minor": 1440},
     "promote": {"switch": 60, "k3s-restart": 120, "reboot": 360, "kernel-series": 1440, "release": 1440, "k3s-minor": 1440},
     "urgent": {"soak": 10, "promote": 60},
-    "budgets": {"deploy": 20, "lock": 125, "drain": 20, "boot": 35, "readyMargin": 5, "regression": 30, "watchGrace": 10, "waitNotice": 120},
+    "budgets": {"deploy": 20, "lock": 125, "drain": 20, "boot": 35, "readyMargin": 5, "regression": 30, "watchGrace": 10, "waitNotice": 120, "repost": 240},
     "windows": {},
     "alarms": [],
+    "approveEvery": [],
     "holdFile": "rollout/hold",
     "sourceBranch": "master",
 }
@@ -365,6 +366,21 @@ class Targets(unittest.TestCase):
         first = self.staged((TARGET, NOW - 3700, "reboot", {"urgent": True}))
         self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
 
+    def test_an_environment_that_approves_every_commit_takes_only_an_approved_one(self):
+        plan = {**PLAN, "approveEvery": ["production"]}
+        first = self.staged((TARGET, NOW - 2 * 86400, "switch", {}), (NEWER, NOW - 86400, "switch", {}))
+        self.assertEqual(logic.promote_target(first, {}, PLAN, NOW, "production"), NEWER)
+        self.assertIsNone(logic.promote_target(first, {}, plan, NOW, "production"))
+        self.assertEqual(logic.promote_target(first, {}, plan, NOW, "staging"), NEWER)
+        # The newest approved one, with the commits before it.
+        self.assertEqual(logic.promote_target(first, {"approved": [TARGET]}, plan, NOW, "production"), TARGET)
+        self.assertEqual(logic.promote_target(first, {"approved": [NEWER]}, plan, NOW, "production"), NEWER)
+        # Only once its promote soak is over.
+        self.assertIsNone(logic.promote_target(first, {"approved": [NEWER]}, plan, NOW - 86400 + 60, "production"))
+        # A commit that changes it more than the one before saw still needs its own.
+        bigger = self.staged((TARGET, NOW - 2 * 86400, "k3s-minor", {"needsApproval": True}), (NEWER, NOW - 86400, "switch", {}))
+        self.assertIsNone(logic.promote_target(bigger, {"approved": [NEWER]}, plan, NOW, "production"))
+
 
 class Step(unittest.TestCase):
     def test_classifies_then_checks_provenance_then_advances_the_canary(self):
@@ -542,6 +558,32 @@ class Step(unittest.TestCase):
         s = snapshot(hosts={"p-small-1": moved()})
         self.assertEqual((logic.plan_step(s).kind, logic.plan_step(s).host), ("push", "p-small-1"))
 
+    def test_an_unreachable_cluster_api_holds_the_host_in_flight_to_the_budget_of_its_last_state(self):
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+
+        def step(state, minutes):
+            hs = moved(at=NOW - 3 * 3600, state=state, stateSince=NOW - minutes * 60)
+            return logic.plan_step(snapshot(hosts={"p-small-1": hs}, refs=refs, nodes={}, unreachable=True))
+
+        # 30 minutes into kured's lock (125) or a trial boot (35): not back yet.
+        for state in ("lock", "boot"):
+            a = step(state, 30)
+            self.assertEqual((a.kind, a.host, a.data), ("wait", "p-small-1", {"state": state, "stateSince": NOW - 30 * 60}))
+            self.assertEqual(a.reason, f"{state}: the cluster API doesn't answer")
+        # 30 minutes into a drain (20): past its budget.
+        a = step("drain", 30)
+        self.assertEqual((a.kind, a.host, a.data), ("halt", "p-small-1", {"state": "drain"}))
+        self.assertEqual(a.reason, "past its drain budget: the cluster API doesn't answer")
+
+    def test_an_unreachable_cluster_api_with_no_host_in_flight_decides_nothing(self):
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+        s = snapshot(hosts={"p-small-1": moved(settled=NOW - 300)}, refs=refs, nodes={}, unreachable=True)
+        self.assertEqual(logic.plan_step(s).kind, "fail")
+        self.assertEqual(logic.plan_step(snapshot(nodes={}, unreachable=True)).kind, "fail")
+        # What needs no cluster still happens: a recorded move is pushed, a halt stays.
+        self.assertEqual(logic.plan_step(snapshot(hosts={"p-small-1": moved()}, nodes={}, unreachable=True)).kind, "push")
+        self.assertEqual(logic.plan_step(snapshot(nodes={}, unreachable=True, state={"halted": {"reason": "x", "host": "p-small-1"}})).kind, "halt")
+
     def test_halted_stays_halted(self):
         self.assertEqual(logic.plan_step(snapshot(state={"halted": {"reason": "x", "host": "p-small-1"}})).kind, "halt")
 
@@ -664,7 +706,9 @@ class GeneratedPlan(unittest.TestCase):
 
     def test_the_promoter_can_step_through_it(self):
         plan = self.plan
+        self.assertGreater(plan["budgets"]["repost"], 0)
         for env in plan["environmentOrder"]:
+            logic.promote_target({"staged": [{"commit": TARGET, "at": 0, "class": "reboot"}]}, {}, plan, NOW, env)
             hosts = [h for w in logic.waves_of(plan, env) for h in w["hosts"]]
             for cls in logic.class_names(plan)[1:]:
                 logic.soak_minutes(plan, env, logic.waves_of(plan, env), hosts[0], cls, False)

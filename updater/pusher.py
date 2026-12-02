@@ -15,17 +15,31 @@ one JSON answer line:
       checks every update against the task's rules (rules.py); when every
       one passes and the repository applies, pushes them all in one atomic
       push with a token that can write that repository alone
+  {"op": "propose", "task": T, "action": "open", "head": R, "base": B,
+   "title", "body", "issue_body"}
+      opens the pull request from R into B, or updates the open one; where
+      pull requests can't be opened, the issue that proposes R (found and
+      marked as ci/lib.sh's proposal_marker does), with issue_body
+  {"op": "propose", "task": T, "action": "close", "head": R, "base": B,
+   "comment"}
+      closes R's open pull request or issue with the comment
+  {"op": "propose", "task": T, "action": "find", "head": R, "base": B}
+      says which pull request or issue is open for R, if any, with a token
+      that reads them, and changes nothing, so it answers with apply off.
+      Each acts only for a branch R under the task's proposal prefix, and
+      a base B that is the repository's default branch, with a token for
+      that repository's pull requests and issues alone.
 
 Who asks decides what they may ask about: the peer's uid (SO_PEERCRED) is
-one repository's decider user, and a push must come from that task's own
-unit, so one task's job can't push under another's rules by mistake. A
-repository's tasks share that user and its state directory, so code acting
-as the user can change what another task runs: against that, the limit is
-what any of the repository's tasks may push. Every push and refusal is a
-JSON line in the journal; refusals under the rules are also counted in
-refusals.json, which the unit's ExecStopPost turns into
-updater_pusher_refusals_total. A request whose ref moved since the task read
-it lost a race, and isn't counted.
+one repository's decider user, and a push or proposal must come from that
+task's own unit, so one task's job can't push or propose under another's
+rules by mistake. A repository's tasks share that user and its state
+directory, so code acting as the user can change what another task runs:
+against that, the limit is what any of the repository's tasks may push.
+Every push, proposal and refusal is a JSON line in the journal; refusals
+under the rules are also counted in refusals.json, which the unit's
+ExecStopPost turns into updater_pusher_refusals_total. A push whose ref
+moved since the task read it lost a race, and isn't counted.
 
   pusher.py <config.json>
 """
@@ -45,6 +59,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,6 +72,18 @@ import rules  # noqa: E402
 MAX_BUNDLE = 32 * 1024 * 1024
 MAX_REQUEST = MAX_BUNDLE * 4 // 3 + 1024 * 1024
 MAX_UPDATES = 32
+# GitHub's limits on a pull request's or issue's title, and on a body or
+# comment.
+MAX_TITLE = 256
+MAX_BODY = 65536
+# The fields of a proposal request, by its action; any other is refused.
+PROPOSAL_FIELDS = {
+    "open": {"op", "task", "action", "head", "base", "title", "body", "issue_body"},
+    "close": {"op", "task", "action", "head", "base", "comment"},
+    "find": {"op", "task", "action", "head", "base"},
+}
+# How many pages of open issues to look through for a proposal's.
+ISSUE_PAGES = 10
 # How long a caller may take to send its request.
 READ_TIMEOUT = 120
 GIT_TIMEOUT = 600
@@ -177,10 +204,12 @@ class Pusher:
     def handle(self, peer: Peer, name: str | None, request) -> dict:
         if name is None:
             raise Refused([f"uid {peer.uid} isn't an updater repository's user"])
-        if not isinstance(request, dict) or request.get("op") not in ("read-token", "push"):
-            raise Refused(["the request isn't a read-token or push"])
+        if not isinstance(request, dict) or request.get("op") not in ("read-token", "push", "propose"):
+            raise Refused(["the request isn't a read-token, push or propose"])
         if request["op"] == "read-token":
             return self.read_token(name)
+        if request["op"] == "propose":
+            return self.propose(name, peer, request)
         return self.push(name, peer, request)
 
     def read_token(self, name: str) -> dict:
@@ -270,6 +299,122 @@ class Pusher:
             for u in updates:
                 log(repository=name, task=task, ref=u.ref, old=u.old, new=u.new, result="pushed", reasons=[])
             return {"result": "pushed", "updates": plan}
+
+    def propose(self, name: str, peer: Peer, request: dict) -> dict:
+        """Open, update, close or find the pull request (or issue) that
+        proposes one of the task's proposal branches."""
+        repo = self.config["repositories"][name]
+        task = request.get("task")
+        head = request.get("head") if isinstance(request.get("head"), str) else None
+        action = request.get("action") if isinstance(request.get("action"), str) else None
+        if not isinstance(task, str) or task not in repo["tasks"]:
+            return self.proposal_refused(name, "", head, action, [f"{name} has no task {task!r}"])
+        policy = repo["tasks"][task]
+        if peer.unit != policy["unit"]:
+            return self.proposal_refused(name, task, head, action, [f"a proposal for {task} comes from {policy['unit']}, not from {peer.unit or peer.unknown}"])
+        reasons = proposal_problems(request, policy, repo["defaultBranch"])
+        if reasons:
+            return self.proposal_refused(name, task, head, action, reasons)
+        branch = head.removeprefix("refs/heads/")
+        # Finding changes nothing, so it looks with the apply off too.
+        if not repo["apply"] and action != "find":
+            log(op="propose", repository=name, task=task, head=head, action=action, result="dry-run", reasons=[])
+            return {"result": "dry-run", "action": action, "head": head}
+        act = {"open": self.open_proposal, "close": self.close_proposal, "find": self.find_proposal}[action]
+        try:
+            done = act(name, branch, request)
+        except (RuntimeError, KeyError, TypeError, ValueError) as e:
+            reason = f"{action} {head}: {e}"
+            log(op="propose", repository=name, task=task, head=head, action=action, result="error", reasons=[reason])
+            return {"result": "error", "reasons": [reason]}
+        log(op="propose", repository=name, task=task, head=head, result="ok", reasons=[], **done)
+        return {"result": "ok", "head": head, **done}
+
+    def proposal_api(self, name: str, write: bool = True):
+        """A REST caller for the repository, with a token for its pull
+        requests and issues (read-only unless write), and whether it covers
+        pull requests: an installation that wasn't granted them (GitHub
+        answers 422) still proposes with an issue."""
+        repo = self.config["repositories"][name]
+        both, issues = (github.PROPOSE, github.ISSUES) if write else (github.FIND, github.FIND_ISSUES)
+        try:
+            token, pulls = self.token(name, both)["token"], True
+        except github.APIError as e:
+            if e.status != 422:
+                raise
+            token, pulls = self.token(name, issues)["token"], False
+
+        def call(method: str, path: str, body: dict | None = None):
+            return github.api(self.config["apiUrl"], token, method, f"/repos/{repo['slug']}{path}", body)
+
+        return call, pulls
+
+    def open_proposal(self, name: str, branch: str, request: dict) -> dict:
+        """ci/lib.sh's propose, from the pusher: update the open pull request
+        from the branch, or else the open issue that proposes it; or open a
+        pull request, and where pull requests can't be opened, an issue."""
+        repo = self.config["repositories"][name]
+        base, owner = repo["defaultBranch"], repo["slug"].split("/", 1)[0]
+        call, pulls = self.proposal_api(name)
+        title, body = request["title"], request["body"]
+        issue_body = with_marker(request["issue_body"], branch, base)
+        if pulls:
+            pull = open_pull(call, owner, branch, base)
+            if pull:
+                call("PATCH", f"/pulls/{pull}", {"title": title, "body": body})
+                return {"action": "edited", "kind": "pull request", "number": pull}
+        issue = open_issue(call, branch, base)
+        if issue:
+            call("PATCH", f"/issues/{issue}", {"title": title, "body": issue_body})
+            return {"action": "edited", "kind": "issue", "number": issue}
+        if pulls:
+            try:
+                created = call("POST", "/pulls", {"title": title, "head": branch, "base": base, "body": body})
+                return {"action": "opened", "kind": "pull request", "number": number_of(created)}
+            except github.APIError as e:
+                # Not allowed to open pull requests here: an issue instead.
+                if e.status != 403:
+                    raise
+        created = call("POST", "/issues", {"title": title, "body": issue_body})
+        return {"action": "opened", "kind": "issue", "number": number_of(created)}
+
+    def find_proposal(self, name: str, branch: str, request: dict) -> dict:
+        """The branch's open pull request, or else the open issue that
+        proposes it, or none: how a task tells a proposal a person closed,
+        leaving its branch, from an open one."""
+        repo = self.config["repositories"][name]
+        base, owner = repo["defaultBranch"], repo["slug"].split("/", 1)[0]
+        call, pulls = self.proposal_api(name, write=False)
+        pull = open_pull(call, owner, branch, base) if pulls else None
+        if pull:
+            return {"action": "found", "kind": "pull request", "number": pull}
+        issue = open_issue(call, branch, base)
+        if issue:
+            return {"action": "found", "kind": "issue", "number": issue}
+        return {"action": "none"}
+
+    def close_proposal(self, name: str, branch: str, request: dict) -> dict:
+        """Close the branch's open pull request, or else the open issue that
+        proposes it, with the comment; nothing when neither is open."""
+        repo = self.config["repositories"][name]
+        base, owner = repo["defaultBranch"], repo["slug"].split("/", 1)[0]
+        call, pulls = self.proposal_api(name)
+        pull = open_pull(call, owner, branch, base) if pulls else None
+        if pull:
+            call("POST", f"/issues/{pull}/comments", {"body": request["comment"]})
+            call("PATCH", f"/pulls/{pull}", {"state": "closed"})
+            return {"action": "closed", "kind": "pull request", "number": pull}
+        issue = open_issue(call, branch, base)
+        if issue:
+            call("POST", f"/issues/{issue}/comments", {"body": request["comment"]})
+            call("PATCH", f"/issues/{issue}", {"state": "closed"})
+            return {"action": "closed", "kind": "issue", "number": issue}
+        return {"action": "none"}
+
+    def proposal_refused(self, name: str, task: str, head: str | None, action: str | None, reasons: list[str]) -> dict:
+        log(op="propose", repository=name or None, task=task or None, head=head, action=action, result="refused", reasons=reasons)
+        self.count_refusal(name, task)
+        return {"result": "refused", "reasons": reasons}
 
     def refused(self, name: str, task: str, updates: list, reasons: list[str], counted: bool = True) -> dict:
         for u in updates or [None]:
@@ -362,6 +507,88 @@ def parse_updates(data) -> tuple[list, list[str]]:
     if len(set(refs)) != len(refs):
         problems.append("the request updates a ref twice")
     return updates, problems
+
+
+def proposal_problems(request: dict, policy: dict, default_branch: str) -> list[str]:
+    """Why a proposal request isn't one the task may make: a branch under its
+    proposal prefix and among its refs, into the default branch, with text
+    GitHub takes, and nothing else."""
+    action = request.get("action")
+    if action not in PROPOSAL_FIELDS:
+        return ["a proposal's action is open, close or find"]
+    problems = []
+    extra = sorted(set(request) - PROPOSAL_FIELDS[action])
+    if extra:
+        problems.append(f"a proposal to {action} takes no {', '.join(extra)}")
+    head = request.get("head")
+    if not isinstance(head, str) or not head.startswith("refs/heads/") or not rules.Git(".").valid_ref_name(head):
+        problems.append(f"{head!r} isn't a valid branch ref")
+    elif not rules.is_proposal(head, policy):
+        # A proposal is one of the task's refs, of the proposal class alone.
+        proposals = [p for p, c in policy["refs"].items() if c == "proposal"]
+        problems.append(f"{head} isn't one of the task's proposals ({', '.join(proposals) or 'it has none'})")
+    if request.get("base") != default_branch:
+        problems.append(f"a proposal's base is the default branch, {default_branch}, not {request.get('base')!r}")
+    if action == "open":
+        title = request.get("title")
+        if not isinstance(title, str) or not title.strip() or "\n" in title or len(title) > MAX_TITLE:
+            problems.append(f"a proposal's title is one line of 1 to {MAX_TITLE} characters")
+        # The issue's body gets its marker line on top.
+        mark = marker(head.removeprefix("refs/heads/"), default_branch) if isinstance(head, str) else ""
+        for field, room in (("body", MAX_BODY), ("issue_body", MAX_BODY - len(mark) - 1)):
+            if not isinstance(request.get(field), str) or len(request[field]) > room:
+                problems.append(f"a proposal's {field} is text of up to {room} characters")
+    elif action == "close":
+        comment = request.get("comment")
+        if not isinstance(comment, str) or not comment.strip() or len(comment) > MAX_BODY:
+            problems.append(f"a proposal's closing comment is text of 1 to {MAX_BODY} characters")
+    return problems
+
+
+def marker(branch: str, base: str) -> str:
+    """The line that marks the issue proposing a branch: ci/lib.sh's
+    proposal_marker, so either finds the other's."""
+    return f"<!-- proposal: {branch} -> {base} -->"
+
+
+def with_marker(body: str, branch: str, base: str) -> str:
+    mark = marker(branch, base)
+    return body if body.split("\n", 1)[0] == mark else f"{mark}\n{body}"
+
+
+def number_of(item) -> int:
+    if not isinstance(item, dict) or not isinstance(item.get("number"), int):
+        raise RuntimeError("GitHub's answer has no number")
+    return item["number"]
+
+
+def open_pull(call, owner: str, branch: str, base: str) -> int | None:
+    """The number of the open pull request from the branch into base."""
+    query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{branch}", "base": base, "per_page": 100})
+    pulls = call("GET", f"/pulls?{query}")
+    if not isinstance(pulls, list):
+        raise RuntimeError("GitHub's list of pull requests isn't a list")
+    for p in pulls:
+        if isinstance(p, dict) and (p.get("head") or {}).get("ref") == branch and (p.get("base") or {}).get("ref") == base:
+            return number_of(p)
+    return None
+
+
+def open_issue(call, branch: str, base: str) -> int | None:
+    """The number of the open issue a bot opened to propose the branch: its
+    body has the branch's marker. A person's issue that quotes the marker
+    isn't one."""
+    mark = marker(branch, base)
+    for page in range(1, ISSUE_PAGES + 1):
+        issues = call("GET", f"/issues?state=open&per_page=100&page={page}")
+        if not isinstance(issues, list):
+            raise RuntimeError("GitHub's list of issues isn't a list")
+        for i in issues:
+            if isinstance(i, dict) and "pull_request" not in i and (i.get("user") or {}).get("type") == "Bot" and mark in (i.get("body") or ""):
+                return number_of(i)
+        if len(issues) < 100:
+            break
+    return None
 
 
 def ls_remote(url: str, env: dict) -> dict[str, str]:

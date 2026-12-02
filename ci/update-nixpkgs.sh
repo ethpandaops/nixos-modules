@@ -14,6 +14,10 @@
 # release however new it is, because it fixes those critical CVEs. The
 # commit's trailers say so (Urgency: security, and Fixes: per CVE); a staged
 # rollout reads them to shorten its waits, never to skip its canaries.
+#
+# UPDATER_NOW (epoch seconds) is the clock the age is measured at, and
+# UPDATER_PIN_NIXPKGS the release to take instead of looking for one (it has
+# to be a commit of the channel), so a run can be replayed at its inputs.
 build="" min_age=24 branch=master mode=push rev="" fixes=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -62,9 +66,15 @@ kernel() {
 ref=$(jq -r .nodes.nixpkgs.original.ref flake.lock)
 old_rev=$(jq -r .nodes.nixpkgs.locked.rev flake.lock)
 old_modified=$(jq -r .nodes.nixpkgs.locked.lastModified flake.lock)
-cutoff=$(date -u -d "-$min_age hours" +%Y-%m-%dT%H:%M:%SZ)
+cutoff=$(utc +%Y-%m-%dT%H:%M:%SZ "-$min_age hours")
 if [ -n "$rev" ]; then
+  if [ -n "${UPDATER_PIN_NIXPKGS:-}" ] && [ "$UPDATER_PIN_NIXPKGS" != "$rev" ]; then
+    echo "::error::--rev $rev and UPDATER_PIN_NIXPKGS=$UPDATER_PIN_NIXPKGS name different releases"
+    exit 2
+  fi
   new_rev=$rev
+elif [ -n "${UPDATER_PIN_NIXPKGS:-}" ]; then
+  new_rev=$(pinned UPDATER_PIN_NIXPKGS NixOS/nixpkgs "$ref")
 else
   new_rev=$(gh api "repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&activity_type=push&per_page=30" \
     --jq "[.[] | select(.actor.login == \"nixos-channel-bot\" and .timestamp <= \"$cutoff\")][0].after // empty")
@@ -110,4 +120,5 @@ message=$(mktemp)
 cat "$message"
 build_hosts "${hosts[@]}"
 commit_as_bot "$message" flake.lock
-land "$mode" "$branch" "$message" update-nixpkgs
+pr_branch=$(proposal_branch update-nixpkgs "$new_rev")
+land "$mode" "$branch" "$message" "$pr_branch"

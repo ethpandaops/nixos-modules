@@ -1,10 +1,11 @@
 # refresh-keys --host <host> [--branch master] [--mode push|pr]: refresh
 # keys/<login>.keys from github.com/<login>.keys for the people already
 # listed (never adding or removing anyone), build the host, commit and land
-# it (lib.sh), which starts check. WEBHOOK (a plain Discord webhook URL)
-# gets every change and problem; without it, or with a URL of another form,
-# the run fails before it changes anything rather than change keys
-# unannounced. RUN_URL links the notice to the run.
+# it (lib.sh), which starts check. WEBHOOK (a plain Discord webhook URL),
+# or else the file WEBHOOK_FILE names (an updater task's credential
+# WEBHOOK), gets every change and problem; without it, or with a URL of
+# another form, the run fails before it changes anything rather than change
+# keys unannounced. RUN_URL links the notice to the run.
 #
 # keys/github-ids.json pins each login to its GitHub account ID, so a renamed
 # account whose old name someone else registers doesn't hand them a login.
@@ -36,8 +37,9 @@ if [ -z "$host" ]; then
   echo "refresh-keys: --host is required" >&2
   exit 2
 fi
+from_file WEBHOOK || exit 1
 if [ -z "${WEBHOOK:-}" ]; then
-  echo "::error::No webhook: pass one as host-refresh-keys' webhook secret (CI_WEBHOOK in its example). Key changes aren't deployed without a notice."
+  echo "::error::No webhook: pass one as host-refresh-keys' webhook secret (CI_WEBHOOK in its example), or as an updater task's credential WEBHOOK. Key changes aren't deployed without a notice."
   exit 1
 fi
 if ! discord_webhook "$WEBHOOK"; then
@@ -46,6 +48,7 @@ if ! discord_webhook "$WEBHOOK"; then
 fi
 # A pull request lands nothing; a push to the branch deploys.
 [ "$mode" = pr ] || placeholders error
+gh_token
 
 work=$(mktemp -d)
 : >"$work/changes"
@@ -104,8 +107,11 @@ landed=""
 if [ -s "$work/changes" ]; then
   cat "$work/changes"
   { echo "keys: refresh from GitHub"; echo; cat "$work/changes"; } >"$work/message"
+  # Under the updater a proposal is named by the keys it proposes.
+  keys=$(for f in keys/*.keys; do echo "$f" && cat "$f"; done | sha256sum)
+  pr_branch=$(proposal_branch refresh-keys "$keys")
   if build_hosts "$host" && git add keys && commit_as_bot "$work/message" &&
-    land "$mode" "$branch" "$work/message" refresh-keys; then
+    land "$mode" "$branch" "$work/message" "$pr_branch"; then
     landed=1
   fi
 fi
@@ -113,7 +119,9 @@ fi
 if [ -s "$work/changes" ] || [ -s "$work/problems" ]; then
   text=""
   if [ -s "$work/changes" ]; then
-    if [ -n "$landed" ]; then
+    if [ -n "$landed" ] && [ -n "${dry_run:-}" ]; then
+      text+=$'Changed on GitHub; a dry run, so nothing was pushed (the updater doesn\'t apply this repository):\n'"$(cat "$work/changes")"$'\n'
+    elif [ -n "$landed" ]; then
       if [ "$mode" = pr ]; then
         text+=$'Changed in a pull request; they deploy once a person lands it:\n'"$(cat "$work/changes")"$'\n'
       else
