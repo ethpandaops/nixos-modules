@@ -203,6 +203,11 @@ cat >"$repo/clusters/staging/hosts/blue-007/default.nix" <<'NIX'
 }
 NIX
 echo '{"hardware": {"disk": [{"serial": "FCT8SN42"}, {"serial": "Not Specified"}]}}' >"$repo/clusters/staging/hosts/blue-007/facter.json"
+# A provider's published resolvers, as a host lists them, put together so
+# this file holds no public address.
+hz4a=$(printf "%s.%s.%s.%s" 185 12 64 1) hz4b=$(printf "%s.%s.%s.%s" 185 12 64 2)
+hz6a=$(printf "%s:%s:%s::%s:%s" 2a01 4ff ff00 add 1) hz6b=$(printf "%s:%s:%s::%s:%s" 2a01 4ff ff00 add 2)
+printf '{ networking.nameservers = [ "%s" "%s" "%s" "%s" ]; }\n' "$hz4a" "$hz4b" "$hz6a" "$hz6b" >"$repo/clusters/staging/hosts/blue-007/dns.nix"
 mkdir -p "$repo/clusters/staging/pools"
 echo '{ }' >"$repo/clusters/staging/pools/server.nix"
 echo '{ }' >"$repo/clusters/staging/pools/gpu-orion.nix"
@@ -233,6 +238,14 @@ expect_exit 1 leak "serial FCT8SN42 in smartctl" && expect_out ':FCT8SN42'
 expect_exit 1 leak "its gateway 2001:db8:42:7::1" && expect_out ':2001:db8:42:7'
 # The documentation prefix itself, another /64 and facter's filler words are clean.
 expect_exit 0 leak "addresses from 2001:db8::/32, such as 2001:db8:42:8::1, where a serial is Not Specified" && expect_out '^clean'
+
+case_ "leak-check: the resolvers a provider publishes are clean, even where clusters/ lists them; their neighbours still block"
+expect_exit 0 leak "resolves through $hz4a, $hz4b, $hz6a and $hz6b" && expect_out '^clean'
+expect_exit 0 leak "over IPv6 through $hz6a and $hz6b" && expect_out '^clean'
+# Public neighbours, one the published pattern would match unanchored.
+next4=$(printf "%s.%s.%s.%s" 185 12 64 3) longer4=$(printf "%s.%s.%s.%s" 185 12 64 10)
+expect_exit 1 leak "seen from $next4" && expect_out ":$next4"
+expect_exit 1 leak "seen from $longer4" && expect_out ":$longer4"
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
 # A public address, put together so this file holds none.

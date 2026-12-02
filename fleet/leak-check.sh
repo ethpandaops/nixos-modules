@@ -5,7 +5,7 @@
 # comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
 # pools), the addresses (IPv6 by their /64), MACs and drives (by-id
 # serials, models and EUIs, facter's serials) clusters/ records, public
-# IPv4 addresses, the endpoints fleet.nix points hosts at, fleet.nix's
+# IPv4 addresses but the few providers publish for everyone, the endpoints fleet.nix points hosts at, fleet.nix's
 # leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
 # read what it checks: a clean result means it read everything.
 #
@@ -35,6 +35,14 @@ git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
 }
 
 fleet_load
+# Addresses a provider publishes in its own documentation for all its
+# customers, which a module may name (static-network's resolvers): never a
+# fleet's own, so neither a term derived from clusters/ nor a hit. Exact
+# addresses, each with its source; one joins this list as a reviewed change
+# of its own, never to let a single run through.
+#   Hetzner's recursive name servers, IPv4 and IPv6:
+#   https://docs.hetzner.com/robot/dedicated-server/general-information/recursive-name-servers
+published='^(185\.12\.64\.[12]|2a01:4ff:ff00::add:[12])$'
 terms=$(mktemp)
 trap 'rm -f "$terms"' EXIT
 {
@@ -43,12 +51,12 @@ trap 'rm -f "$terms"' EXIT
   jq -r 'keys[], .[].name' "$FLEET_INVENTORY"
   find clusters -path '*/pools/*.nix' -printf '%f\n' | sed 's/\.nix$//'
   # What clusters/ records about the hardware and network.
-  git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters || true
+  git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters | grep -v -E "$published" || true
   git grep -h -o -I -i -E '\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b' -- clusters || true
   git grep -h -o -I -E '\b[A-Z0-9]{2}[0-9A-Z]{8,18}\b' -- 'clusters/*.nix' 'clusters/**/*.nix' | grep -E '[0-9]' | grep -E '[A-Z]' || true
   # Each IPv6 address's /64 (its first four groups, or up to its "::"):
   # another address in a host's /64 points at the host as well.
-  git grep -h -o -I -i -E '\b[23][0-9a-f]{3}(:[0-9a-f]{0,4}){2,7}' -- clusters |
+  git grep -h -o -I -i -E '\b[23][0-9a-f]{3}(:[0-9a-f]{0,4}){2,7}' -- clusters | grep -v -i -E "$published" |
     awk -F: '{ p = $1; for (i = 2; i <= 4 && $i != ""; i++) p = p ":" $i; print tolower(p) }' || true
   # Drives by their /dev/disk/by-id names: each part of 8 or more with a
   # digit in it (serial, model, EUI, WWN). \b doesn't split
@@ -117,7 +125,7 @@ scan() {
       if [ -n "$patterns" ]; then
         grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
       fi
-      grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok awk -F: '$2 !~ ENVIRON["IP_OK"]' || true
+      grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok PUBLISHED=$published awk -F: '$2 !~ ENVIRON["IP_OK"] && $2 !~ ENVIRON["PUBLISHED"]' || true
       grep -n -o -i -E "$agent" <<<"$text" || true
     } | sort -t: -k1,1n -u
   )
