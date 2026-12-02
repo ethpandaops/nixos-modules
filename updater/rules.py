@@ -38,9 +38,10 @@ ZERO = "0" * 40
 SHA = re.compile(r"[0-9a-f]{40}")
 # A top-level store path: no subpath, nothing that reads as an option.
 STORE_PATH = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+")
-# What says where a flake input comes from, in a lock node's locked and
-# original attributes. rev, narHash, lastModified and ref may change.
-SOURCE_FIELDS = ("type", "owner", "repo", "url", "host", "dir")
+# What a bump may change in a lock node's locked and original attributes.
+# Every other field says where the input comes from (type, owner, repo, url,
+# path, host, dir and whatever else a fetcher records), and stays.
+BUMP_FIELDS = frozenset(("rev", "narHash", "lastModified", "revCount", "ref"))
 
 
 @dataclass(frozen=True)
@@ -282,7 +283,7 @@ def lock_problems(old_text: str | None, new_text: str | None, name: str = "flake
     for node in sorted(set(old["nodes"]) & set(new["nodes"])):
         for part in ("locked", "original"):
             a, b = old["nodes"][node].get(part) or {}, new["nodes"][node].get(part) or {}
-            for field in SOURCE_FIELDS:
+            for field in sorted((set(a) | set(b)) - BUMP_FIELDS):
                 if a.get(field) != b.get(field):
                     problems.append(f"{name}: {node}.{part}.{field} changes from {a.get(field)!r} to {b.get(field)!r}")
     if old.get("root", "root") != new.get("root", "root"):
