@@ -47,8 +47,9 @@ fleet_load
 published='^(185\.12\.64\.[12]|2a01:4ff:ff00::add:[12])$'
 
 # An IPv6 address, as written in a file or a text, its last 32 bits in
-# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1).
-ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
+# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). The
+# optional colon is a "::" after seven hextets (2001:db8:0:0:1:2:3::).
+ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}:?((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # net64 [nets file]: reads IPv6 addresses one a line and prints each global
 # unicast one's /64 spelled out (2001:db8:0:0), or, given a file of those,
 # reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
@@ -64,6 +65,8 @@ net64() {
       if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
       if (p < 64) return ""
       a = tolower(a)
+      # A colon after an address, as punctuation, is not part of it.
+      if (a ~ /[^:]:$/) a = substr(a, 1, length(a) - 1)
       # A dotted IPv4 tail is the last two hextets.
       if (index(a, ".")) {
         i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)

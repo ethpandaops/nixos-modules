@@ -197,6 +197,8 @@ cat >"$repo/clusters/staging/hosts/blue-007/default.nix" <<'NIX'
   ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f";
   ethpandaops.network.ipv6.address = "2001:db8:42:7::2/64";
   ethpandaops.network.ipv6.secondary = "2001:db8::2/64";
+  # Seven hextets and a "::" for the one zero hextet left.
+  ethpandaops.network.ipv6.third = "2001:db8:43:9:1:2:3::/64";
   ethpandaops.raid1Disks.disks = [
     "/dev/disk/by-id/nvme-EXVENDOR_EXMODEL0420-00A00_XSN0TEST4242_1"
     "/dev/disk/by-id/nvme-eui.0123456789abcdef"
@@ -261,6 +263,9 @@ expect_exit 1 leak "it answers on 2001:db8::1" && expect_out ':2001:db8::1'
 expect_exit 1 leak "or on 2001:0DB8:0000:0000:0000:0000:0000:0009" && expect_out ':2001:0DB8:0000'
 expect_exit 1 leak "the host's net, 2001:db8:42:7::/64" && expect_out ':2001:db8:42:7::/64'
 expect_exit 1 leak "its last 32 bits dotted, 2001:db8:42:7:0:0:192.0.2.1" && expect_out ':2001:db8:42:7:0:0:192.0.2.1'
+expect_exit 1 leak "one zero hextet as ::, 2001:db8:42:7:1:2:3::" && expect_out ':2001:db8:42:7:1:2:3::'
+expect_exit 1 leak "the host recorded that way, at 2001:db8:43:9::5" && expect_out ':2001:db8:43:9::5'
+expect_exit 1 leak "or 2001:db8:42:7::1: a colon after it" && expect_out ':2001:db8:42:7::1:'
 expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1, 2001:db8:42:8:0:0:192.0.2.1 and ::1 are other networks" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
