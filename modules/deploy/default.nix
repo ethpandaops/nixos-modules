@@ -6,7 +6,8 @@
 # sshd, default-route, firewall, dns and git-remote (outside) and extra; a
 # fleet can disable or override each. Automatic rollbacks stop at the
 # rollback breaker (breaker.nix) and never cross ethpandaops.rollback.guard.
-# Set allowedSignersFile to deploy only commits signed by listed keys.
+# Set allowedSignersFile (SSH keys) or gpgPublicKeyFiles (GPG keys), or both,
+# to deploy only commits signed by listed keys.
 {
   config,
   lib,
@@ -18,6 +19,8 @@ let
   hc = cfg.healthCheck;
   hostName = config.networking.hostName;
   fw = config.networking.firewall;
+  # Whether comin deploys only signed commits.
+  signed = cfg.allowedSignersFile != null || cfg.gpgPublicKeyFiles != [ ];
 
   # comin's git client (go-git) logs in as auth.username, comin's default
   # "comin", not as the user in the URL; GitHub only accepts "git".
@@ -39,6 +42,10 @@ let
       # Such as 26.05.20261121.94c3211, with the nixpkgs commit date.
       nixosVersion = config.system.nixos.version;
       healthCheck = { inherit (hc) enable; };
+      # Whether comin deploys only signed commits: the lag check then reports
+      # a tip it skipped for its signature.
+      inherit signed;
+      cominSocket = config.services.comin.grpc.unix_socket_path;
     }
   );
 
@@ -92,7 +99,10 @@ let
         ]
       );
   upstreamCheck = script "nixhost-deploy-lag" (builtins.readFile ./upstream-check.sh) (
-    common ++ [ pkgs.gawk ]
+    common
+    ++ [ pkgs.gawk ]
+    # comin status: whether the tip it selected is signed.
+    ++ lib.optional signed config.services.comin.package
   );
 
   # The built-in health checks' commands.
@@ -189,8 +199,30 @@ in
       default = null;
       example = lib.literalExpression "../../allowed_signers";
       description = ''
-        An OpenSSH allowed_signers file. When set, comin deploys only commits
-        signed by a key listed in it. Null deploys any commit on the branch.
+        An OpenSSH allowed_signers file. When it is set or gpgPublicKeyFiles
+        (GPG keys) is non-empty, comin deploys only commits signed by a key
+        in either, and keeps running what it has when the branch's tip isn't:
+        the lag check (every 5 minutes) then sets nixhost_deploy_tip_unsigned
+        and tells the admins, once per tip and again each day it stays. Null,
+        with gpgPublicKeyFiles empty, deploys any commit on the branch.
+      '';
+    };
+    gpgPublicKeyFiles = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      example = lib.literalExpression "[ ../../keys/alice.gpg ../../keys/bob.gpg ]";
+      description = ''
+        Armored OpenPGP public key files. When this is non-empty or
+        allowedSignersFile is set, comin deploys only commits signed by a
+        key in either; allowedSignersFile says what happens to a tip that
+        isn't. Each file is one armored block, which can hold several keys,
+        as `gpg --armor --export` and https://github.com/<login>.gpg write
+        it: comin reads only a file's first block, so give each block its
+        own file rather than joining them, and won't start if a file isn't
+        such a block. GitHub's own key (https://github.com/web-flow.gpg)
+        signs the commits GitHub makes, its merge button's and those a
+        workflow's token makes through its API among them, so listing it
+        lets anyone with write access deploy.
       '';
     };
 
@@ -254,6 +286,7 @@ in
       # Listens on all interfaces; the firewall opens it on tailscale0 only.
       exporter.port = 4243;
       sshAllowedSignersPath = lib.mkIf (cfg.allowedSignersFile != null) "${cfg.allowedSignersFile}";
+      gpgPublicKeyPaths = map (f: "${f}") cfg.gpgPublicKeyFiles;
       postDeploymentCommand = lib.getExe postDeploy;
     };
 

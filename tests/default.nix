@@ -401,6 +401,7 @@ in
           deploy = {
             branch = "deploy/${name}";
             allowedSignersFile = null;
+            gpgPublicKeyFiles = [ ];
           };
           checks = { };
           inherit fingerprint;
@@ -477,6 +478,31 @@ in
             k3sVersion = lib.mkIf true "1.35.10+k3s1";
           })
         )) minor;
+      # The hosts' GPG key files reach the promoter as text, and every host
+      # must list the same.
+      gpgKeysOf =
+        files:
+        builtins.tryEval
+          (self.lib.rolloutPlan {
+            hosts = lib.mapAttrs (
+              name: f: lib.recursiveUpdate (standIn [ ] name) { config.ethpandaops.deploy.gpgPublicKeyFiles = f; }
+            ) files;
+            environments = [ "production" ];
+            groups = [ "small" ];
+          }).gpgPublicKeys;
+      gpgKey = builtins.toFile "key.asc" "a key\n";
+      gpgChecked =
+        gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ gpgKey ];
+        } == {
+          success = true;
+          value = [ "a key\n" ];
+        }
+        && !(gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ ];
+        }).success;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -532,7 +558,8 @@ in
         && refused true
         && refused [ "smart:sda" ]
         && !refused [ "failed-unit" ]
-        && classesChecked;
+        && classesChecked
+        && gpgChecked;
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg classesChecked
@@ -550,7 +577,7 @@ in
   node-alarms = import ./node-alarms.nix { inherit pkgs; };
 
   # The promoter's tests: its decisions, and promote.py against a real git
-  # remote with SSH-signed commits and fake nix, kubectl and gh.
+  # remote with SSH- and GPG-signed commits and fake nix, kubectl and gh.
   promoter =
     pkgs.runCommand "promoter"
       {
@@ -559,6 +586,7 @@ in
           ruff
           git
           openssh
+          gnupg
         ];
         PLAN_JSON = self.checks.x86_64-linux.rollout-plan;
       }
@@ -734,16 +762,20 @@ in
         justifications = {"component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
                           "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"}
         w = load("defaults")
-        assert sorted(w.entries) == ["brotli-1.2.1", "glibc-2.42-103", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2"], list(w.entries)
+        assert sorted(w.entries) == ["brotli-1.2.1", "dbus-1", "gcc-16.2.0", "git-2.56.1", "glibc-2.42-103", "glibc-2.44-57", "jq-1.8.2",
+                                    "libssh2-1.11.1", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2", "zlib-1.4"], list(w.entries)
         for name, rule in w.entries.items():
             assert rule.until is not None, name
             assert rule.comment[0].split(": ", 1)[0] in justifications, (name, rule.comment)
         assert covers(w, "brotli", "1.2.1", "CVE-2026-111497")
         assert not covers(w, "brotli", "1.2.2", "CVE-2026-111497"), "an entry covers another version"
         assert not covers(w, "brotli", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
+        # NixOS's D-Bus configuration directory, whose whole version is "1".
+        assert covers(w, "dbus", "1", "CVE-2022-42010")
+        assert not covers(w, "dbus", "1.12.20", "CVE-2022-42010"), "dbus-1 covers a real dbus"
 
         merged = load("defaults", "host")
-        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
+        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-57432", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
         assert merged["perl-5.42.3"].until == w["perl-5.42.3"].until
 
         c = load("changed")
@@ -928,6 +960,9 @@ in
           && !(lib.hasInfix "schedule:" promoterOffFiles.".github/workflows/promote.yaml")
           && lib.hasInfix "workflow_dispatch:" promoterOffFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
+          # fleet.nix lists no leakCheck; the owner's nixos-* repositories are derived.
+          && example.fleet.leakCheck.patterns == [ "example/nixos-[a-z0-9-]+" ]
+          && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
           && example.ci.writer == "workflows"
           && !(example.checks.x86_64-linux ? workflows-read-only)
