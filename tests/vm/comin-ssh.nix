@@ -175,7 +175,9 @@ in
     with subtest("a new unsigned tip on top is told about again, naming what the host runs"):
         unsigned = commit(False, "unsigned on top")
         # What comin's post-deploy hook records once it has deployed a commit.
-        machine.succeed(f"""printf '{{"sha":"%s","at":0}}' {signed} > /var/lib/nixhost-deploy/deployed.json""")
+        machine.succeed(
+            f"""printf '{{"sha":"%s","at":0,"system":"%s"}}' {signed} "$(readlink -f /run/current-system)" > /var/lib/nixhost-deploy/deployed.json"""
+        )
         prom = lag()
         assert "nixhost_deploy_tip_unsigned 1" in prom, prom
         assert notices() == 2, notices()
@@ -199,6 +201,21 @@ in
         prom = lag()
         assert "nixhost_deploy_tip_unsigned 1" in prom, prom
         assert notices() == 2, "the same tip was told about again after comin restarted"
+
+    with subtest("after a rollback the notice doesn't say the host runs the commit it last deployed"):
+        # A health-check rollback switches to the last good system and leaves
+        # deployed.json as it was.
+        machine.succeed(
+            f"""printf '{{"sha":"%s","at":0,"system":"%s"}}' {signed} /nix/store/00000000000000000000000000000000-rolled-back-from > /var/lib/nixhost-deploy/deployed.json"""
+        )
+        again = commit(False, "unsigned after a rollback")
+        lag()
+        assert notices() == 3, notices()
+        out = machine.succeed("journalctl -t nixhost-notify -o cat --no-pager")
+        last = [line for line in out.splitlines() if f"deploy is at {again[:12]}" in line]
+        assert last, out
+        assert f"keeps running its current system, which isn't that of {signed[:12]}, the commit it last deployed" in last[-1], last[-1]
+        assert f"keeps running {signed[:12]}." not in last[-1], last[-1]
 
     with subtest("comin unreachable: the check says it couldn't tell, not that the tip is fine"):
         machine.succeed("systemctl stop comin.service")
