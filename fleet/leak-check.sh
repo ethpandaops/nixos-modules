@@ -54,18 +54,23 @@ ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
 # host's /64 matches however an address in it is written, and only that
 # /64. A prefix shorter than /64 is a network, not an address, and is skipped.
+# With PUBLISHED set, a hit whose address, in its canonical spelling
+# (RFC 5952), matches that pattern isn't printed, however it was written.
 net64() {
   awk -v nets="${1:-}" '
-    function n64(a,   p, l, r, nl, nr, L, R, G, i, k, g, out) {
+    # n64 returns the /64 and sets canon to the whole address, canonical.
+    function n64(a,   p, l, r, nl, nr, L, R, G, H, O, i, k, g, out, rs, run, best, bl) {
       p = 128
       if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
       if (p < 64) return ""
       a = tolower(a)
-      # A dotted IPv4 tail is the last two hextets; only the first four count.
+      # A dotted IPv4 tail is the last two hextets.
       if (index(a, ".")) {
         i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
         if (!i) return ""
-        a = substr(a, 1, i) "0:0"
+        split(substr(a, i + 1), O, ".")
+        for (k = 1; k <= 4; k++) if (O[k] + 0 > 255) return ""
+        a = substr(a, 1, i) sprintf("%x:%x", O[1] * 256 + O[2], O[3] * 256 + O[4])
       }
       if (index(a, "::")) {
         l = substr(a, 1, index(a, "::") - 1); r = substr(a, index(a, "::") + 2)
@@ -79,13 +84,26 @@ net64() {
       for (i = 1; i <= nr; i++) G[++k] = R[i]
       for (i = 1; i <= 8; i++) if (G[i] !~ /^[0-9a-f]+$/ || length(G[i]) > 4) return ""
       if (length(G[1]) != 4 || G[1] !~ /^[23]/) return ""
-      out = ""
-      for (i = 1; i <= 4; i++) { g = G[i]; sub(/^0+/, "", g); out = out (i > 1 ? ":" : "") (g == "" ? "0" : g) }
+      for (i = 1; i <= 8; i++) { g = G[i]; sub(/^0+/, "", g); H[i] = g == "" ? "0" : g }
+      out = H[1] ":" H[2] ":" H[3] ":" H[4]
+      # The longest run of two or more zero hextets, the first of equals, is "::".
+      run = 0; bl = 0
+      for (i = 1; i <= 8; i++)
+        if (H[i] == "0") { if (!run++) rs = i; if (run > bl) { bl = run; best = rs } } else run = 0
+      canon = ""
+      if (bl >= 2) {
+        for (i = 1; i < best; i++) canon = canon (i > 1 ? ":" : "") H[i]
+        canon = canon "::"
+        for (i = best + bl; i <= 8; i++) canon = canon H[i] (i < 8 ? ":" : "")
+      } else for (i = 1; i <= 8; i++) canon = canon (i > 1 ? ":" : "") H[i]
       return out
     }
     BEGIN { if (nets != "") while ((getline n < nets) > 0) mine[n] = 1 }
     nets == "" { n = n64($0); if (n != "") print n; next }
-    { n = n64(substr($0, index($0, ":") + 1)); if (n != "" && n in mine) print }'
+    {
+      n = n64(substr($0, index($0, ":") + 1))
+      if (n != "" && n in mine && (ENVIRON["PUBLISHED"] == "" || canon !~ ENVIRON["PUBLISHED"])) print
+    }'
 }
 
 terms=$(mktemp)
@@ -171,8 +189,7 @@ scan() {
         grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
       fi
       grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok PUBLISHED=$published awk -F: '$2 !~ ENVIRON["IP_OK"] && $2 !~ ENVIRON["PUBLISHED"]' || true
-      grep -n -o -i -E "$ipv6" <<<"$text" | net64 "$nets" |
-        PUBLISHED=$published awk '{ a = tolower(substr($0, index($0, ":") + 1)) } a !~ ENVIRON["PUBLISHED"]' || true
+      grep -n -o -i -E "$ipv6" <<<"$text" | PUBLISHED=$published net64 "$nets" || true
       grep -n -o -i -E "$agent" <<<"$text" || true
     } | sort -t: -k1,1n -u
   )
