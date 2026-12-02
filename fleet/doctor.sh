@@ -16,7 +16,7 @@
 #
 # Exit: 0 every check of a full run passed; 1 a check failed or couldn't
 # read; 3 a partial run passed. --live needs SSH to the hosts as
-# FLEET_SSH_USER (your GitHub login by default) with sudo.
+# FLEET_SSH_USER (your GitHub login, in lower case, by default) with sudo.
 set -uo pipefail
 fleet_root
 
@@ -284,7 +284,7 @@ deploy_keys() {
 
 # ssh_user: who --live logs in to hosts as.
 ssh_user() {
-  echo "${FLEET_SSH_USER:-$(gh api user --jq .login 2>/dev/null || echo "$USER")}"
+  echo "${FLEET_SSH_USER:-$(gh api user --jq '.login | ascii_downcase' 2>/dev/null || echo "$USER")}"
 }
 
 # deploy_key_matches <config>: GitHub's "comin <config>" is the key the host

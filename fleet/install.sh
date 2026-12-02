@@ -352,7 +352,8 @@ say "the host after its first boot"
 address=$(field "$host" .address) || address=${target#*@}
 known=$(mktemp)
 echo "$address $(cut -d' ' -f1,2 "$key.pub")" >"$known"
-admin=${FLEET_SSH_USER:-$(gh api user --jq .login 2>/dev/null || echo "$USER")}
+# GitHub keeps a login's capitals; the hosts' account names are lower case.
+admin=${FLEET_SSH_USER:-$(gh api user --jq '.login | ascii_downcase' 2>/dev/null || echo "$USER")}
 first_boot() {
   local out
   out=$(FLEET_SSH_TIMEOUT=30 ssh_to -o "UserKnownHostsFile=$known" -o StrictHostKeyChecking=yes "$admin@$address" \
