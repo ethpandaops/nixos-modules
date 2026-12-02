@@ -8,8 +8,8 @@ set -uo pipefail
 # shellcheck source=tests/fleet/harness.sh
 source "$(dirname "$0")/harness.sh"
 
-# The keys that sign commits: `signer` is on the list the hosts run, `newkey`
-# and `other` aren't.
+# The SSH keys that sign commits: `signer` is on the list the hosts run,
+# `newkey` and `other` aren't.
 for k in signer newkey other; do
   ssh-keygen -q -t ed25519 -N '' -C "$k" -f "$WORK/$k"
 done
@@ -20,15 +20,31 @@ sign() {
   shift
   git -c gpg.format=ssh -c user.signingkey="$WORK/$key" commit -q -S "$@"
 }
+# The GPG keys that sign commits, in the person's own keyring, which trusts
+# both: `listed` is in the hosts' GPG key files (gpg/listed.asc), `outsider`
+# isn't.
+mkdir -m 700 "$WORK/gnupg"
+for k in listed outsider; do
+  GNUPGHOME=$WORK/gnupg gpg -q --batch --passphrase '' --quick-gen-key "$k <$k@example.org>" ed25519 sign never 2>/dev/null
+done
+# gpg_sign <key> <commit arguments...>: a commit signed with the GPG key.
+gpg_sign() {
+  local key=$1
+  shift
+  GNUPGHOME=$WORK/gnupg git -c gpg.program=gpg -c user.signingkey="<$key@example.org>" commit -q -S "$@"
+}
 
 # A fleet repository with an origin, and staging's two hosts and
-# production's one at the first commit, whose allowed_signers lists `signer`.
+# production's one at the first commit, whose allowed_signers lists `signer`
+# and whose gpg/ holds `listed`'s public key.
 repo=$WORK/repo
 git init -q --bare "$WORK/origin.git"
 git init -q -b master "$repo"
 echo '{ }' >"$repo/fleet.nix"
 signers_line signer >"$repo/allowed_signers"
-git -C "$repo" add fleet.nix allowed_signers
+mkdir "$repo/gpg"
+GNUPGHOME=$WORK/gnupg gpg --armor --export "<listed@example.org>" >"$repo/gpg/listed.asc"
+git -C "$repo" add fleet.nix allowed_signers gpg
 git -C "$repo" commit -q -m one
 git -C "$repo" remote add origin "$WORK/origin.git"
 git -C "$repo" push -q origin master
@@ -43,21 +59,34 @@ cd "$repo" || exit 1
 
 export STUB=$WORK/stub
 mkdir -p "$STUB"
-# nix answers .#ci from a file, and a host's allowedSignersFile at a commit
-# from that commit's allowed_signers, for a host marked signed.<host> (null
-# for the others), as the flake at that commit would.
+# nix answers .#ci from a file, and the keys a host's comin takes at a
+# commit as the flake at that commit would: its allowedSignersFile read, from
+# that commit's allowed_signers for a host marked signed.<host> (null for the
+# others), and its gpgPublicKeyFiles read, that commit's gpg/* for a host
+# marked gpg.<host> ([ ] for the others) and a file that isn't a key after
+# them for one marked gpg-bad.<host>. The expression has to take a
+# missing gpgPublicKeyFiles as none: a flake locked to a nixos-modules older
+# than the option has none.
 stub nix '
 case "$*" in
 *"eval --json .#ci"*) cat "$STUB/ci.json" ;;
-*"#nixosConfigurations."*".config.ethpandaops.deploy.allowedSignersFile --apply"*)
+*"#nixosConfigurations."*".config.ethpandaops.deploy --apply"*)
   ref=$3
   case "$ref" in "git+file://$PWD?rev="*) ;; *) echo "nix stub: unexpected flake $ref" >&2; exit 1 ;; esac
+  case "$5" in *"gpgPublicKeyFiles or [ ]"*) ;; *) echo "nix stub: $5 fails where there is no gpgPublicKeyFiles" >&2; exit 1 ;; esac
   rev=${ref#*\?rev=} rev=${rev%%#*}
   h=${ref#*#nixosConfigurations.} h=${h%%.*}
   [ ! -e "$STUB/eval-fails.$h" ] || { echo "error: the flake at $rev does not evaluate" >&2; exit 1; }
-  [ -e "$STUB/signed.$h" ] || { echo null; exit 0; }
-  list=$(git show "$rev:allowed_signers") || exit 1
-  printf "%s\n" "$list" | jq -Rs . ;;
+  ssh=null gpg="[]"
+  if [ -e "$STUB/signed.$h" ]; then
+    list=$(git show "$rev:allowed_signers") || exit 1
+    ssh=$(printf "%s\n" "$list" | jq -Rs .) || exit 1
+  fi
+  if [ -e "$STUB/gpg.$h" ]; then
+    gpg=$(git ls-tree --name-only "$rev" gpg/ | while read -r f; do git show "$rev:$f" | jq -Rs . || exit 1; done | jq -s .) || exit 1
+  fi
+  [ ! -e "$STUB/gpg-bad.$h" ] || gpg=$(jq ". + [\"not a key\n\"]" <<<"$gpg")
+  jq -n --argjson ssh "$ssh" --argjson gpg "$gpg" "{gpg: \$gpg, ssh: \$ssh}" ;;
 *) echo "nix stub: no answer for $*" >&2; exit 1 ;;
 esac'
 stub gh 'echo "[{\"conclusion\": \"success\", \"status\": \"completed\", \"databaseId\": 7, \"event\": \"push\"}]"'
@@ -100,7 +129,7 @@ case_ "without a go it stops with exit 4 and a token, having shown what each bra
 expect_exit 4 fleet-deploy staging
 expect_out "NEEDS A PERSON'S GO: Deploy ${two:0:12} to staging: staging-a staging-b"
 expect_out '^staging-a: deploy/staging-a moves from .* taking:' && expect_out '^ +[0-9a-f]+ two$'
-expect_out "^staging-b: its comin takes any commit on deploy/staging-b \(no allowedSignersFile at ${one:0:12}\)"
+expect_out "^staging-b: its comin takes any commit on deploy/staging-b \(no allowedSignersFile or gpgPublicKeyFiles at ${one:0:12}\)"
 [[ $(token) =~ ^deploy-[0-9a-f]{6}$ ]] || fail_case "no token: $(token)"
 [ -z "$(calls)" ] || fail_case "host-deploy ran without a go: $(calls)"
 
@@ -161,7 +190,7 @@ case_ "a tip signed by a key on the list the host runs passes, and the range it 
 sign signer --allow-empty -m three
 git push -q origin master
 expect_exit 4 fleet-deploy staging
-expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by a key comin on staging-b takes at ${one:0:12}"
+expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by an SSH key comin on staging-b takes at ${one:0:12}"
 expect_out '^ +[0-9a-f]+ two$' && expect_out '^ +[0-9a-f]+ three$'
 
 case_ "a key the tip adds to the list can't approve the tip: comin checks with the list it runs"
@@ -176,21 +205,56 @@ signers_line newkey >allowed_signers
 sign signer -am "five: only newkey"
 git push -q origin master
 expect_exit 4 fleet-deploy staging
-expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by a key comin on staging-b takes at ${one:0:12}"
+expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by an SSH key comin on staging-b takes at ${one:0:12}"
 
 case_ "a signature by a key on neither list is refused"
 sign other --allow-empty -m six
 git push -q origin master
 expect_exit 2 fleet-deploy staging && expect_out "isn't signed by a key comin on staging-b takes"
 
-case_ "a GPG signature the person's own keyring trusts is no pass: comin takes SSH signatures only"
+# From here on the person's own keyring, the one git uses, trusts both GPG
+# keys.
 export GNUPGHOME=$WORK/gnupg
-mkdir -m 700 "$GNUPGHOME"
-gpg -q --batch --passphrase '' --quick-gen-key 'test <test@example.org>' ed25519 sign never 2>/dev/null
-git -c gpg.program=gpg -c user.signingkey=test@example.org commit -q -S --allow-empty -m gpg-signed
+
+case_ "a GPG signature the person's own keyring trusts is no pass for a host with no GPG keys"
+gpg_sign outsider --allow-empty -m gpg-signed
 git verify-commit HEAD 2>/dev/null || fail_case "git itself doesn't take the GPG signature, so this case tests nothing"
 git push -q origin master
 expect_exit 2 fleet-deploy staging && expect_out "staging-b: .* isn't signed by a key comin on staging-b takes"
+
+# From here on comin on staging-b also takes commits signed by a GPG key in
+# the gpg/ of the commit it runs, and comin on staging-a takes only those.
+touch "$STUB/gpg.staging-a" "$STUB/gpg.staging-b"
+
+case_ "a host whose comin takes only GPG keys has its tips checked: an SSH signature is no pass there"
+sign signer --allow-empty -m ssh-signed
+git push -q origin master
+expect_exit 2 fleet-deploy staging
+expect_out "staging-a: $(git rev-parse --short=12 HEAD) isn't signed by a key comin on staging-a takes at ${one:0:12} \(no GPG signature\)"
+expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by an SSH key comin on staging-b takes at ${one:0:12}"
+expect_no_out 'staging-a: its comin takes any commit' && expect_no_out 'NEEDS A PERSON'
+
+case_ "a GPG signature by a key the host doesn't list is refused, though it lists another and the person's own keyring trusts this one"
+gpg_sign outsider --allow-empty -m gpg-outsider
+git verify-commit HEAD 2>/dev/null || fail_case "git itself doesn't take the GPG signature, so this case tests nothing"
+git push -q origin master
+expect_exit 2 fleet-deploy staging
+expect_out "staging-a: $(git rev-parse --short=12 HEAD) isn't signed by a key comin on staging-a takes at ${one:0:12} \(gpg: "
+expect_out "staging-b: $(git rev-parse --short=12 HEAD) isn't signed by a key comin on staging-b takes at ${one:0:12} \(no SSH signature; gpg: "
+expect_no_out 'NEEDS A PERSON'
+
+case_ "a tip signed by a GPG key the host lists passes, and says it's a GPG key"
+gpg_sign listed --allow-empty -m gpg-listed
+git push -q origin master
+expect_exit 4 fleet-deploy staging
+expect_out "staging-a: $(git rev-parse --short=12 HEAD) is signed by a GPG key comin on staging-a takes at ${one:0:12}"
+expect_out "staging-b: $(git rev-parse --short=12 HEAD) is signed by a GPG key comin on staging-b takes at ${one:0:12}"
+
+case_ "a GPG key file of the host's that doesn't import is no pass"
+touch "$STUB/gpg-bad.staging-b"
+expect_exit 2 fleet-deploy staging
+expect_out "staging-b: couldn't import GPG key 2 of the 2 comin on staging-b takes at ${one:0:12}" && expect_no_out 'NEEDS A PERSON'
+rm "$STUB/gpg-bad.staging-b" "$STUB/gpg.staging-a" "$STUB/gpg.staging-b"
 gpgconf --kill all 2>/dev/null
 unset GNUPGHOME
 
@@ -201,9 +265,9 @@ tip=$(git rev-parse HEAD)
 expect_exit 4 fleet-deploy staging
 expect_exit 0 env FLEET_CONFIRM="$(token)" fleet-deploy staging
 expect_out 'go given' && expect_out "Deployed ${tip:0:12} to staging"
-# The check above read the list at staging-b's branch; a host that rolled
-# back runs an older one, so the run doesn't promise what comin will do.
-expect_out "comin on staging-b checks the signature against the list of the system it runs" &&
+# The check above read the lists at staging-b's branch; a host that rolled
+# back runs older ones, so the run doesn't promise what comin will do.
+expect_out "comin on staging-b checks the signature against the keys listed by the system it runs \(its allowedSignersFile and gpgPublicKeyFiles\)" &&
   expect_out "unless the host runs an older system \\(a rollback\\)"
 want="--host staging-a --sha $tip --branch deploy/staging-a
 --host staging-b --sha $tip --branch deploy/staging-b"

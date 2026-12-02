@@ -1144,7 +1144,7 @@ in
           git
           gnugrep
           gnused
-          gnupg # a GPG-signed commit fleet deploy must refuse
+          gnupg # GPG-signed commits fleet deploy takes or refuses
           hostname
           jq
           openssh

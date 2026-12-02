@@ -11,10 +11,11 @@
 # for a "manual" environment every installed host of the environment before
 # it has it; --break-glass skips the last two and says so); each host's
 # deploy branch fast-forwards to it; and, for a host whose comin takes only
-# signed commits, the commit is signed by a key on its branch's current
-# commit's allowedSignersFile (so a key the commit adds itself doesn't
-# count). That is the list comin checks with once the host runs that
-# commit; a host behind its branch (a rollback) runs an older one, which
+# signed commits, the commit is signed by a key its branch's current commit
+# lists: an SSH key in allowedSignersFile or a GPG key in gpgPublicKeyFiles,
+# the two lists comin takes signatures from (so a key the commit adds itself
+# doesn't count). Those are the lists comin checks with once the host runs
+# that commit; a host behind its branch (a rollback) runs older ones, which
 # this can't see from here, and the run says so. comin checks only the tip, so
 # it shows the commits each branch takes with it. A host whose branch has
 # the commit already is left as it is. Then, with a person's go, host-deploy
@@ -91,8 +92,16 @@ read_lines pairs jq -r '.[] | "\(.host) \(.branch)"' <<<"$targets" || refuse "co
 (require_some "hosts in the plan" "${#pairs[@]}") || exit 2
 
 say "each host's deploy branch"
-signers=$(mktemp)
-trap 'rm -f "$signers"' EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+signers=$tmp/allowed_signers gnupg=$tmp/gnupg
+# The keys a host's comin takes: its allowedSignersFile read (null for none)
+# and each of its gpgPublicKeyFiles read. A host on a nixos-modules older
+# than gpgPublicKeyFiles has none of those.
+lists='d: {
+  ssh = if d.allowedSignersFile == null then null else builtins.readFile d.allowedSignersFile;
+  gpg = map builtins.readFile (d.gpgPublicKeyFiles or [ ]);
+}'
 moving=() hosts=() problems=() signed=()
 for hb in "${pairs[@]}"; do
   h=${hb% *} b=${hb#* }
@@ -111,35 +120,69 @@ for hb in "${pairs[@]}"; do
   # comin checks only the tip's signature: the tip vouches for all of these.
   echo "$h: $b moves from $(git rev-parse --short "origin/$b") to ${sha:0:12}, taking:"
   git log --oneline "origin/$b..$sha" | sed 's/^/    /'
-  # comin checks a new tip against the allowed signers of the system it
-  # runs, not the tip's own, so a key the tip adds can't approve the tip.
-  # The list is the one at the branch's current commit: what comin runs once
-  # it took it. A host that rolled back runs an older one and checks against
-  # that, so this check can pass a tip that host then refuses; the closing
-  # message says so, and comin stays the one that decides. Read from that
-  # commit's own flake, whatever nixos-modules it's locked to.
+  # comin checks a new tip against the keys of the system it runs, not the
+  # tip's own, so a key the tip adds can't approve the tip. The keys are the
+  # ones at the branch's current commit: what comin runs once it took it. A
+  # host that rolled back runs older ones and checks against those, so this
+  # check can pass a tip that host then refuses; the closing message says
+  # so, and comin stays the one that decides. Read from that commit's own
+  # flake, whatever nixos-modules it's locked to.
   running=$(git rev-parse "origin/$b")
-  if ! keys=$(nix eval --json "git+file://$PWD?rev=$running#nixosConfigurations.$h.config.ethpandaops.deploy.allowedSignersFile" \
-    --apply 'f: if f == null then null else builtins.readFile f'); then
+  if ! keys=$(nix eval --json "git+file://$PWD?rev=$running#nixosConfigurations.$h.config.ethpandaops.deploy" \
+    --apply "$lists") ||
+    ! jq -e '(.ssh | . == null or type == "string") and (.gpg | type == "array" and all(type == "string"))' \
+      <<<"$keys" >/dev/null; then
     problems+=("$h: couldn't read which keys comin on $h takes at ${running:0:12}")
     continue
   fi
-  if [ "$keys" = null ]; then
-    echo "$h: its comin takes any commit on $b (no allowedSignersFile at ${running:0:12})"
+  if [ "$(jq '.ssh == null and .gpg == []' <<<"$keys")" = true ]; then
+    echo "$h: its comin takes any commit on $b (no allowedSignersFile or gpgPublicKeyFiles at ${running:0:12})"
   else
-    jq -je 'strings' <<<"$keys" >"$signers" || {
+    # comin takes an SSH signature by a key in allowedSignersFile and a GPG
+    # one by a key in gpgPublicKeyFiles, and nothing else: no x509, and no
+    # key the person's own keyring trusts. So SSH is checked with GPG off,
+    # and GPG with SSH off, in a keyring made anew for each host that holds
+    # the host's GPG keys alone, whatever their trust (no-autostart: checking
+    # needs no agent, so none is left running in it). Either one passes.
+    has_ssh=$(jq '.ssh != null' <<<"$keys") gpg_keys=$(jq '.gpg | length' <<<"$keys")
+    rm -rf "$gnupg"
+    if ! jq -j '.ssh // ""' <<<"$keys" >"$signers" || ! mkdir -m 700 "$gnupg" ||
+      ! echo no-autostart >"$gnupg/gpg.conf"; then
       problems+=("$h: couldn't read which keys comin on $h takes at ${running:0:12}")
       continue
-    }
-    # comin takes SSH signatures only: a GPG one the person's own keyring
-    # trusts would pass git and still be refused on the host.
-    if ! out=$(git -c gpg.ssh.allowedSignersFile="$signers" -c gpg.program=false -c gpg.openpgp.program=false \
-      -c gpg.x509.program=false verify-commit "$sha" 2>&1); then
-      out=$(tail -n 1 <<<"$out")
-      problems+=("$h: ${sha:0:12} isn't signed by a key comin on $h takes at ${running:0:12} (${out:-no SSH signature}): it would refuse the tip and stay where it is")
+    fi
+    for ((i = 0; i < gpg_keys; i++)); do
+      if ! out=$(jq -j ".gpg[$i]" <<<"$keys" | GNUPGHOME=$gnupg gpg -q --batch --import 2>&1); then
+        problems+=("$h: couldn't import GPG key $((i + 1)) of the $gpg_keys comin on $h takes at ${running:0:12}: $(tail -n 1 <<<"$out")")
+        continue 2
+      fi
+    done
+    by="" why=()
+    if [ "$has_ssh" = true ]; then
+      if out=$(git -c gpg.ssh.allowedSignersFile="$signers" -c gpg.program=false -c gpg.openpgp.program=false \
+        -c gpg.x509.program=false verify-commit "$sha" 2>&1); then
+        by="an SSH key"
+      else
+        out=$(tail -n 1 <<<"$out")
+        why+=("${out:-no SSH signature}")
+      fi
+    fi
+    if [ -z "$by" ] && [ "$gpg_keys" -gt 0 ]; then
+      if out=$(GNUPGHOME=$gnupg git -c gpg.program=gpg -c gpg.openpgp.program=gpg -c gpg.minTrustLevel=undefined \
+        -c gpg.ssh.program=false -c gpg.ssh.allowedSignersFile=/dev/null -c gpg.x509.program=false \
+        verify-commit "$sha" 2>&1); then
+        by="a GPG key"
+      else
+        out=$(tail -n 1 <<<"$out")
+        why+=("${out:-no GPG signature}")
+      fi
+    fi
+    if [ -z "$by" ]; then
+      printf -v out '%s; ' "${why[@]}"
+      problems+=("$h: ${sha:0:12} isn't signed by a key comin on $h takes at ${running:0:12} (${out%; }): it would refuse the tip and stay where it is")
       continue
     fi
-    echo "$h: ${sha:0:12} is signed by a key comin on $h takes at ${running:0:12}: $(tail -n 1 <<<"$out")"
+    echo "$h: ${sha:0:12} is signed by $by comin on $h takes at ${running:0:12}: $(tail -n 1 <<<"$out")"
     signed+=("$h")
   fi
   moving+=("$hb")
@@ -177,5 +220,5 @@ if [ "${#failed[@]}" -gt 0 ]; then
 fi
 echo "Deployed ${sha:0:12} to $environment. comin on each host takes it within a minute; fleet doctor --live shows each runs it and is healthy."
 if [ "${#signed[@]}" -gt 0 ]; then
-  echo "comin on ${signed[*]} checks the signature against the list of the system it runs. That's the list checked above, at its branch's previous commit, unless the host runs an older system (a rollback): then it may refuse ${sha:0:12}, keep what it runs and report the unsigned tip. fleet doctor --live shows which commit each host runs."
+  echo "comin on ${signed[*]} checks the signature against the keys listed by the system it runs (its allowedSignersFile and gpgPublicKeyFiles). Those are the lists checked above, at its branch's previous commit, unless the host runs an older system (a rollback): then it may refuse ${sha:0:12}, keep what it runs and report the unsigned tip. fleet doctor --live shows which commit each host runs."
 fi
