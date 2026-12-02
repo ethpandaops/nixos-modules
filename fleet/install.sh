@@ -190,37 +190,53 @@ host_key() {
 }
 
 secrets_ready() {
-  local file keys k want env unread=0 status placeholders problems=() fixes=()
+  local file keys held k want env unread=0 status placeholders problems=() fixes=()
   want=$(field "$host" .ageRecipient) || return 2
   env=$(field "$host" .env) || return 2
+  # fill <key>: what puts a key's value in its file: the host's own are
+  # fleet secrets host's, the environment's each its own command.
+  fill() {
+    if [ "$scope" = host ]; then
+      fixes+=("fleet secrets host $cfg")
+    elif [ "$1" = admin-webhook ]; then
+      fixes+=("fleet secrets webhook $env")
+    else
+      fixes+=("fleet secrets set $env $1")
+    fi
+  }
   for scope in host cluster; do
     if [ "$scope" = host ]; then file=$dir/secrets.yaml; else file=clusters/$env/secrets.yaml; fi
     mapfile -t keys < <(jq -r --arg s "$scope" '.secrets[$s][]?' <<<"$host")
     [ "${#keys[@]}" -gt 0 ] || continue
     if ! encrypted "$file"; then
       problems+=("$file isn't encrypted")
+      for k in "${keys[@]}"; do fill "$k"; done
       continue
     fi
+    held=()
     for k in "${keys[@]}"; do
-      yq -e "has(\"$k\")" "$file" >/dev/null 2>&1 || problems+=("$file has no $k")
+      if yq -e "has(\"$k\")" "$file" >/dev/null 2>&1; then
+        held+=("$k")
+      else
+        problems+=("$file has no $k")
+        fill "$k"
+      fi
     done
-    yq -r '.sops.age[]?.recipient' "$file" | grep -qx -- "$want" || problems+=("$file isn't encrypted to $cfg's key")
+    if ! yq -r '.sops.age[]?.recipient' "$file" | grep -qx -- "$want"; then
+      problems+=("$file isn't encrypted to $cfg's key")
+      fixes+=("fleet secrets updatekeys")
+    fi
+    [ "${#held[@]}" -gt 0 ] || continue
     # The values too: a key that holds a placeholder would reach the host as
     # its secret. Decrypted with your key; only key names are printed.
     status=0
-    placeholders=$(placeholder_values "$file" "${keys[@]}") || status=$?
+    placeholders=$(placeholder_values "$file" "${held[@]}") || status=$?
     case "$status" in
-    0) echo "$file: ${keys[*]}, none a placeholder" ;;
+    0) echo "$file: ${held[*]}, none a placeholder" ;;
     1)
       while IFS= read -r k; do
         problems+=("$file: $k is a placeholder (empty, REPLACE or PENDING)")
-        if [ "$scope" = host ]; then
-          fixes+=("fleet secrets host $cfg")
-        elif [ "$k" = admin-webhook ]; then
-          fixes+=("fleet secrets webhook $env")
-        else
-          fixes+=("fleet secrets set $env $k")
-        fi
+        fill "$k"
       done <<<"$placeholders"
       ;;
     *)
@@ -231,11 +247,7 @@ secrets_ready() {
   done
   if [ "${#problems[@]}" -gt 0 ]; then
     printf '%s\n' "${problems[@]}"
-    if [ "${#fixes[@]}" -gt 0 ]; then
-      printf 'fix: %s\n' "$(printf '%s\n' "${fixes[@]}" | sort -u | paste -sd ';' | sed 's/;/; /g')"
-    else
-      echo "fix: fleet secrets host $cfg, fleet secrets webhook $env, fleet secrets updatekeys"
-    fi
+    printf 'fix: %s\n' "$(printf '%s\n' "${fixes[@]}" | sort -u | paste -sd ';' | sed 's/;/; /g')"
     return 1
   fi
   [ "$unread" = 0 ] || return 2

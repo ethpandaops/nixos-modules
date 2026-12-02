@@ -610,6 +610,19 @@ sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789ab
 sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "REPLACE"}'
 expect_exit 2 install_gate && expect_out 'tailscale-authkey is a placeholder' && expect_out 'fix: fleet secrets host blue-1'
 
+case_ "install gate: keys a file lacks aren't called real values, and the fix names each problem's command"
+sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789abcdef"}'
+mv clusters/production/hosts/blue-1/secrets.yaml "$WORK/blue-1-secrets.yaml"
+echo 'tailscale-authkey: REPLACE' >clusters/production/hosts/blue-1/secrets.yaml
+expect_exit 2 install_gate && expect_out 'clusters/production/secrets.yaml: cloud-token, none a placeholder' &&
+  expect_out 'secrets.yaml has no k3s-token' && expect_out 'hosts/blue-1/secrets.yaml isn.t encrypted' &&
+  expect_out 'fix: fleet secrets host blue-1; fleet secrets set production k3s-token'
+sops_file clusters/production/secrets.yaml '{"cloud-token": "PENDING"}'
+expect_exit 2 install_gate && expect_out 'cloud-token is a placeholder' &&
+  expect_out 'fix: fleet secrets host blue-1; fleet secrets set production cloud-token; fleet secrets set production k3s-token'
+mv "$WORK/blue-1-secrets.yaml" clusters/production/hosts/blue-1/secrets.yaml
+sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789abcdef", "k3s-token": "6f1c0e5a9b"}'
+
 case_ "install gate: secrets it can't decrypt are unread, not passed"
 sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "tskey-auth-0123456789"}'
 SOPS_AGE_KEY_FILE=/nonexistent expect_exit 2 install_gate && expect_out 'FAIL +blue-1 +secrets .*couldn.t read it' && expect_no_out 'PASS +secrets '
