@@ -75,11 +75,12 @@ diskoLib.testLib.makeDiskoTest {
     )
     machine.fail("journalctl -t nixhost-notify | grep -qE 'NewArray|RebuildStarted|Rebuild40|RebuildFinished on /dev/md/root$|SpareActive|MoveSpare'")
     # A member failing for real: mdadm's own monitor finds the ESP degraded
-    # and sends it.
+    # and sends it, naming the array by its kernel node (/dev/mdNNN), as a
+    # monitor started with --scan does.
     machine.succeed(
         "m=$(basename $(readlink -f /dev/md/esp)); d=$(ls -d /sys/block/$m/md/dev-* | head -n1); mdadm /dev/md/esp --fail /dev/''${d##*/dev-}",
         "mdadm --monitor --scan --oneshot",
     )
-    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q 'critical: RAID array degraded: mdadm: DegradedArray on /dev/md/esp'")
+    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q \"critical: RAID array degraded: mdadm: DegradedArray on $(readlink -f /dev/md/esp)\"")
   '';
 }

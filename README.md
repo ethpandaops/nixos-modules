@@ -55,7 +55,7 @@ is [tests/server.nix](tests/server.nix).
 | `static-network` | a static, MAC-matched uplink with systemd-networkd |
 | `digitalocean` | a droplet installed with nixos-anywhere over one of DigitalOcean's own images: disko's layout on `/dev/vda` (a BIOS boot partition for GRUB, ext4 root), and both NICs from the droplet metadata, reached over link-local as cloud-init does, since DigitalOcean serves DHCP only to custom images. The public NIC gets IPv4, the anchor IP, IPv6, default routes and DNS; the VPC NIC its address and routes to other private networks; MACs are checked first, before `network-online.target`, and the unit is an outside health check. Nothing runs from user data or vendor data; the droplet's SSH keys log in only to `metadataKeysUser`, if set. Droplets have no hardware watchdog, so reboot trials run without one |
 | `raid1-disks` | disko layout: mdadm RAID1 for the ESP and root on every listed disk (the root RAID0 with `rootLevel = 0`), GRUB on each, with `mdadm-events` |
-| `mdadm-events` | mdadm's monitor events that need someone, to the admins: a failed or disappeared member, a degraded array (critical), missing spares and a resync or check that found mismatches (warning), and `mdadm --monitor --test`. Arrays appearing at boot, resync progress and a clean finish aren't sent |
+| `mdadm-events` | mdadm's monitor events that need someone, to the admins: a failed member, a degraded or disappeared array (critical), missing spares and a resync or check that found mismatches (warning), and `mdadm --monitor --test`. Arrays appearing at boot, resync progress and a clean finish aren't sent |
 
 Every box-side check writes `nixhost_*` metrics through node-exporter's
 textfile collector; alert rules live with the scraper.
