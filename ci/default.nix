@@ -33,7 +33,7 @@ let
     };
   update-nixpkgs = script "update-nixpkgs" [ pkgs.gh ];
   # The promoter (rollout/promoter): Python's standard library, read-only
-  # kubectl, gh for the check workflow's runs, and ssh-keygen for
+  # kubectl, gh for the check workflow's runs, and ssh-keygen and gpg for
   # `git verify-commit`.
   host-promote = pkgs.writeShellApplication {
     name = "host-promote";
@@ -42,6 +42,7 @@ let
       kubectl
       gh
       openssh
+      gnupg
     ];
     text = ''
       exec python3 ${../rollout/promoter}/promote.py "$@"
