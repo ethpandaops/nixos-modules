@@ -395,7 +395,7 @@ updater_push() {
 # job's proposals for other targets, which this one supersedes, are closed
 # and their branches deleted.
 updater_propose() {
-  local mode=$1 branch=$2 message=$3 pr_branch=$4 prefix=${UPDATER_PROPOSAL_PREFIX:-} old new body issue job
+  local mode=$1 branch=$2 message=$3 pr_branch=$4 prefix=${UPDATER_PROPOSAL_PREFIX:-} old new body issue job answer
   if [ -z "$prefix" ]; then
     echo "::error::the updater's task $UPDATER_TASK has no proposalPrefix, which every proposal's branch is under"
     return 1
@@ -418,8 +418,16 @@ updater_propose() {
   issue=$(mktemp)
   proposal_body "$mode" "$branch" "$message" "$pr_branch" pr >"$body"
   proposal_body "$mode" "$branch" "$message" "$pr_branch" issue >"$issue"
-  updater-propose --task "$UPDATER_TASK" --head "refs/heads/$pr_branch" --base "$branch" \
-    --title "$(head -n1 "$message")" --body-file "$body" --issue-body-file "$issue" </dev/null || return 1
+  if ! answer=$(updater-propose --task "$UPDATER_TASK" --head "refs/heads/$pr_branch" --base "$branch" \
+    --title "$(head -n1 "$message")" --body-file "$body" --issue-body-file "$issue" </dev/null); then
+    echo "::error::the updater's pusher didn't propose $pr_branch: ${answer:-no answer}"
+    return 1
+  fi
+  echo "updater-propose $pr_branch: $answer"
+  # A branch that was there already moved nothing: the answer says whether
+  # the run was a dry run.
+  # shellcheck disable=SC2034 # refresh-keys' notice says so
+  [ "$(jq -r .result <<<"$answer")" != dry-run ] || dry_run=1
   job=${pr_branch#"${prefix#refs/heads/}"}
   updater_retire "${job%-*}" "$branch" "Superseded by $pr_branch." "$pr_branch"
 }

@@ -610,6 +610,15 @@ if has updater; then
   seed keys-dry && checkouts keys-dry
   run keys-dry updater 0 WEBHOOK="$WEBHOOK" UPDATER_APPLY=0 refresh-keys --host a
   grep -q 'a dry run, so nothing was pushed' "$STUB/notices" || fail_case "the notice doesn't say it was a dry run: $(cat "$STUB/notices")"
+
+  case_ "refresh-keys --mode pr under the updater, as a dry run, its proposal's branch there already: its notice says nothing was pushed"
+  seed keys-pr-dry && checkouts keys-pr-dry
+  run keys-pr-dry updater 0 WEBHOOK="$WEBHOOK" refresh-keys --host a --mode pr
+  git -C "$WORK/keys-pr-dry/updater" checkout -q -f --detach refs/remotes/origin/master
+  run keys-pr-dry updater 0 WEBHOOK="$WEBHOOK" UPDATER_APPLY=0 refresh-keys --host a --mode pr
+  expect_out "update/refresh-keys-[0-9a-f]+ is there already"
+  expect_none keys-pr-dry updater '^updater-push'
+  grep -q 'a dry run, so nothing was pushed' "$STUB/notices" || fail_case "the notice doesn't say it was a dry run: $(cat "$STUB/notices")"
 fi
 
 # ---------------------------------------------------------------- cve-scan
