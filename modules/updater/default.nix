@@ -81,10 +81,12 @@ let
   };
   taskMetrics = pkgs.writeShellApplication {
     name = "updater-metrics";
-    runtimeInputs = with pkgs; [
-      coreutils
-      gawk
-      jq
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gawk
+      pkgs.jq
+      # systemd-analyze calendar: how often a task's schedule fires.
+      config.systemd.package
     ];
     text = ''
       ${config.ethpandaops.lib.shell}
@@ -609,7 +611,9 @@ in
             ExecStart = "${lib.getExe run} ${utils.escapeSystemdExecArgs t.command}";
             # The module's code, not the repository's, with the privileges
             # to write the textfile directory.
-            ExecStopPost = "+${lib.getExe taskMetrics} ${name} ${task} ${if r.apply then "1" else "0"} ${stateOf name}/${task}/outcome.json";
+            ExecStopPost = "+${lib.getExe taskMetrics} ${name} ${task} ${if r.apply then "1" else "0"} ${stateOf name}/${task}/outcome.json ${
+              utils.escapeSystemdExecArgs [ t.schedule ]
+            }";
             StateDirectory = "updater-${name}";
             StateDirectoryMode = "0700";
             ReadWritePaths = [ (stateOf name) ];
