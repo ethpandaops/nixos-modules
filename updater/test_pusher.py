@@ -228,6 +228,9 @@ class Pusher(unittest.TestCase):
         status, answer = self.push("--ref", "refs/heads/master", "--new", new, "--old", "1" * 40)
         self.assertEqual(answer["result"], "refused", answer)
         self.assertIn("moved", answer["reasons"][0])
+        # Logged, but a lost race isn't counted: refusals alarm at once.
+        self.assertEqual([json.loads(r)["result"] for r in self.journal], ["refused"])
+        self.assertFalse((self.dir / "state" / "refusals.json").exists())
 
     def test_proposal_created_force_updated_and_deleted(self):
         first = self.commit({"flake.lock": lock("3")})

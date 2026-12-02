@@ -19,8 +19,10 @@ one JSON answer line:
 Who asks decides what they may ask about: the peer's uid (SO_PEERCRED) is
 one repository's decider user, and a push must come from that task's own
 unit, so one task can't borrow another's rules. Every push and refusal is a
-JSON line in the journal; refusals are also counted in refusals.json, which
-the unit's ExecStopPost turns into updater_pusher_refusals_total.
+JSON line in the journal; refusals under the rules are also counted in
+refusals.json, which the unit's ExecStopPost turns into
+updater_pusher_refusals_total. A request whose ref moved since the task read
+it lost a race, and isn't counted.
 
   pusher.py <config.json>
 """
@@ -226,9 +228,12 @@ class Pusher:
                 return self.failed(name, task, updates, str(e))
             # Before the bundle, whose prerequisites a request made against
             # an older remote may lack: then the ref moved is the reason.
+            # A ref that moved lost a race (a person or another writer went
+            # first), which the task's next run picks up: logged, not counted
+            # as a refusal, which is a request the rules don't allow.
             reasons = [r for u in updates for r in rules.rule_unmoved(u, remote)]
             if reasons:
-                return self.refused(name, task, updates, reasons)
+                return self.refused(name, task, updates, reasons, counted=False)
             if bundle:
                 problem = unbundle(git.path, bundle, self.state)
                 if problem:
@@ -263,7 +268,7 @@ class Pusher:
                 log(repository=name, task=task, ref=u.ref, old=u.old, new=u.new, result="pushed", reasons=[])
             return {"result": "pushed", "updates": plan}
 
-    def refused(self, name: str, task: str, updates: list, reasons: list[str]) -> dict:
+    def refused(self, name: str, task: str, updates: list, reasons: list[str], counted: bool = True) -> dict:
         for u in updates or [None]:
             log(
                 repository=name or None,
@@ -274,7 +279,8 @@ class Pusher:
                 result="refused",
                 reasons=reasons,
             )
-        self.count_refusal(name, task)
+        if counted:
+            self.count_refusal(name, task)
         return {"result": "refused", "reasons": reasons}
 
     def failed(self, name: str, task: str, updates: list, reason: str) -> dict:
