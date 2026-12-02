@@ -94,6 +94,8 @@
           disko.nixosModules.disko
           ./modules/raid1-disks.nix
         ];
+        # For md arrays laid out some other way; raid1-disks includes it.
+        mdadm-events = module "mdadm-events" [ ./modules/mdadm-events.nix ];
         # What lib.mkFleet adds to every host of a fleet.
         fleet = module "fleet" [ ./modules/fleet.nix ];
         # Jobs on timers against GitHub repositories, which push only through
