@@ -23,9 +23,12 @@ one JSON answer line:
   {"op": "propose", "task": T, "action": "close", "head": R, "base": B,
    "comment"}
       closes R's open pull request or issue with the comment
-      Either acts only for a branch R under the task's proposal prefix, and
-      a base B that is the repository's default branch, with a token that
-      can write that repository's pull requests and issues alone.
+  {"op": "propose", "task": T, "action": "find", "head": R, "base": B}
+      says which pull request or issue is open for R, if any, with a token
+      that reads them, and changes nothing, so it answers with apply off.
+      Each acts only for a branch R under the task's proposal prefix, and
+      a base B that is the repository's default branch, with a token for
+      that repository's pull requests and issues alone.
 
 Who asks decides what they may ask about: the peer's uid (SO_PEERCRED) is
 one repository's decider user, and a push or proposal must come from that
@@ -74,6 +77,7 @@ MAX_BODY = 65536
 PROPOSAL_FIELDS = {
     "open": {"op", "task", "action", "head", "base", "title", "body", "issue_body"},
     "close": {"op", "task", "action", "head", "base", "comment"},
+    "find": {"op", "task", "action", "head", "base"},
 }
 # How many pages of open issues to look through for a proposal's.
 ISSUE_PAGES = 10
@@ -294,8 +298,8 @@ class Pusher:
             return {"result": "pushed", "updates": plan}
 
     def propose(self, name: str, peer: Peer, request: dict) -> dict:
-        """Open, update or close the pull request (or issue) that proposes
-        one of the task's proposal branches."""
+        """Open, update, close or find the pull request (or issue) that
+        proposes one of the task's proposal branches."""
         repo = self.config["repositories"][name]
         task = request.get("task")
         head = request.get("head") if isinstance(request.get("head"), str) else None
@@ -309,11 +313,13 @@ class Pusher:
         if reasons:
             return self.proposal_refused(name, task, head, action, reasons)
         branch = head.removeprefix("refs/heads/")
-        if not repo["apply"]:
+        # Finding changes nothing, so it looks with the apply off too.
+        if not repo["apply"] and action != "find":
             log(op="propose", repository=name, task=task, head=head, action=action, result="dry-run", reasons=[])
             return {"result": "dry-run", "action": action, "head": head}
+        act = {"open": self.open_proposal, "close": self.close_proposal, "find": self.find_proposal}[action]
         try:
-            done = (self.open_proposal if action == "open" else self.close_proposal)(name, branch, request)
+            done = act(name, branch, request)
         except (RuntimeError, KeyError, TypeError, ValueError) as e:
             reason = f"{action} {head}: {e}"
             log(op="propose", repository=name, task=task, head=head, action=action, result="error", reasons=[reason])
@@ -321,18 +327,19 @@ class Pusher:
         log(op="propose", repository=name, task=task, head=head, result="ok", reasons=[], **done)
         return {"result": "ok", "head": head, **done}
 
-    def proposal_api(self, name: str):
+    def proposal_api(self, name: str, write: bool = True):
         """A REST caller for the repository, with a token for its pull
-        requests and issues, and whether it covers pull requests: an
-        installation that wasn't granted them (GitHub answers 422) still
-        proposes with an issue."""
+        requests and issues (read-only unless write), and whether it covers
+        pull requests: an installation that wasn't granted them (GitHub
+        answers 422) still proposes with an issue."""
         repo = self.config["repositories"][name]
+        both, issues = (github.PROPOSE, github.ISSUES) if write else (github.FIND, github.FIND_ISSUES)
         try:
-            token, pulls = self.token(name, github.PROPOSE)["token"], True
+            token, pulls = self.token(name, both)["token"], True
         except github.APIError as e:
             if e.status != 422:
                 raise
-            token, pulls = self.token(name, github.ISSUES)["token"], False
+            token, pulls = self.token(name, issues)["token"], False
 
         def call(method: str, path: str, body: dict | None = None):
             return github.api(self.config["apiUrl"], token, method, f"/repos/{repo['slug']}{path}", body)
@@ -367,6 +374,21 @@ class Pusher:
                     raise
         created = call("POST", "/issues", {"title": title, "body": issue_body})
         return {"action": "opened", "kind": "issue", "number": number_of(created)}
+
+    def find_proposal(self, name: str, branch: str, request: dict) -> dict:
+        """The branch's open pull request, or else the open issue that
+        proposes it, or none: how a task tells a proposal a person closed,
+        leaving its branch, from an open one."""
+        repo = self.config["repositories"][name]
+        base, owner = repo["defaultBranch"], repo["slug"].split("/", 1)[0]
+        call, pulls = self.proposal_api(name, write=False)
+        pull = open_pull(call, owner, branch, base) if pulls else None
+        if pull:
+            return {"action": "found", "kind": "pull request", "number": pull}
+        issue = open_issue(call, branch, base)
+        if issue:
+            return {"action": "found", "kind": "issue", "number": issue}
+        return {"action": "none"}
 
     def close_proposal(self, name: str, branch: str, request: dict) -> dict:
         """Close the branch's open pull request, or else the open issue that
@@ -490,7 +512,7 @@ def proposal_problems(request: dict, policy: dict, default_branch: str) -> list[
     GitHub takes, and nothing else."""
     action = request.get("action")
     if action not in PROPOSAL_FIELDS:
-        return ["a proposal's action is open or close"]
+        return ["a proposal's action is open, close or find"]
     problems = []
     extra = sorted(set(request) - PROPOSAL_FIELDS[action])
     if extra:
@@ -513,7 +535,7 @@ def proposal_problems(request: dict, policy: dict, default_branch: str) -> list[
         for field, room in (("body", MAX_BODY), ("issue_body", MAX_BODY - len(mark) - 1)):
             if not isinstance(request.get(field), str) or len(request[field]) > room:
                 problems.append(f"a proposal's {field} is text of up to {room} characters")
-    else:
+    elif action == "close":
         comment = request.get("comment")
         if not isinstance(comment, str) or not comment.strip() or len(comment) > MAX_BODY:
             problems.append(f"a proposal's closing comment is text of 1 to {MAX_BODY} characters")

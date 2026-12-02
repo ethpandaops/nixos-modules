@@ -63,12 +63,17 @@ evaluates() {
 }
 
 origin_is_fleet() {
-  local url
+  local url got=""
   url=$(git remote get-url origin 2>/dev/null) || {
     echo "no git remote origin"
     return 2
   }
-  if [[ $url =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]] && [ "${BASH_REMATCH[1]}" = "$repo" ]; then
+  # owner/name of https://github.com/o/n, git@github.com:o/n or
+  # ssh://git@github.com/o/n, each with or without .git. Bash's =~ is ERE,
+  # which has no lazy +?, so .git is cut off after the match; GitHub's
+  # names are case-insensitive.
+  if [[ $url =~ github\.com[:/]([^/]+/[^/]+)/?$ ]]; then got=${BASH_REMATCH[1]%.git}; fi
+  if [ -n "$got" ] && [ "${got,,}" = "${repo,,}" ]; then
     echo "origin is $repo"
   else
     echo "origin is $url, fleet.nix says $repo"
