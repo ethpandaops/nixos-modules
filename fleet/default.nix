@@ -85,6 +85,7 @@ let
     deploy = command "deploy" [
       ci.fleet-deploy-plan
       ci.host-deploy
+      pkgs.gnupg # gpg, for git verify-commit against a host's GPG keys
       pkgs.openssh # ssh-keygen, for git verify-commit
     ];
     doctor = command "doctor" (

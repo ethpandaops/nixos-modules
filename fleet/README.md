@@ -253,11 +253,13 @@ host-deploy builds). It runs the deploy workflow's gates
 `manual` environment every installed host of the environment before has
 it; `--break-glass` skips the last two and says so). It refuses a host whose
 deploy branch wouldn't fast-forward, or whose comin takes only signed
-commits (`ethpandaops.deploy.allowedSignersFile`) when the commit isn't
-SSH-signed by a key on the list that host runs, since comin would refuse
-the tip and stay where it is. That list is read at the host's deploy branch
-as it is now, as comin checks it, so a key the commit adds itself doesn't
-count (a host that rolled back runs an older list than its branch's).
+commits (`ethpandaops.deploy.allowedSignersFile`, `gpgPublicKeyFiles`) when
+the commit isn't signed by a key on the lists that host runs, SSH by one in
+its allowed signers file or GPG by one in its GPG key files, since comin
+would refuse the tip and stay where it is. Those lists are read at the
+host's deploy branch as it is now, as comin checks them, so a key the commit
+adds itself doesn't count (a host that rolled back runs older lists than its
+branch's).
 comin checks only the tip, so it shows the commits each branch takes with
 it. Then, with a person's go, `host-deploy` builds each host's
 system and fast-forwards its branch, and the run names any host that
