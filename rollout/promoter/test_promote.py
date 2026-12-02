@@ -351,6 +351,20 @@ class Promote(Fleet):
             self.gpg_signed("signer")
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
+    def test_a_gpg_key_file_whose_first_block_isnt_a_key_stops_the_run(self):
+        """comin reads the first armored block alone, whatever it is: a key
+        after a signature block counts for nothing, and the file stops the
+        run as it stops comin."""
+        keys = self.gpg_keys()
+        signature = subprocess.run(
+            ["gpg", "--batch", "--armor", "--local-user", "other@example.org", "--detach-sign"], input="x\n", text=True, capture_output=True, check=True
+        ).stdout
+        self.plan["gpgPublicKeys"] = [signature + "\n" + keys["signer"]]
+        self.write("plan.json", self.plan)
+        with self.assertRaisesRegex(RuntimeError, "the hosts' GPG key file 1 of 1 doesn't import"):
+            self.gpg_signed("signer")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
     def test_with_only_gpg_keys_an_ssh_signed_commit_halts(self):
         keys = self.gpg_keys()
         self.plan["allowedSigners"] = None
