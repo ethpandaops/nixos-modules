@@ -243,6 +243,9 @@ expect_exit 0 leak "addresses from 2001:db8::/32, such as 2001:db8:42:8::1, wher
 case_ "leak-check: the resolvers a provider publishes are clean, even where clusters/ lists them; their neighbours still block"
 expect_exit 0 leak "resolves through $hz4a, $hz4b, $hz6a and $hz6b" && expect_out '^clean'
 expect_exit 0 leak "over IPv6 through $hz6a and $hz6b" && expect_out '^clean'
+# The same two however they're written: expanded, with a /128, in capitals.
+hz6full=$(printf "%s:%s:%s:0:0:0:%s:%s" 2a01 04ff ff00 0add 1)
+expect_exit 0 leak "or as $hz6full, $hz6a/128 and ${hz6b^^}" && expect_out '^clean'
 # Public neighbours, one the published pattern would match unanchored.
 next4=$(printf "%s.%s.%s.%s" 185 12 64 3) longer4=$(printf "%s.%s.%s.%s" 185 12 64 10)
 expect_exit 1 leak "seen from $next4" && expect_out ":$next4"
