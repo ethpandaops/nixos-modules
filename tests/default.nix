@@ -370,6 +370,122 @@ in
             approveEvery = e;
           }).fleet
         ).success;
+      # Classes checked on stand-in hosts, which have just what rolloutPlan
+      # reads (a whole system per variant would cost minutes), each with
+      # nixos-modules' fingerprint keys plus the ones it's given. A class of
+      # a fleet's own has its minutes, so only the class can refuse a plan.
+      standIn = keys: standInWith (fingerprintOf (lib.genAttrs keys (_: "x")));
+      # A fingerprint as the real option merges it: nixos-modules' own keys
+      # and the definitions given.
+      fingerprintOf =
+        defs:
+        (lib.evalModules {
+          modules = [
+            {
+              options.ethpandaops.fingerprint =
+                (import ../modules/fingerprint.nix {
+                  inherit lib;
+                  config = { };
+                  extendModules = null;
+                }).options.ethpandaops.fingerprint;
+            }
+            {
+              config.ethpandaops.fingerprint =
+                lib.genAttrs (lib.attrNames hosts.p-small-1.config.ethpandaops.fingerprint) (_: "x") // defs;
+            }
+          ];
+        }).config.ethpandaops.fingerprint;
+      standInWith = fingerprint: name: {
+        config.ethpandaops = {
+          host = {
+            fleet = "example";
+            environment = "production";
+          };
+          rollout = {
+            group = "small";
+            canary = false;
+            lead = false;
+          };
+          kubernetes.nodeName = name;
+          deploy = {
+            branch = "deploy/${name}";
+            allowedSignersFile = null;
+          };
+          checks = { };
+          inherit fingerprint;
+        };
+      };
+      every = [
+        "a"
+        "b"
+        "c"
+      ];
+      withKey = names: lib.genAttrs every (n: standIn (lib.optional (lib.elem n names) "k3sVersion") n);
+      withClass =
+        hs: class:
+        (builtins.tryEval
+          (self.lib.rolloutPlan {
+            hosts = hs;
+            environments = [ "production" ];
+            groups = [ "small" ];
+            classes = [
+              { name = "switch"; }
+              {
+                name = "reboot";
+                fields = [
+                  "kernel"
+                  "initrd"
+                  "systemd"
+                  "kernelParams"
+                  "kernelModules"
+                  "inhibitors"
+                ];
+              }
+              class
+            ];
+            soak.production.${class.name} = 10;
+            canaryExtra.${class.name} = 10;
+            promote.${class.name} = 10;
+          }).fleet
+        ).success;
+      minor = {
+        name = "k3s-minor";
+        series = [ "k3sVersion" ];
+      };
+      classesChecked =
+        withClass (withKey every) minor
+        && !withClass (withKey [ ]) minor
+        && !withClass (withKey [
+          "a"
+          "b"
+        ]) minor
+        && !withClass (withKey every) (
+          removeAttrs minor [ "series" ]
+          // {
+            serie = [ "k3sVersion" ];
+          }
+        )
+        && !withClass (withKey every) { name = "k3s-minor"; }
+        && !withClass (withKey every) (minor // { alone = [ "kernal" ]; })
+        # A fleet's key whose only definition is a mkIf that's false: the
+        # option lists it, reading it throws, and the promoter couldn't read
+        # the fingerprint. Refused whether a class names it or not.
+        && !withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = lib.mkIf false "1.35.10+k3s1";
+          })
+        )) minor
+        && !withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = "1.35.10+k3s1";
+            k3sUnit = lib.mkIf false "x";
+          })
+        )) minor
+        && withClass (lib.genAttrs every (
+          standInWith (fingerprintOf {
+            k3sVersion = lib.mkIf true "1.35.10+k3s1";
+          })
+        )) minor;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -430,9 +546,12 @@ in
         && refusedApproval [ "staging" ]
         && refusedApproval [ "elsewhere" ]
         && refusedApproval "production"
-        && !refusedApproval [ "production" ];
+        && !refusedApproval [ "production" ]
+        && classesChecked;
     in
     pkgs.writeText "rollout-plan.json" (
+      assert lib.assertMsg classesChecked
+        "rolloutPlan let a class through that never fires (a fingerprint key no host or not every host has, a misspelt attribute, or nothing to compare) or a fingerprint key with no value (a mkIf that's false), or refused one that's fine";
       assert lib.assertMsg ok
         "rolloutPlan: ${
           builtins.toJSON {
@@ -779,6 +898,17 @@ in
             rev = "0123456789abcdef0123456789abcdef01234567";
             hash = "0";
           };
+      # With fleet.nix's promote job off, it runs only by dispatch.
+      promoterOffFiles =
+        (self.lib.mkFleet {
+          self = { };
+          inherit nixpkgs;
+          root = ./fleet/fixtures/promoter-off;
+        }).fleetRender
+          {
+            rev = "0123456789abcdef0123456789abcdef01234567";
+            hash = "0";
+          };
       views =
         assert lib.assertMsg (
           example.inventory.staging-node-001.logsUser == "host-staging-node-001"
@@ -797,6 +927,8 @@ in
           && !(promoterFiles ? ".github/workflows/deploy.yaml")
           && promoterFiles ? ".github/workflows/promote.yaml"
           && lib.hasInfix "schedule:" promoterFiles.".github/workflows/promote.yaml"
+          && !(lib.hasInfix "schedule:" promoterOffFiles.".github/workflows/promote.yaml")
+          && lib.hasInfix "workflow_dispatch:" promoterOffFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
@@ -820,9 +952,11 @@ in
         inherit views;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
+        promoterOffFiles = builtins.toJSON promoterOffFiles;
         passAsFile = [
           "files"
           "promoterFiles"
+          "promoterOffFiles"
         ];
       }
       ''
@@ -844,6 +978,7 @@ in
         }
         write "$filesPath" repo
         write "$promoterFilesPath" promoter
+        write "$promoterOffFilesPath" promoter-off
         n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out
