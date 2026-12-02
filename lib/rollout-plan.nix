@@ -73,6 +73,12 @@
   # kured's flags, in minutes, for the lock and drain budgets.
   kured ? { },
   budgets ? { },
+  # The environments that take a commit only once a person approved it
+  # (host-promote --action approve --commit <commit>), such as
+  # [ "production" ]; each one after the first, which takes master's newest
+  # commit whose check passed. Empty, the default: only a commit that
+  # changes an environment more than the one before saw waits for one.
+  approveEvery ? [ ],
   # The kinds of alarm a host must not report to move (the
   # nixos.ethpandaops.io/alarms annotation the Node reporter writes; its
   # kinds are in alarmKinds below and modules/rollout/node-report.nix),
@@ -109,6 +115,13 @@ let
       inherit (c.ethpandaops.rollout) group canary lead;
       node = c.ethpandaops.kubernetes.nodeName;
       deployBranch = c.ethpandaops.deploy.branch;
+      # lib.mkFleet's host.json says whether the host runs this configuration
+      # yet. `fleet install` pushes its deploy branch first, so an installed
+      # one without its branch is a fault, and one that isn't installed has
+      # none yet. For any other host it's null: a host without its branch
+      # may not be migrated yet, and the promoter fails only when none of
+      # them has one.
+      installed = c.ethpandaops.fleet.inventory.installed or null;
       readinessMinutes = (lib.foldl' lib.max 0 (map (check: check.timeout) readiness) + 59) / 60;
       trialMinutes = if trial.enable then (trial.deadline + 59) / 60 else 0;
       signers =
@@ -216,6 +229,9 @@ let
     regression = 30;
     watchGrace = 10;
     waitNotice = 120;
+    # A halt, or a wait past waitNotice, posts again this long after its
+    # last post, until a person resumes or abandons or the wait ends.
+    repost = 240;
   }
   // budgets;
 
@@ -374,6 +390,9 @@ assert lib.assertMsg (
 assert lib.assertMsg (builtins.length fleets <= 1) "rolloutPlan: every host must be in one fleet";
 assert lib.assertMsg (lib.isList alarms && lib.all (k: lib.elem k alarmKinds) alarms)
   "rolloutPlan: alarms is a list of the kinds of alarm to gate on, each one of ${toString alarmKinds}";
+assert lib.assertMsg
+  (lib.isList approveEvery && lib.all (e: lib.elem e (lib.drop 1 environments)) approveEvery)
+  "rolloutPlan: approveEvery is a list of environments after the first, each one of ${toString (lib.drop 1 environments)}; the first takes no commit by approval";
 {
   fleet = lib.head (fleets ++ [ "fleet" ]);
   environmentOrder = environments;
@@ -389,6 +408,7 @@ assert lib.assertMsg (lib.isList alarms && lib.all (k: lib.elem k alarmKinds) al
     classes
     groupCanaries
     alarms
+    approveEvery
     sourceBranch
     stateBranch
     holdFile

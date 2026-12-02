@@ -4,7 +4,9 @@
 # host's deploy/<host> branch per run and records what it did on the
 # rollout-state branch; the fleet's flake provides `rolloutPlan`
 # (nixos-modules.lib.rolloutPlan). It reads the cluster with the kubeconfig
-# it's given and never writes to it. Without `apply` it's a dry run.
+# it's given and never writes to it. Without `apply` it's a dry run; with it,
+# the discord-webhook secret is required: a run without one fails before it
+# reads anything, as nobody would hear of a move or a halt.
 #
 # The caller runs it on a schedule for every environment, and by hand for
 # resume, abandon and approve:
@@ -38,8 +40,10 @@
 #         kubeconfig: ${{ matrix.environment == 'staging' && secrets.KUBECONFIG_STAGING || matrix.environment == 'production' && secrets.KUBECONFIG_PRODUCTION || '' }}
 #         discord-webhook: ${{ secrets.CI_WEBHOOK }}
 #
-# Runs of one environment never overlap (the concurrency group), which
-# rollout-state's writes rely on. GitHub cancels a run that is waiting in the
+# Runs of one environment never overlap (the concurrency group); one started
+# elsewhere, such as by hand, can, and a run that finds its environment's
+# rollout-state changed since it read it stops without pushing rather than
+# drop the other's move. GitHub cancels a run that is waiting in the
 # group when another one queues: a scheduled run the next one repeats, but
 # also a resume, abandon or approve dispatched while a run is in progress.
 # Check that a manual run ran, and dispatch it again if it was cancelled.

@@ -163,12 +163,15 @@ stub_file cve-evidence <<'EOF'
 echo "NVD's CPEs are another vendor's product"
 EOF
 stub_file sleep ':'
-# curl: GitHub's keys, NVD, and Discord (the URL on stdin, the body in argv).
+# curl: GitHub's keys, NVD, and Discord (the URL on stdin, kept in
+# notice-urls, the body in argv). A webhook read from WEBHOOK_FILE reaches
+# no command's environment.
 stub_file curl <<'EOF'
+if [ -n "${WEBHOOK_FILE:-}" ] && [ -n "${WEBHOOK:-}" ]; then echo "curl ran with WEBHOOK from WEBHOOK_FILE in its environment" >>"$JOB_PROBLEMS"; fi
 case "$*" in
 *"https://github.com/"*".keys") u=${!#} && u=${u##*/} && cat "$STUB/github-${u%.keys}.keys" ;;
 *services.nvd.nist.gov*) while [ "$1" != -o ]; do shift; done && echo '{"totalResults": 1}' >"$2" ;;
-*"--config -"*) cat >/dev/null && printf '%s\n' "$*" >>"$STUB/notices" ;;
+*"--config -"*) cat >>"$STUB/notice-urls" && printf '%s\n' "$*" >>"$STUB/notices" ;;
 *) exit 22 ;;
 esac
 EOF
@@ -330,7 +333,7 @@ run() {
   fi
   : >"$JOB_PROBLEMS"
   : >"$WORK/$case/$mode.log"
-  rm -f "$STUB/read-tokens" "$STUB/notices" "$STUB/pr-body.md" "$STUB/proposal-body.md" "$STUB/proposal-issue.md"
+  rm -f "$STUB/read-tokens" "$STUB/notices" "$STUB/notice-urls" "$STUB/pr-body.md" "$STUB/proposal-body.md" "$STUB/proposal-issue.md"
   cd "$WORK/$case/$mode" || exit 1
   expect_exit "$want" env "${env[@]}" GH_REPO=example/fleet-a JOB_LOG="$WORK/$case/$mode.log" "$@"
   cd "$WORK" || exit 1
@@ -610,6 +613,20 @@ if has updater; then
   seed keys-dry && checkouts keys-dry
   run keys-dry updater 0 WEBHOOK="$WEBHOOK" UPDATER_APPLY=0 refresh-keys --host a
   grep -q 'a dry run, so nothing was pushed' "$STUB/notices" || fail_case "the notice doesn't say it was a dry run: $(cat "$STUB/notices")"
+
+  case_ "refresh-keys under the updater, its webhook a credential: the notice posts to WEBHOOK_FILE's URL, in no command's arguments or environment"
+  seed keys-file && checkouts keys-file
+  printf '%s\n' "$WEBHOOK" >"$STUB/webhook"
+  run keys-file updater 0 WEBHOOK= WEBHOOK_FILE="$STUB/webhook" refresh-keys --host a
+  grep -qF "url = \"$WEBHOOK\"" "$STUB/notice-urls" || fail_case "the notice didn't go to the file's URL: $(cat "$STUB/notice-urls" 2>/dev/null)"
+  grep -q 'SSH keys changed' "$STUB/notices" || fail_case "no notice"
+  ! grep -qF "$WEBHOOK" "$WORK/keys-file/updater.log" "$STUB/notices" || fail_case "the webhook is in a command's arguments"
+
+  case_ "refresh-keys under the updater, a WEBHOOK_FILE that can't be read: fails before it changes anything"
+  seed keys-nofile && checkouts keys-nofile
+  run keys-nofile updater 1 WEBHOOK_FILE="$STUB/no-such-webhook" refresh-keys --host a
+  expect_out "WEBHOOK_FILE names $STUB/no-such-webhook, which can't be read"
+  expect_none keys-nofile updater '^(gh|updater-push|nix) '
 
   case_ "refresh-keys --mode pr under the updater, as a dry run, its proposal's branch there already: its notice says nothing was pushed"
   seed keys-pr-dry && checkouts keys-pr-dry

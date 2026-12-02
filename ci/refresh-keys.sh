@@ -1,10 +1,11 @@
 # refresh-keys --host <host> [--branch master] [--mode push|pr]: refresh
 # keys/<login>.keys from github.com/<login>.keys for the people already
 # listed (never adding or removing anyone), build the host, commit and land
-# it (lib.sh), which starts check. WEBHOOK (a plain Discord webhook URL)
-# gets every change and problem; without it, or with a URL of another form,
-# the run fails before it changes anything rather than change keys
-# unannounced. RUN_URL links the notice to the run.
+# it (lib.sh), which starts check. WEBHOOK (a plain Discord webhook URL),
+# or else the file WEBHOOK_FILE names (an updater task's credential
+# WEBHOOK), gets every change and problem; without it, or with a URL of
+# another form, the run fails before it changes anything rather than change
+# keys unannounced. RUN_URL links the notice to the run.
 #
 # keys/github-ids.json pins each login to its GitHub account ID, so a renamed
 # account whose old name someone else registers doesn't hand them a login.
@@ -36,8 +37,9 @@ if [ -z "$host" ]; then
   echo "refresh-keys: --host is required" >&2
   exit 2
 fi
+from_file WEBHOOK || exit 1
 if [ -z "${WEBHOOK:-}" ]; then
-  echo "::error::No webhook: pass one as host-refresh-keys' webhook secret (CI_WEBHOOK in its example). Key changes aren't deployed without a notice."
+  echo "::error::No webhook: pass one as host-refresh-keys' webhook secret (CI_WEBHOOK in its example), or as an updater task's credential WEBHOOK. Key changes aren't deployed without a notice."
   exit 1
 fi
 if ! discord_webhook "$WEBHOOK"; then
