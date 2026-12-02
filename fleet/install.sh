@@ -19,8 +19,9 @@
 # The gate checks, without changing anything: the checkout is master's tip
 # and clean, its check passed, the host evaluates, its host key in
 # install-files/ is the one its secrets are encrypted to, every secret it
-# reads is there, its deploy key is on GitHub, fleet.nix's external checks
-# pass for it, and the target answers. Each check that can't read what it
+# reads is there and none is a placeholder (decrypted with your key), its
+# deploy key is on GitHub, fleet.nix's external checks pass for it, and the
+# target answers. Each check that can't read what it
 # checks fails. Exit statuses as lib.sh's: 4 is waiting for the go, which a
 # person gives with FLEET_CONFIRM.
 set -uo pipefail
@@ -140,7 +141,8 @@ no_placeholders() {
   env=$(field "$host" .env) || return 2
   # Which files is decided here, not with exclude pathspecs: git ls-files
   # 2.55 can list nothing under a .../production/hosts/<host> directory
-  # given ':!*/secrets.yaml'. secrets.yaml placeholders are the secrets check's.
+  # given ':!*/secrets.yaml'. secrets.yaml placeholders are the secrets
+  # check's, which decrypts the values.
   mine() {
     {
       grep -e "^$dir/" -e '^fleet.nix' <<<"$1"
@@ -188,27 +190,67 @@ host_key() {
 }
 
 secrets_ready() {
-  local file keys k want problems=()
+  local file keys held k want env unread=0 status placeholders problems=() fixes=()
   want=$(field "$host" .ageRecipient) || return 2
+  env=$(field "$host" .env) || return 2
+  # fill <key>: what puts a key's value in its file: the host's own are
+  # fleet secrets host's, the environment's each its own command.
+  fill() {
+    if [ "$scope" = host ]; then
+      fixes+=("fleet secrets host $cfg")
+    elif [ "$1" = admin-webhook ]; then
+      fixes+=("fleet secrets webhook $env")
+    else
+      fixes+=("fleet secrets set $env $1")
+    fi
+  }
   for scope in host cluster; do
-    if [ "$scope" = host ]; then file=$dir/secrets.yaml; else file=clusters/$(field "$host" .env)/secrets.yaml; fi
+    if [ "$scope" = host ]; then file=$dir/secrets.yaml; else file=clusters/$env/secrets.yaml; fi
     mapfile -t keys < <(jq -r --arg s "$scope" '.secrets[$s][]?' <<<"$host")
     [ "${#keys[@]}" -gt 0 ] || continue
     if ! encrypted "$file"; then
       problems+=("$file isn't encrypted")
+      for k in "${keys[@]}"; do fill "$k"; done
       continue
     fi
+    held=()
     for k in "${keys[@]}"; do
-      yq -e "has(\"$k\")" "$file" >/dev/null 2>&1 || problems+=("$file has no $k")
+      if yq -e "has(\"$k\")" "$file" >/dev/null 2>&1; then
+        held+=("$k")
+      else
+        problems+=("$file has no $k")
+        fill "$k"
+      fi
     done
-    yq -r '.sops.age[]?.recipient' "$file" | grep -qx -- "$want" || problems+=("$file isn't encrypted to $cfg's key")
-    echo "$file: ${keys[*]}"
+    if ! yq -r '.sops.age[]?.recipient' "$file" | grep -qx -- "$want"; then
+      problems+=("$file isn't encrypted to $cfg's key")
+      fixes+=("fleet secrets updatekeys")
+    fi
+    [ "${#held[@]}" -gt 0 ] || continue
+    # The values too: a key that holds a placeholder would reach the host as
+    # its secret. Decrypted with your key; only key names are printed.
+    status=0
+    placeholders=$(placeholder_values "$file" "${held[@]}") || status=$?
+    case "$status" in
+    0) echo "$file: ${held[*]}, none a placeholder" ;;
+    1)
+      while IFS= read -r k; do
+        problems+=("$file: $k is a placeholder (empty, REPLACE or PENDING)")
+        fill "$k"
+      done <<<"$placeholders"
+      ;;
+    *)
+      echo "couldn't decrypt $file to check its values (your key, or the file)"
+      unread=1
+      ;;
+    esac
   done
-  [ "${#problems[@]}" = 0 ] || {
+  if [ "${#problems[@]}" -gt 0 ]; then
     printf '%s\n' "${problems[@]}"
-    echo "fix: fleet secrets host $cfg, fleet secrets webhook $(field "$host" .env), fleet secrets updatekeys"
+    printf 'fix: %s\n' "$(printf '%s\n' "${fixes[@]}" | sort -u | paste -sd ';' | sed 's/;/; /g')"
     return 1
-  }
+  fi
+  [ "$unread" = 0 ] || return 2
 }
 
 deploy_key() {
@@ -297,7 +339,7 @@ if [ "$facter" = 0 ]; then
   check placeholders "no REPLACE marker is left in what configures $cfg" no_placeholders
   check facter "the hardware report the configuration reads is committed" facter_report
   check host-key "the host key in install-files/ is the one its secrets are encrypted to" host_key
-  check secrets "every secret $cfg reads is encrypted to it" secrets_ready
+  check secrets "every secret $cfg reads is encrypted to it and isn't a placeholder" secrets_ready
   check deploy-key "its read-only deploy key is on GitHub and is the one it gets" deploy_key
   check check-passed "check passed for this commit" check_passed
   check deploy-branch "its deploy branch can point at this commit" deploy_branch

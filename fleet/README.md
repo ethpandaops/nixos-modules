@@ -98,15 +98,18 @@ checkout.
    it in `fleet.nix` `externalChecks`: `fleet doctor` and `fleet install`'s
    gate run it, and a check that can't reach what it checks fails.
 6. **Each host's secrets (person).** `fleet secrets host <config>` fills
-   what the host's file lacks: a fresh read-only deploy key `comin
-   <config>` (added to GitHub after a person's go), and each value a
-   person holds, typed at a hidden prompt. Then a pull request; `check`
-   proves every file is encrypted to the admins and its hosts and holds
-   every key the host reads.
+   what the host's file lacks, or holds only a placeholder for: a fresh
+   read-only deploy key `comin <config>` (added to GitHub after a person's
+   go), and each value a person holds, typed at a hidden prompt. The
+   environment's own values are `fleet secrets set <env> <key>`. Then a
+   pull request; `check` proves every file is encrypted to the admins and
+   its hosts and holds every key the host reads. It can't see the values:
+   `fleet install` and `fleet doctor` decrypt them with your key.
 7. **Install (person).** `fleet install <config> --target root@<ip>`. Its
    gate checks, changing nothing, that the checkout is master's clean tip
    whose check passed, the host evaluates, its key is the one its secrets
-   are encrypted to, every secret and its deploy key are there, the external
+   are encrypted to, every secret and its deploy key are there and no
+   secret is a placeholder (empty, `REPLACE` or `PENDING`), the external
    checks pass and the target answers; then, with a person's go, it sets
    the host's deploy branch, runs nixos-anywhere (which wipes the disks the
    configuration names) and waits for the host to come back healthy. The
@@ -115,7 +118,7 @@ checkout.
    then on the deploy workflow (or `fleet deploy`) moves its branch and the
    daily jobs build it.
 8. **Check it all.** `fleet doctor --live`: the repository, the secrets
-   (decrypted with your key, never printed), GitHub (private, no forking,
+   (decrypted with your key, never printed; none a placeholder), GitHub (private, no forking,
    `CI_WEBHOOK`, a deploy key per host, deploy branches), each webhook's
    name, the external checks, and each installed host (it runs its branch's
    tip, its health checks pass).

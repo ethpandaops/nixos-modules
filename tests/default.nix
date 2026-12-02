@@ -1217,12 +1217,14 @@ in
           gnugrep
           gnused
           gnupg # GPG-signed commits fleet deploy takes or refuses
+          age
           hostname
           jq
           openssh
           procps
           # cve-scan reads TOML with it.
           python3
+          sops
           ssh-to-age
           util-linux
           yq-go

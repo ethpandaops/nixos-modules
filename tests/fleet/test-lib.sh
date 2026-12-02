@@ -125,4 +125,32 @@ expect_out 'report nowhere outside'
 expect_exit nonzero env FLEET_FLEET="$WORK/missing.json" bash -c "source '$ROOT/fleet/lib.sh'; no_external_checks"
 expect_no_out 'report nowhere outside'
 
+# A sops file encrypted to a throwaway age key, as fleet secrets writes one.
+age-keygen -o "$WORK/age.key" 2>/dev/null
+export SOPS_AGE_KEY_FILE=$WORK/age.key
+sops_file() { # <path> <json object>
+  printf '%s' "$2" | sops encrypt --age "$(age-keygen -y "$WORK/age.key")" --input-type json --output-type yaml \
+    --filename-override "$1" /dev/stdin >"$1"
+}
+
+case_ "placeholder_values: real values aren't placeholders, and nothing is printed"
+sops_file "$WORK/real.yaml" '{"k3s-token": "6f1c0e5a9b", "deploy": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"}'
+expect_exit 0 placeholder_values "$WORK/real.yaml" k3s-token deploy
+[ -z "$OUT" ] || fail_case "printed: $OUT"
+
+case_ "placeholder_values: PENDING, REPLACE, empty and blank values are listed by key, never by value"
+sops_file "$WORK/mixed.yaml" '{"do-token": "PENDING", "auth": "REPLACE: from the provider", "webhook": "", "blank": " \n", "k3s-token": "6f1c0e5a9b"}'
+expect_exit 1 placeholder_values "$WORK/mixed.yaml" do-token auth webhook blank k3s-token
+[ "$OUT" = $'do-token\nauth\nwebhook\nblank' ] || fail_case "listed: $OUT"
+expect_no_out 'from the provider|6f1c0e5a9b'
+
+case_ "placeholder_values: a key the file doesn't hold isn't its to report"
+expect_exit 0 placeholder_values "$WORK/real.yaml" k3s-token not-there
+
+case_ "placeholder_values: a file it can't decrypt is unread (2), not clean"
+expect_exit 2 env SOPS_AGE_KEY_FILE=/nonexistent bash -c "source '$ROOT/fleet/lib.sh'; placeholder_values '$WORK/mixed.yaml' do-token"
+expect_exit 2 placeholder_values "$WORK/missing.yaml" do-token
+printf 'do-token: PENDING\n' >"$WORK/plain.yaml"
+expect_exit 2 placeholder_values "$WORK/plain.yaml" do-token
+
 finish

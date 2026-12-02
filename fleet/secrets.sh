@@ -12,7 +12,8 @@
 #   fleet secrets set <config|env> <key>
 #                                      any other value, typed at a hidden prompt, into
 #                                      the host's or the environment's secrets.yaml
-#   fleet secrets host <config>        each secret the host reads that its file lacks
+#   fleet secrets host <config>        each secret the host reads that its file lacks,
+#                                      or holds only a placeholder for
 #   fleet secrets updatekeys           re-encrypt every secrets file to the recipients
 #                                      .sops.yaml names now
 #
@@ -161,15 +162,23 @@ host)
   fi
   keys=()
   read_lines keys jq -r '.secrets.host[]?' <<<"$host" || die "couldn't read $cfg's secrets from the inventory"
+  # A key that holds a placeholder (empty, REPLACE, PENDING) is as good as
+  # missing: fleet install and fleet doctor refuse it.
+  placeholders=""
+  if encrypted "$file"; then
+    status=0
+    placeholders=$(placeholder_values "$file" "${keys[@]}") || status=$?
+    [ "$status" != 2 ] || die "couldn't decrypt $file to see which values are placeholders (your key?)"
+  fi
   for k in "${keys[@]}"; do
-    has_key "$file" "$k" && continue
+    if has_key "$file" "$k" && ! grep -qxF -- "$k" <<<"$placeholders"; then continue; fi
     if [ "$k" = comin-deploy-key ]; then missing+=(deploy-key); else missing+=("set:$k"); fi
   done
   if [ "${#missing[@]}" = 0 ]; then
     echo "$cfg has every secret it reads from its own file: ${keys[*]}"
     exit 0
   fi
-  echo "$cfg lacks: ${missing[*]#set:}"
+  echo "$cfg lacks, or holds a placeholder for: ${missing[*]#set:}"
   for m in "${missing[@]}"; do
     case "$m" in
     deploy-key)

@@ -343,6 +343,30 @@ encrypted() {
   [ -f "$1" ] && grep -q '^sops:' "$1"
 }
 
+# placeholder_values <file> <key>...: which of the keys the encrypted file
+# holds a placeholder for, one per line: a value that's empty or blank, or
+# that says REPLACE or PENDING anywhere. A key the file doesn't hold isn't
+# listed (that's a missing key, which the callers check for themselves).
+# The file is decrypted once, with your key, into a pipe; only key names
+# come out. Returns 0 when there are none, 1 when it lists some, and 2 when
+# the file couldn't be decrypted or read: a value nobody could see isn't
+# one that's ready.
+placeholder_values() {
+  local file=$1 out
+  shift
+  # pipefail: a sops that fails makes jq read nothing and succeed, so only
+  # the pipeline's status says the file was read at all.
+  out=$(
+    set -o pipefail
+    sops decrypt --output-type json "$file" 2>/dev/null |
+      jq -r '. as $d | $ARGS.positional[] | . as $k | select($d | has($k)) | $d[$k] |
+        select(. == null or (tostring | test("^\\s*$") or test("REPLACE|PENDING"))) | $k' --args "$@"
+  ) || return 2
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out"
+  return 1
+}
+
 # record_self <config> <kind> <script> <args...>: runs the script again
 # with its output timestamped into a new record of the attempt
 # (fleet record), pushes the record with the outcome however the
