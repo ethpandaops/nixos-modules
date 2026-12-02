@@ -281,6 +281,26 @@ permissions:
 $job
         if: SECRETS.DEPLOY_KEY != ''" && expect_out 'names a secret in jobs.build.steps.0.if'
 
+case_ "workflows-read-only: a }} inside a string literal doesn't end the expression"
+# format() escapes a brace by doubling it, and a quote doubles to escape.
+for ref in "\${{ format('{{\"content\":\"{0}\"}}', secrets.WEBHOOK) }}" \
+  "\${{ format('it''s }} {0}', secrets.WEBHOOK) }}"; do
+  expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: $ref" && expect_out 'extra.yaml: names a secret in jobs.build.steps.0.env.X: format'
+done
+
+case_ "workflows-read-only: a \${{ that never closes fails: it can't be read"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+        env:
+          X: \${{ secrets.WEBHOOK" && expect_out "extra.yaml: has a \\$\\{\\{ in jobs.build.steps.0.env.X that never closes"
+
 case_ "workflows-read-only: the word outside an expression, or a property called secrets, passes"
 expect_exit 0 read_only_with extra.yaml 'on: push
 permissions:
@@ -290,7 +310,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # A comment about secrets.CI_WEBHOOK is no reference.
-      - run: echo "this job reads no secrets. ${{ inputs.secrets }} ${{ env.SECRETS_DIR }}"' &&
+      - run: echo "this job reads no secrets. ${{ inputs.secrets }} ${{ env.SECRETS_DIR }}"
+      - run: echo "${{ format('{{x}}', inputs.a) }} keeps secrets out"' &&
   expect_out '^3 workflows, each read-only'
 
 case_ "workflows-read-only: a workflow that doesn't parse fails"
