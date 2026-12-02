@@ -11,9 +11,11 @@
 # for a "manual" environment every installed host of the environment before
 # it has it; --break-glass skips the last two and says so); each host's
 # deploy branch fast-forwards to it; and, for a host whose comin takes only
-# signed commits, the commit is signed by a key on the list the host runs
-# (its branch's current commit's allowedSignersFile, as comin checks it, so
-# a key the commit adds itself doesn't count). comin checks only the tip, so
+# signed commits, the commit is signed by a key on its branch's current
+# commit's allowedSignersFile (so a key the commit adds itself doesn't
+# count). That is the list comin checks with once the host runs that
+# commit; a host behind its branch (a rollback) runs an older one, which
+# this can't see from here, and the run says so. comin checks only the tip, so
 # it shows the commits each branch takes with it. A host whose branch has
 # the commit already is left as it is. Then, with a person's go, host-deploy
 # builds each host's system and fast-forwards its branch, one host after
@@ -91,7 +93,7 @@ read_lines pairs jq -r '.[] | "\(.host) \(.branch)"' <<<"$targets" || refuse "co
 say "each host's deploy branch"
 signers=$(mktemp)
 trap 'rm -f "$signers"' EXIT
-moving=() hosts=() problems=()
+moving=() hosts=() problems=() signed=()
 for hb in "${pairs[@]}"; do
   h=${hb% *} b=${hb#* }
   if ! git fetch -q origin "+refs/heads/$b:refs/remotes/origin/$b"; then
@@ -112,9 +114,10 @@ for hb in "${pairs[@]}"; do
   # comin checks a new tip against the allowed signers of the system it
   # runs, not the tip's own, so a key the tip adds can't approve the tip.
   # The list is the one at the branch's current commit: what comin runs once
-  # it took it. (A host that rolled back runs an older one, and checks
-  # against that.) Read from that commit's own flake, whatever nixos-modules
-  # it's locked to.
+  # it took it. A host that rolled back runs an older one and checks against
+  # that, so this check can pass a tip that host then refuses; the closing
+  # message says so, and comin stays the one that decides. Read from that
+  # commit's own flake, whatever nixos-modules it's locked to.
   running=$(git rev-parse "origin/$b")
   if ! keys=$(nix eval --json "git+file://$PWD?rev=$running#nixosConfigurations.$h.config.ethpandaops.deploy.allowedSignersFile" \
     --apply 'f: if f == null then null else builtins.readFile f'); then
@@ -137,6 +140,7 @@ for hb in "${pairs[@]}"; do
       continue
     fi
     echo "$h: ${sha:0:12} is signed by a key comin on $h takes at ${running:0:12}: $(tail -n 1 <<<"$out")"
+    signed+=("$h")
   fi
   moving+=("$hb")
   hosts+=("$h")
@@ -172,3 +176,6 @@ if [ "${#failed[@]}" -gt 0 ]; then
   exit 1
 fi
 echo "Deployed ${sha:0:12} to $environment. comin on each host takes it within a minute; fleet doctor --live shows each runs it and is healthy."
+if [ "${#signed[@]}" -gt 0 ]; then
+  echo "comin on ${signed[*]} checks the signature against the list of the system it runs. That's the list checked above, at its branch's previous commit, unless the host runs an older system (a rollback): then it may refuse ${sha:0:12}, keep what it runs and report the unsigned tip. fleet doctor --live shows which commit each host runs."
+fi

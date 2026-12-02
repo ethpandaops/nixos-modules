@@ -201,6 +201,10 @@ tip=$(git rev-parse HEAD)
 expect_exit 4 fleet-deploy staging
 expect_exit 0 env FLEET_CONFIRM="$(token)" fleet-deploy staging
 expect_out 'go given' && expect_out "Deployed ${tip:0:12} to staging"
+# The check above read the list at staging-b's branch; a host that rolled
+# back runs an older one, so the run doesn't promise what comin will do.
+expect_out "comin on staging-b checks the signature against the list of the system it runs" &&
+  expect_out "unless the host runs an older system \\(a rollback\\)"
 want="--host staging-a --sha $tip --branch deploy/staging-a
 --host staging-b --sha $tip --branch deploy/staging-b"
 [ "$(calls)" = "$want" ] || fail_case "host-deploy was called with: $(calls)"
