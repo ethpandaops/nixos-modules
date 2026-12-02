@@ -1,0 +1,8 @@
+git grep -n -e \#\ REPLACE -- \*.nix .sops.yaml
+gh api repos/ethpandaops/nixos-modules --jq .default_branch
+gh api repos/ethpandaops/nixos-modules/commits\?sha=master\&until=2026-12-01T12:00:00Z\&per_page=30 --jq .\[\]\ \|\ \"\\\(.sha\)\ \\\(.commit.committer.date\)\"
+gh api repos/ethpandaops/nixos-modules/commits/6666666666666666666666666666666666666666/check-runs\?check_name=check --jq \[.check_runs\[\]\ \|\ select\(.conclusion\ ==\ \"success\"\)\]\ \|\ length
+gh api repos/ethpandaops/nixos-modules/compare/2222222222222222222222222222222222222222...6666666666666666666666666666666666666666 --jq .commits\[\]\ \|\ \"-\ \\\(.commit.message\ \|\ split\(\"\\n\"\)\[0\]\)\"
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp> flake.lock
+git push origin HEAD:refs/heads/master
+gh workflow run check.yaml --ref master

@@ -1,0 +1,6 @@
+git grep -n -e \#\ REPLACE -- \*.nix .sops.yaml
+gh api user/1001 --jq .login
+git add keys
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp>/message
+git push origin HEAD:refs/heads/master
+gh workflow run check.yaml --ref master

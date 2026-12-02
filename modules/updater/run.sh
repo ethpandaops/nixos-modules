@@ -2,21 +2,25 @@
 # which holds no credential. It asks the pusher for a read token, fetches the
 # repository into $STATE_DIRECTORY/<task>/checkout with it, stops if the hold
 # file is on the default branch's tip, and otherwise runs the task's command
-# at that tip with updater-push on PATH, then writes what happened to
-# outcome.json beside the checkout for the unit's ExecStopPost.
+# at that tip with updater-push and updater-propose on PATH, then writes what
+# happened to outcome.json beside the checkout for the unit's ExecStopPost.
+# The command may write the run's summary to UPDATER_SUMMARY, summary.md
+# beside it, emptied at each run's start.
 #
 # The unit sets UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (0 or 1),
-# UPDATER_REMOTE, UPDATER_GIT_URL, UPDATER_DEFAULT_BRANCH and
-# UPDATER_HOLD_FILE (empty for none); CLIENT is the pusher's client.
-# Exits 0 for moved, proposed, idle, held and dry-run, 1 for refused and
-# error.
+# UPDATER_REMOTE, UPDATER_GIT_URL, UPDATER_DEFAULT_BRANCH,
+# UPDATER_PROPOSAL_PREFIX and UPDATER_HOLD_FILE (empty for none); CLIENT is
+# the pusher's client. Exits 0 for moved, proposed, idle, held and dry-run,
+# 1 for refused and error.
 dir=$STATE_DIRECTORY/$UPDATER_TASK
 checkout=$dir/checkout
 outcome=$dir/outcome.json
 answers=$dir/answers.jsonl
+summary=$dir/summary.md
 mkdir -p "$dir"
 rm -f "$outcome"
 : >"$answers"
+: >"$summary"
 
 read_sha=""
 installation_ok=false
@@ -98,13 +102,15 @@ git -C "$checkout" checkout --quiet --force --detach "$read_sha"
 git -C "$checkout" clean -ffdxq
 
 set +e
-(cd "$checkout" && UPDATER_ANSWERS=$answers "$@")
+(cd "$checkout" && UPDATER_ANSWERS=$answers UPDATER_SUMMARY=$summary "$@")
 status=$?
 set -e
 
+# A proposal's pull request opened, updated or closed (updater-propose)
+# answers ok.
 finish "$(jq -rs --argjson status "$status" '
   if any(.[]; .answer.result == "refused") then "refused"
-  elif any(.[]; .answer.result != "pushed" and .answer.result != "dry-run") or $status != 0 then "error"
+  elif any(.[]; .answer.result | IN("pushed", "dry-run", "ok") | not) or $status != 0 then "error"
   elif length == 0 then "idle"
   elif any(.[]; .answer.result == "dry-run") then "dry-run"
   elif any(.[] | .answer.updates[]?; .proposal | not) then "moved"

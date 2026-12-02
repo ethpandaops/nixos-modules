@@ -14,6 +14,9 @@
 # have come through a real kernel-patch reboot on the repo's hosts, in the
 # same change that sets ethpandaops.reboot.holdKernelSeriesChange = false.
 # Until then a person merges it and reboots.
+#
+# UPDATER_NOW (epoch seconds) is the clock the 3 weeks are measured at, so a
+# run can be replayed at its inputs.
 build="" branch=master mode=push auto_merge=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -73,7 +76,7 @@ kernels() {
 ref=$(jq -r .nodes.nixpkgs.original.ref flake.lock)
 current=$(kernel "${hosts[0]}")
 pinned=$(series "$current")
-cutoff=$(date -u -d "-$min_days days" +%Y-%m-%dT%H:%M:%SZ)
+cutoff=$(utc +%Y-%m-%dT%H:%M:%SZ "-$min_days days")
 read -r then_rev then_date < <(gh api "repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&activity_type=push&actor=nixos-channel-bot&per_page=100" \
   --jq "[.[] | select(.timestamp <= \"$cutoff\")][0] // empty | \"\(.after) \(.timestamp)\"") || true
 if [ -z "${then_rev:-}" ]; then
@@ -99,6 +102,7 @@ if [ -z "$target" ]; then
   exit 0
 fi
 old_pin=${pinned/./_} new_pin=${target_series/./_}
+pr_branch=$(proposal_branch kernel-series "$new_pin")
 
 # move: the change, in the working tree.
 declare -A before
@@ -145,10 +149,10 @@ write_message() {
   } >"$message"
 }
 
-open=$(proposal kernel-series "$branch")
-if [ -n "$open" ] && git fetch -q origin refs/heads/kernel-series &&
-  git grep -qw -e "linuxPackages_$new_pin" -e "linux_$new_pin" FETCH_HEAD -- '*.nix'; then
-  head=$(git rev-parse FETCH_HEAD)
+open=$(proposal "$pr_branch" "$branch")
+if [ -n "$open" ] && rev=$(fetched "$pr_branch") &&
+  git grep -qw -e "linuxPackages_$new_pin" -e "linux_$new_pin" "$rev" -- '*.nix'; then
+  head=$(git rev-parse "$rev")
   if [ "$auto_merge" != true ]; then
     echo "$open already moves to $target_series; a person lands it"
     exit 0
@@ -179,4 +183,4 @@ move
 write_message
 commit_as_bot "$message" -a
 cat "$message"
-propose "$mode" "$branch" "$message" kernel-series
+propose "$mode" "$branch" "$message" "$pr_branch"

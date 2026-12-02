@@ -309,7 +309,7 @@ class Pusher(unittest.TestCase):
         for line, reason in (
             (b"not json\n", "the request isn't JSON"),
             (b'{"op": "push"', "the request ended before its newline"),
-            (b'{"op": "delete-everything"}\n', "the request isn't a read-token or push"),
+            (b'{"op": "delete-everything"}\n', "the request isn't a read-token, push or propose"),
             (b'{"op": "push", "task": "bump", "updates": []}\n', "the request has no updates"),
             (b'{"op": "push", "task": "bump", "updates": [{"ref": "refs/heads/master", "new": "HEAD"}]}\n', "refs/heads/master: new isn't a full commit id"),
             (json.dumps({"op": "push", "task": "bump", "bundle": "%%%", "updates": [master]}).encode() + b"\n", "the bundle isn't base64"),
@@ -331,6 +331,223 @@ class Pusher(unittest.TestCase):
             answer = json.loads(s.makefile("rb").readline())
         self.assertEqual(answer["result"], "refused")
         self.assertIn("the bundle doesn't apply", answer["reasons"][0])
+
+    # Proposals
+
+    def propose(self, *args, task="bump", title="flake.lock: nixpkgs 1..2", body="The change.\n", issue_body=None):
+        """updater-propose in the checkout: (exit status, answer)."""
+        env = dict(
+            os.environ, UPDATER_SOCKET=self.socket_path, UPDATER_TASK=task, UPDATER_DEFAULT_BRANCH="master", UPDATER_ANSWERS=str(self.dir / "answers.jsonl")
+        )
+        if "--close" not in args and "--find" not in args:
+            (self.dir / "body.md").write_text(body)
+            args += ("--title", title, "--body-file", str(self.dir / "body.md"))
+            if issue_body is not None:
+                (self.dir / "issue.md").write_text(issue_body)
+                args += ("--issue-body-file", str(self.dir / "issue.md"))
+        proc = subprocess.run([sys.executable, CLIENT, "propose", *args], cwd=self.work, env=env, capture_output=True, text=True)
+        return proc.returncode, json.loads(proc.stdout)
+
+    def items(self):
+        return self.fake.items.get("example/fleet-a", [])
+
+    def test_propose_opens_then_updates_a_pull_request(self):
+        status, answer = self.propose("--head", "refs/heads/update/nixpkgs-0123456789ab")
+        self.assertEqual((status, answer["result"]), (0, "ok"), answer)
+        self.assertEqual(answer, {"result": "ok", "head": "refs/heads/update/nixpkgs-0123456789ab", "action": "opened", "kind": "pull request", "number": 1})
+        [pull] = self.items()
+        self.assertEqual(
+            (pull["head"], pull["base"], pull["title"], pull["body"], pull["state"]),
+            ("update/nixpkgs-0123456789ab", "master", "flake.lock: nixpkgs 1..2", "The change.\n", "open"),
+        )
+        status, answer = self.propose("--head", "refs/heads/update/nixpkgs-0123456789ab", title="flake.lock: nixpkgs 1..3", body="Newer.\n")
+        self.assertEqual((answer["action"], answer["number"]), ("edited", 1), answer)
+        self.assertEqual([(i["title"], i["body"]) for i in self.items()], [("flake.lock: nixpkgs 1..3", "Newer.\n")])
+        # A token for pull requests and issues, for this repository alone.
+        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write"})] * 2)
+        self.assertEqual(
+            [json.loads(r) for r in self.journal],
+            [
+                {
+                    "op": "propose",
+                    "repository": "a",
+                    "task": "bump",
+                    "head": "refs/heads/update/nixpkgs-0123456789ab",
+                    "action": action,
+                    "kind": "pull request",
+                    "number": 1,
+                    "result": "ok",
+                    "reasons": [],
+                }
+                for action in ("opened", "edited")
+            ],
+        )
+        recorded = [json.loads(line) for line in (self.dir / "answers.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["request"]["action"], r["answer"]["result"]) for r in recorded], [("open", "ok"), ("open", "ok")])
+        for token in self.fake.tokens:
+            self.assertNotIn(token, "".join(self.journal))
+
+    def test_propose_closes(self):
+        head = "refs/heads/update/nixpkgs-0123456789ab"
+        self.propose("--head", head)
+        status, answer = self.propose("--close", "--head", head, "--comment", "Superseded by update/nixpkgs-fedcba987654.")
+        self.assertEqual((status, answer["action"], answer["kind"], answer["number"]), (0, "closed", "pull request", 1), answer)
+        self.assertEqual(self.items()[0]["state"], "closed")
+        self.assertEqual(self.fake.comments[("example/fleet-a", 1)], ["Superseded by update/nixpkgs-fedcba987654."])
+        # Nothing open: nothing to do, and no failure.
+        status, answer = self.propose("--close", "--head", head, "--comment", "Again.")
+        self.assertEqual((status, answer["result"], answer["action"]), (0, "ok", "none"), answer)
+
+    def test_propose_finds_the_open_pull_request_and_changes_nothing(self):
+        """find answers with the branch's open pull request, and with none
+        before one is opened and once a person closed it, leaving the
+        branch; with a token that only reads them."""
+        head = "refs/heads/update/nixpkgs-0123456789ab"
+        status, answer = self.propose("--find", "--head", head)
+        self.assertEqual((status, answer), (0, {"result": "ok", "head": head, "action": "none"}))
+        self.propose("--head", head)
+        status, answer = self.propose("--find", "--head", head)
+        self.assertEqual((status, answer), (0, {"result": "ok", "head": head, "action": "found", "kind": "pull request", "number": 1}))
+        self.items()[0]["state"] = "closed"
+        status, answer = self.propose("--find", "--head", head)
+        self.assertEqual((status, answer["action"]), (0, "none"), answer)
+        self.assertEqual([(i["state"], i["title"]) for i in self.items()], [("closed", "flake.lock: nixpkgs 1..2")])
+        # Only the open is among what the run did, so updater-run tells it
+        # from a run that only looked.
+        recorded = [json.loads(line) for line in (self.dir / "answers.jsonl").read_text().splitlines()]
+        self.assertEqual([r["request"]["action"] for r in recorded], ["open"])
+        read, write = {"pull_requests": "read", "issues": "read"}, {"pull_requests": "write", "issues": "write"}
+        self.assertEqual([p for _, p in self.token_requests()], [read, write, read, read])
+        self.assertEqual([json.loads(r)["action"] for r in self.journal], ["none", "opened", "found", "none"])
+
+    def test_propose_finds_an_issue_where_pull_requests_cant_be_read(self):
+        self.fake.granted = {"issues": "write"}
+        head = "refs/heads/update/nixpkgs-0123456789ab"
+        self.propose("--head", head, issue_body="The change.\n")
+        status, answer = self.propose("--find", "--head", head)
+        self.assertEqual((status, answer["action"], answer["kind"], answer["number"]), (0, "found", "issue", 1), answer)
+        self.assertEqual([p for _, p in self.token_requests()][-2:], [{"pull_requests": "read", "issues": "read"}, {"issues": "read"}])
+
+    def test_propose_find_looks_with_the_apply_off(self):
+        """Finding changes nothing, so a dry run's answer is GitHub's."""
+        head = "refs/heads/update/x"
+        self.propose("--head", head)
+        self.config["repositories"]["a"]["apply"] = False
+        status, answer = self.propose("--find", "--head", head)
+        self.assertEqual((status, answer["result"], answer["action"]), (0, "ok", "found"), answer)
+
+    def test_propose_find_takes_no_text(self):
+        env = dict(os.environ, UPDATER_SOCKET=self.socket_path, UPDATER_TASK="bump", UPDATER_DEFAULT_BRANCH="master")
+        for extra in (["--close"], ["--comment", "x"], ["--title", "t"]):
+            proc = subprocess.run(
+                [sys.executable, CLIENT, "propose", "--find", "--head", "refs/heads/update/x", *extra], cwd=self.work, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(proc.returncode, 2, (extra, proc.stderr))
+        self.assertEqual(self.journal, [])
+
+    def test_propose_with_an_issue_where_pull_requests_cant_be_opened(self):
+        """An installation without pull requests: a token for issues alone,
+        and an issue with lib.sh's marker, updated and then closed."""
+        self.fake.granted = {"issues": "write"}
+        head = "refs/heads/update/nixpkgs-0123456789ab"
+        status, answer = self.propose("--head", head, issue_body="The change, and how to land it.\n")
+        self.assertEqual((status, answer["action"], answer["kind"]), (0, "opened", "issue"), answer)
+        [issue] = self.items()
+        self.assertEqual(issue["body"], "<!-- proposal: update/nixpkgs-0123456789ab -> master -->\nThe change, and how to land it.\n")
+        self.assertEqual([p for _, p in self.token_requests()], [{"pull_requests": "write", "issues": "write"}, {"issues": "write"}])
+        # lib.sh's own text starts with the marker already: not twice.
+        body = "<!-- proposal: update/nixpkgs-0123456789ab -> master -->\nNewer.\n"
+        status, answer = self.propose("--head", head, issue_body=body)
+        self.assertEqual((answer["action"], answer["number"]), ("edited", 1), answer)
+        self.assertEqual(self.items()[0]["body"], body)
+        status, answer = self.propose("--close", "--head", head, "--comment", "Landed.")
+        self.assertEqual((answer["action"], answer["kind"]), ("closed", "issue"), answer)
+        self.assertEqual(self.items()[0]["state"], "closed")
+
+    def test_propose_with_an_issue_when_github_refuses_the_pull_request(self):
+        self.fake.no_new_pulls = True
+        status, answer = self.propose("--head", "refs/heads/update/x")
+        self.assertEqual((status, answer["action"], answer["kind"]), (0, "opened", "issue"), answer)
+        self.assertEqual(self.items()[0]["body"], "<!-- proposal: update/x -> master -->\nThe change.\n")
+
+    def test_propose_leaves_a_persons_issue_alone(self):
+        """An issue a person opened that quotes the marker isn't the bot's."""
+        self.fake.granted = {"issues": "write"}
+        mark = "<!-- proposal: update/x -> master -->"
+        self.fake.items["example/fleet-a"] = [{"number": 1, "state": "open", "title": "hm", "body": mark, "user": {"login": "someone", "type": "User"}}]
+        status, answer = self.propose("--head", "refs/heads/update/x")
+        self.assertEqual((answer["action"], answer["number"]), ("opened", 2), answer)
+        self.assertEqual(self.items()[0]["body"], mark)
+
+    def test_propose_refused_and_counted(self):
+        good = {
+            "op": "propose",
+            "task": "bump",
+            "action": "open",
+            "head": "refs/heads/update/x",
+            "base": "master",
+            "title": "t",
+            "body": "b",
+            "issue_body": "b",
+        }
+        for change, reason in (
+            ({"head": "refs/heads/master"}, "refs/heads/master isn't one of the task's proposals (refs/heads/update/*)"),
+            ({"head": "refs/heads/update/../x"}, "'refs/heads/update/../x' isn't a valid branch ref"),
+            ({"head": "update/x"}, "'update/x' isn't a valid branch ref"),
+            ({"base": "release"}, "a proposal's base is the default branch, master, not 'release'"),
+            ({"title": "two\nlines"}, "a proposal's title is one line of 1 to 256 characters"),
+            ({"body": None}, "a proposal's body is text of up to 65536 characters"),
+            ({"labels": ["x"]}, "a proposal to open takes no labels"),
+            ({"action": "merge"}, "a proposal's action is open, close or find"),
+            ({"action": "close"}, "a proposal to close takes no body, issue_body, title"),
+            ({"action": "find"}, "a proposal to find takes no body, issue_body, title"),
+            (
+                {"action": "find", "title": None, "body": None, "issue_body": None, "head": "refs/heads/master"},
+                "refs/heads/master isn't one of the task's proposals (refs/heads/update/*)",
+            ),
+            ({"task": "other"}, "refs/heads/update/x isn't one of the task's proposals (it has none)"),
+        ):
+            request = {**good, **change}
+            if change.get("task") == "other":
+                self.unit = "updater-a-other.service"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.connect(self.socket_path)
+                s.sendall(json.dumps({k: v for k, v in request.items() if v is not None}).encode() + b"\n")
+                answer = json.loads(s.makefile("rb").readline())
+            self.unit = UNIT
+            self.assertEqual(answer["result"], "refused", change)
+            self.assertIn(reason, answer["reasons"], change)
+        self.assertEqual(self.refusals(), {"a": {"bump": 11, "other": 1}})
+        records = [json.loads(r) for r in self.journal]
+        self.assertEqual({(r["op"], r["result"]) for r in records}, {("propose", "refused")})
+        self.assertEqual(self.token_requests(), [])
+        self.assertEqual(self.items(), [])
+
+    def test_propose_from_another_tasks_unit_is_refused(self):
+        status, answer = self.propose("--head", "refs/heads/update/x", task="other")
+        self.assertEqual((status, answer["result"]), (1, "refused"), answer)
+        self.assertIn("a proposal for other comes from updater-a-other.service, not from updater-a-bump.service", answer["reasons"])
+        self.assertEqual(self.refusals(), {"a": {"other": 1}})
+        status, answer = self.propose("--head", "refs/heads/update/x", task="nope")
+        self.assertEqual(answer["reasons"], ["a has no task 'nope'"])
+        self.assertEqual(self.refusals(), {"a": {"other": 1, "": 1}})
+        self.assertEqual(self.token_requests(), [])
+
+    def test_propose_dry_run(self):
+        self.config["repositories"]["a"]["apply"] = False
+        status, answer = self.propose("--head", "refs/heads/update/x")
+        self.assertEqual((status, answer), (0, {"result": "dry-run", "action": "open", "head": "refs/heads/update/x"}))
+        status, answer = self.propose("--close", "--head", "refs/heads/update/x", "--comment", "Superseded.")
+        self.assertEqual((status, answer["result"]), (0, "dry-run"))
+        self.assertEqual((self.token_requests(), self.items()), ([], []))
+        self.assertEqual([json.loads(r)["result"] for r in self.journal], ["dry-run", "dry-run"])
+
+    def test_propose_when_github_fails(self):
+        self.fake.fail_with = 500
+        status, answer = self.propose("--head", "refs/heads/update/x")
+        self.assertEqual((status, answer["result"]), (1, "error"), answer)
+        self.assertIn("HTTP 500", answer["reasons"][0])
+        self.assertEqual(json.loads(self.journal[-1])["result"], "error")
 
     def test_peer_credentials(self):
         a, b = socket.socketpair()

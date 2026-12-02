@@ -1,0 +1,10 @@
+gh api repos/NixOS/nixpkgs/git/ref/tags/26.11 --jq \"\\\(.object.type\)\ \\\(.object.sha\)\"
+gh api repos/NixOS/nixpkgs/git/tags/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .tagger.date
+gh pr list --head nixos-release --base master --state open --json number --jq .\[0\].number\ //\ empty
+gh api repos/example/fleet-a/issues\?state=open\&creator=github-actions%5Bbot%5D\&per_page=100 --jq \[.\[\]\ \|\ select\(.pull_request\ ==\ null\ and\ \(.body\ //\ \"\"\ \|\ contains\(\"\<\!--\ proposal:\ nixos-release\ -\>\ master\ --\>\"\)\)\)\]\[0\].number\ //\ empty
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp> flake.nix flake.lock
+git push --force origin HEAD:refs/heads/nixos-release
+gh workflow run check.yaml --ref nixos-release
+gh pr list --head nixos-release --base master --state open --json number --jq .\[0\].number\ //\ empty
+gh api repos/example/fleet-a/issues\?state=open\&creator=github-actions%5Bbot%5D\&per_page=100 --jq \[.\[\]\ \|\ select\(.pull_request\ ==\ null\ and\ \(.body\ //\ \"\"\ \|\ contains\(\"\<\!--\ proposal:\ nixos-release\ -\>\ master\ --\>\"\)\)\)\]\[0\].number\ //\ empty
+gh pr create --base master --head nixos-release --title flake:\ NixOS\ 26.05\ -\>\ 26.11 --body-file <tmp>

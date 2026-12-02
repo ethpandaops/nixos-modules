@@ -13,10 +13,28 @@ the pusher's answer and exits 0 when it pushed or would have (dry-run), 1
 when it refused or failed. Each answer is also appended to $UPDATER_ANSWERS,
 from which updater-run tells a task that pushed from one that didn't.
 
+  updater-propose --head R --title T --body-file F [--issue-body-file F]
+                  [--base B] [--task T]
+  updater-propose --close --head R --comment C [--base B] [--task T]
+  updater-propose --find --head R [--base B] [--task T]
+
+asks the pusher to open the pull request that proposes R (a branch under
+the task's proposal prefix) into B (by default $UPDATER_DEFAULT_BRANCH,
+the only base it takes), or update the open one, or where pull requests
+can't be opened the issue that proposes it (its text from
+--issue-body-file, by default the body); or with --close, to close R's
+open pull request or issue with the comment; or with --find, to say which
+pull request or issue is open for R, if any (action "found" with its kind
+and number, or "none"), changing nothing, with the apply off too. It
+prints the answer and exits 0 when it was done or would have been
+(dry-run), 1 when it was refused or failed; the answer goes to
+$UPDATER_ANSWERS too, but for --find's, which changes nothing.
+
   client.py read-token
 
-prints the pusher's answer to a read-token request, for updater-run; the
-token in it is for the run's own fetch, kept out of argv and files.
+prints the pusher's answer to a read-token request, for updater-run and,
+as updater-read-token, a task's own reads; the token in it is kept out of
+argv and files.
 """
 
 from __future__ import annotations
@@ -128,11 +146,62 @@ def push(argv: list[str]) -> int:
     print(json.dumps(answer))
     # A push that failed before the pusher answered counts too: the task
     # asked for one.
-    record = os.environ.get("UPDATER_ANSWERS")
-    if record:
-        with open(record, "a") as f:
-            f.write(json.dumps({"request": update, "answer": answer}) + "\n")
+    record(update, answer)
     return 0 if answer["result"] in ("pushed", "dry-run") else 1
+
+
+def record(request: dict, answer: dict) -> None:
+    """Append the answer to $UPDATER_ANSWERS, from which updater-run tells
+    what a run did."""
+    path = os.environ.get("UPDATER_ANSWERS")
+    if path:
+        with open(path, "a") as f:
+            f.write(json.dumps({"request": request, "answer": answer}) + "\n")
+
+
+def propose(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="updater-propose", description="Ask the updater's pusher to open, update or close a proposal's pull request.")
+    ap.add_argument("--task", default=os.environ.get("UPDATER_TASK"), help="default: $UPDATER_TASK")
+    ap.add_argument("--head", required=True, help="the proposal's branch, refs/heads/<proposal prefix>...")
+    ap.add_argument("--base", default=os.environ.get("UPDATER_DEFAULT_BRANCH"), help="default: $UPDATER_DEFAULT_BRANCH")
+    ap.add_argument("--title", help="the pull request's or issue's title")
+    ap.add_argument("--body-file", help="the pull request's body")
+    ap.add_argument("--issue-body-file", help="the issue's body, where pull requests can't be opened; default: the body")
+    ap.add_argument("--close", action="store_true", help="close the open pull request or issue instead")
+    ap.add_argument("--comment", help="for --close: why")
+    ap.add_argument("--find", action="store_true", help="say which pull request or issue is open for it, if any, and change nothing")
+    args = ap.parse_args(argv)
+    if not args.task:
+        ap.error("--task is needed outside a task's run")
+    if not args.base:
+        ap.error("--base is needed outside a task's run")
+    if args.find:
+        if args.close or args.comment or args.title or args.body_file or args.issue_body_file:
+            ap.error("--find takes no --close, comment, title or body")
+        request = {"op": "propose", "task": args.task, "action": "find", "head": args.head, "base": args.base}
+    elif args.close:
+        if not args.comment or args.title or args.body_file or args.issue_body_file:
+            ap.error("--close takes a --comment, and no title or body")
+        request = {"op": "propose", "task": args.task, "action": "close", "head": args.head, "base": args.base, "comment": args.comment}
+    else:
+        if not args.title or not args.body_file or args.comment:
+            ap.error("give --title and --body-file, or --close and --comment")
+        request = {"op": "propose", "task": args.task, "action": "open", "head": args.head, "base": args.base, "title": args.title}
+    try:
+        if request["action"] == "open":
+            with open(args.body_file, encoding="utf-8") as f:
+                request["body"] = f.read()
+            with open(args.issue_body_file or args.body_file, encoding="utf-8") as f:
+                request["issue_body"] = f.read()
+        answer = ask(request)
+    except (OSError, RuntimeError, ValueError) as e:
+        answer = {"result": "error", "reasons": [f"updater-propose: {e}"]}
+    print(json.dumps(answer))
+    # A find changes nothing, so it isn't among what the run did: a run that
+    # only looked is idle, not proposed.
+    if request["action"] != "find":
+        record({"op": "propose", "action": request["action"], "head": args.head}, answer)
+    return 0 if answer["result"] in ("ok", "dry-run") else 1
 
 
 def main() -> int:
@@ -145,6 +214,8 @@ def main() -> int:
         return 0 if answer["result"] == "ok" else 1
     if sys.argv[1:2] == ["push"]:
         return push(sys.argv[2:])
+    if sys.argv[1:2] == ["propose"]:
+        return propose(sys.argv[2:])
     print(__doc__, file=sys.stderr)
     return 2
 

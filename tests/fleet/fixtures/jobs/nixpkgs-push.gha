@@ -1,0 +1,5 @@
+git grep -n -e \#\ REPLACE -- \*.nix .sops.yaml
+gh api repos/NixOS/nixpkgs/activity\?ref=refs/heads/nixos-26.11\&activity_type=push\&per_page=30 --jq \[.\[\]\ \|\ select\(.actor.login\ ==\ \"nixos-channel-bot\"\ and\ .timestamp\ \<=\ \"2026-11-30T12:00:00Z\"\)\]\[0\].after\ //\ empty
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp> flake.lock
+git push origin HEAD:refs/heads/master
+gh workflow run check.yaml --ref master

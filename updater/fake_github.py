@@ -5,8 +5,11 @@ verifies against the App's public key, is unexpired, and names the App, and
 mints a token for exactly the repositories and permissions asked. With a git
 root it also serves git's smart HTTP for the bare repositories there
 (<root>/<owner>/<name>.git), and takes only such a token: one for that
-repository, with contents write for a push. Every request it answers is a
-JSON line in the log, without tokens.
+repository, with contents write for a push. It keeps pull requests and
+issues in memory (list, open, edit, close, comment, under
+/repos/<owner>/<name>/), for a token with pull_requests or issues: read to
+list, write to change. Every request it answers is a JSON line in the log,
+without tokens.
 
   fake_github.py --port P --public-key PEM --app-id N --installation-id N [--git-root DIR] [--log FILE]
 """
@@ -24,6 +27,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+
+LEVELS = {"read": 1, "write": 2, "admin": 3}
 
 
 def b64url_decode(part: str) -> bytes:
@@ -74,6 +80,17 @@ class Fake:
         self.fail_with: int | None = None
         # Or answer with more than was asked.
         self.widen: dict | None = None
+        # Or grant only these permissions, refusing a token that asks for
+        # others with GitHub's 422.
+        self.granted: dict | None = None
+        # Or refuse to open pull requests (403), as for an App whose
+        # installation lacks them.
+        self.no_new_pulls = False
+        # Pull requests and issues by repository ("owner/name"), sharing
+        # their numbers as GitHub's do; a pull request has "head" and "base".
+        self.items: dict[str, list[dict]] = {}
+        self.comments: dict[tuple[str, int], list[str]] = {}
+        self.bot = {"login": "example-updater[bot]", "type": "Bot"}
 
     def record(self, **entry) -> None:
         with self.lock:
@@ -95,6 +112,8 @@ class Fake:
         repos, permissions = body.get("repositories"), body.get("permissions")
         if not isinstance(repos, list) or not isinstance(permissions, dict):
             return 422, {"message": "repositories and permissions, please"}
+        if self.granted is not None and any(LEVELS.get(v, 9) > LEVELS.get(self.granted.get(k), 0) for k, v in permissions.items()):
+            return 422, {"message": "The permissions requested are not granted to this installation."}
         token = "ghs_" + secrets.token_hex(16)
         full = [f"{self.owner}/{r}" for r in repos]
         self.tokens[token] = {"repositories": full, "permissions": permissions, "expires": time.time() + 3600}
@@ -120,6 +139,71 @@ class Fake:
         if grant["permissions"].get("contents") not in need:
             return 403
         return None
+
+    def api_access(self, repository: str, authorization: str, permission: tuple[str, ...], write: bool) -> int | None:
+        """None if the bearer token may read (or write) the repository with
+        one of the permissions, or the HTTP status refusing it."""
+        grant = self.tokens.get(authorization.removeprefix("Bearer ")) if authorization.startswith("Bearer ") else None
+        if not grant or grant["expires"] < time.time():
+            return 401
+        if repository not in grant["repositories"]:
+            return 404
+        need = ("write",) if write else ("read", "write")
+        if not any(grant["permissions"].get(p) in need for p in permission):
+            return 403
+        return None
+
+    def rest(self, method: str, repository: str, path: str, query: dict, body: dict) -> tuple[int, object]:
+        """The pull request and issue endpoints under /repos/<repository>."""
+        items = self.items.setdefault(repository, [])
+        pulls = [i for i in items if "head" in i]
+
+        def view(item: dict) -> dict:
+            out = {**item, "html_url": f"https://github.example.org/{repository}/{'pull' if 'head' in item else 'issues'}/{item['number']}"}
+            if "head" in item:
+                out["head"], out["base"] = {"ref": item["head"], "label": f"{self.owner}:{item['head']}"}, {"ref": item["base"]}
+            return out
+
+        def new(**fields) -> dict:
+            item = {"number": len(items) + 1, "state": "open", "user": self.bot, **fields}
+            items.append(item)
+            return item
+
+        def find(kind: list, number: str) -> dict | None:
+            return next((i for i in kind if str(i["number"]) == number), None)
+
+        if path == "pulls" and method == "GET":
+            head = query.get("head", "")
+            found = [p for p in pulls if p["state"] == query.get("state", "open") and f"{self.owner}:{p['head']}" == head and p["base"] == query.get("base")]
+            return 200, [view(p) for p in found]
+        if path == "pulls" and method == "POST":
+            if self.no_new_pulls:
+                return 403, {"message": "Resource not accessible by integration"}
+            if any(p["state"] == "open" and p["head"] == body.get("head") for p in pulls):
+                return 422, {"message": "A pull request already exists"}
+            return 201, view(new(title=body["title"], body=body.get("body", ""), head=body["head"], base=body["base"]))
+        if path == "issues" and method == "GET":
+            # GitHub lists pull requests among issues, marked.
+            page, size = int(query.get("page", 1)), int(query.get("per_page", 30))
+            found = [i for i in items if i["state"] == query.get("state", "open")]
+            listed = [{**view(i), "pull_request": {}} if "head" in i else view(i) for i in found]
+            return 200, listed[(page - 1) * size : page * size]
+        if path == "issues" and method == "POST":
+            return 201, view(new(title=body["title"], body=body.get("body", "")))
+        m = re.fullmatch(r"(pulls|issues)/(\d+)", path)
+        if m and method == "PATCH":
+            item = find(pulls if m.group(1) == "pulls" else items, m.group(2))
+            if item is None:
+                return 404, {"message": "Not Found"}
+            item.update({k: v for k, v in body.items() if k in ("title", "body", "state")})
+            return 200, view(item)
+        m = re.fullmatch(r"issues/(\d+)/comments", path)
+        if m and method == "POST":
+            if find(items, m.group(1)) is None:
+                return 404, {"message": "Not Found"}
+            self.comments.setdefault((repository, int(m.group(1))), []).append(body["body"])
+            return 201, {"body": body["body"]}
+        return 404, {"message": "Not Found"}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -166,10 +250,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 permissions=data.get("permissions"),
             )
             return self.reply(status, answer)
+        if self.path.startswith("/repos/"):
+            return self.api()
         self.git()
 
     def do_GET(self):
+        if self.path.startswith("/repos/"):
+            return self.api()
         self.git()
+
+    def do_PATCH(self):
+        self.api()
+
+    def api(self):
+        """/repos/<owner>/<name>/{pulls,issues}...: a pull request endpoint
+        needs pull_requests, an issue endpoint issues, and a comment
+        either, as on GitHub."""
+        path, _, query = self.path.partition("?")
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)/((pulls|issues)(/\d+(/comments)?)?)", path)
+        if not m:
+            return self.reply(404, {"message": "Not Found"})
+        repository, rest = m.group(1), m.group(2)
+        permission = ("issues", "pull_requests") if m.group(5) else ("pull_requests",) if m.group(3) == "pulls" else ("issues",)
+        try:
+            body = json.loads(self.body() or b"{}") if self.command != "GET" else {}
+        except ValueError:
+            return self.reply(400, {"message": "Problems parsing JSON"})
+        refused = self.fake.api_access(repository, self.headers.get("Authorization", ""), permission, self.command != "GET")
+        if refused:
+            status, answer = refused, {"message": "Resource not accessible by integration" if refused == 403 else "Bad credentials"}
+        else:
+            with self.fake.lock:
+                status, answer = self.fake.rest(self.command, repository, rest, dict(urllib.parse.parse_qsl(query)), body)
+        self.fake.record(op=f"{self.command} {rest}", repository=repository, status=status)
+        self.reply(status, answer)
 
     def git(self):
         path, _, query = self.path.partition("?")
