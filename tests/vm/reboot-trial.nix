@@ -61,7 +61,7 @@ let
   deadline = if scenario == "hangs" then 120 else 240;
 
   # /boot on its own md RAID1, as Hetzner's installimage lays it out (1.2,
-  # ext3) or as utility's migration rebuilds it (1.0).
+  # ext3) or as an in-place migration rebuilds it (1.0).
   mdBootLayout =
     let
       metadata = if scenario == "md12" then "1.2" else "1.0";

@@ -505,6 +505,21 @@ stub ssh 'case "$*" in *"ssh-keygen -y"*) [ -e "$STUB/host-down" ] && exit 255; 
 echo "$key root@blue-1" >"$STUB/host-pub"
 doctor() { env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/doctor-inventory.json" FLEET_SSH_USER=admin fleet-doctor "$@"; }
 
+case_ "doctor: an origin URL that names fleet.nix's repository passes, in each form git writes"
+for url in git@github.com:example/nixos-blue.git https://github.com/example/nixos-blue.git \
+  https://github.com/example/nixos-blue ssh://git@github.com/example/nixos-blue.git git@github.com:Example/nixos-blue.git; do
+  git remote set-url origin "$url"
+  expect_exit nonzero doctor --only repo && expect_out '^PASS +origin' && expect_out 'origin is example/nixos-blue$'
+done
+
+case_ "doctor: an origin URL that names another repository fails"
+for url in git@github.com:example/nixos-blue-old.git https://github.com/other/nixos-blue.git \
+  https://gitlab.com/example/nixos-blue.git git@github.com:example/nixos-blue.git.bak; do
+  git remote set-url origin "$url"
+  expect_exit nonzero doctor --only repo && expect_out '^FAIL +blue +origin' && expect_out "origin is $url, fleet.nix says example/nixos-blue"
+done
+git remote set-url origin "$WORK/origin.git"
+
 case_ "doctor: a deploy key that's a file on the host isn't passed in the github section without comparing it"
 echo "[{\"title\": \"comin blue-1\", \"read_only\": true, \"key\": \"$key\"}]" >"$STUB/keys.json"
 expect_exit nonzero doctor --only github && expect_no_out 'deploy-key-blue-1'

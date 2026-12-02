@@ -1,8 +1,9 @@
 # comin fetches the deploy branch over SSH with the deploy key, through its
 # own git client (go-git), which picks the SSH user differently from OpenSSH.
 # The repo here is no flake, so comin stops after the fetch, which is where
-# it checks the tip's signature against the allowed signers: a tip no listed
-# key signed is reported by the lag check, as a metric and a notice.
+# it checks the tip's signature against the allowed signers and GPG keys: a
+# tip no listed key signed is reported by the lag check, as a metric and a
+# notice.
 { self, pkgs, ... }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -14,6 +15,42 @@ let
   allowedSigners = pkgs.writeText "allowed_signers" ''
     signer namespaces="git" ${signerKey}
   '';
+  # GPG keys made at build time, without a passphrase and dated in the past,
+  # so no VM's clock is before them. The host lists other's and signer's, in
+  # one armored block, signer's second; unlisted's it doesn't.
+  gpgKeys =
+    pkgs.runCommand "comin-ssh-gpg-keys"
+      {
+        nativeBuildInputs = [ pkgs.gnupg ];
+        params =
+          pkgs.lib.concatMapStrings
+            (name: ''
+              %no-protection
+              Key-Type: eddsa
+              Key-Curve: ed25519
+              Key-Usage: sign
+              Name-Real: ${name}
+              Name-Email: ${name}@example.org
+              Expire-Date: 0
+              Creation-Date: 20200101T000000
+              %commit
+            '')
+            [
+              "other"
+              "signer"
+              "unlisted"
+            ];
+        passAsFile = [ "params" ];
+      }
+      ''
+        export GNUPGHOME=$PWD/gnupg
+        mkdir -m 700 "$GNUPGHOME"
+        gpg --batch --gen-key "$paramsPath"
+        mkdir $out
+        gpg --armor --export other@example.org signer@example.org >$out/listed.asc
+        gpg --armor --export-secret-keys signer@example.org unlisted@example.org >$out/secret.asc
+        gpgconf --kill all
+      '';
 in
 {
   name = "comin-ssh";
@@ -26,7 +63,10 @@ in
         openssh.authorizedKeys.keys = [ keys.snakeOilPublicKey ];
       };
       services.openssh.enable = true;
-      environment.systemPackages = [ pkgs.git ];
+      environment.systemPackages = [
+        pkgs.git
+        pkgs.gnupg
+      ];
     };
     machine = {
       imports = [
@@ -43,6 +83,7 @@ in
         pollInterval = 5;
         healthCheck.enable = false;
         allowedSignersFile = allowedSigners;
+        gpgPublicKeyFiles = [ "${gpgKeys}/listed.asc" ];
       };
     };
   };
@@ -120,8 +161,15 @@ in
         " | select((.fetch_error_msg // \"\") != \"\")'"
     )
 
-    def commit(signed, message):
-        sign = "-c gpg.format=ssh -c user.signingkey=/tmp/signer commit -S" if signed else "commit"
+    ssh_signed = "-c gpg.format=ssh -c user.signingkey=/tmp/signer commit -S"
+
+    def gpg_signed(key):
+        return f"-c user.signingkey={key}@example.org commit -S"
+
+    # Push a commit made with `sign` (by default SSH-signed when `signed`,
+    # else unsigned), and wait for comin to select it, signed as `signed` says.
+    def commit(signed, message, sign=None):
+        sign = sign or (ssh_signed if signed else "commit")
         gitserver.succeed(
             "git clone -q /srv/config.git /tmp/push",
             f"git -C /tmp/push -c user.name=t -c user.email=t@example.org {sign} -q --allow-empty -m '{message}'",
@@ -136,6 +184,7 @@ in
     # Root pushes to the git user's repository.
     gitserver.succeed(
         "install -m 600 ${keys.snakeOilEd25519PrivateKey} /tmp/signer",
+        "gpg --batch --import ${gpgKeys}/secret.asc",
         "git config --global --add safe.directory /srv/config.git",
     )
 
@@ -223,5 +272,20 @@ in
         assert "nixhost_deploy_signature_check_ok 0" in prom, prom
         assert "nixhost_deploy_tip_unsigned" not in prom, prom
         machine.succeed("systemctl start comin.service")
+
+    with subtest("a GPG key the host doesn't list signs nothing; one it lists clears the tip"):
+        unlisted = commit(False, "signed by an unlisted GPG key", gpg_signed("unlisted"))
+        prom = lag()
+        assert "nixhost_deploy_tip_unsigned 1" in prom, prom
+        assert notices() == 4, notices()
+        machine.succeed(f"journalctl -t nixhost-notify -o cat --no-pager | grep -q 'deploy is at {unlisted[:12]}'")
+        # The second key of the host's file.
+        commit(True, "signed by a listed GPG key", gpg_signed("signer"))
+        machine.succeed(
+            "comin status --json | jq -e '.fetcher.git_repository_status.selected_commit_signed_by == \"signer <signer@example.org>\"'"
+        )
+        prom = lag()
+        assert "nixhost_deploy_tip_unsigned 0" in prom, prom
+        machine.fail("test -e /var/lib/nixhost-deploy/unsigned-tip")
   '';
 }
