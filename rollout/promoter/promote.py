@@ -161,18 +161,31 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
     return cache[sha]
 
 
-def unsigned(repo: Repo, signers: str | None, commits: list[str]) -> list[str]:
-    """Commits not signed by an allowed key. A fleet whose hosts set no
-    allowedSignersFile deploys any commit on its branch, write access being
-    its trust line, so nothing counts as unsigned there."""
-    if not commits or not signers:
+def unsigned(repo: Repo, plan: dict, commits: list[str]) -> list[str]:
+    """Commits not signed by an allowed key: one in the hosts' allowed
+    signers (SSH) or GPG public key files. Of a GPG key file only its first
+    armored block counts, all comin reads. A fleet whose hosts set neither
+    deploys any commit on its branch, write access being its trust line, so
+    nothing counts as unsigned there."""
+    ssh, gpg = plan.get("allowedSigners"), plan.get("gpgPublicKeys") or []
+    if not commits or not (ssh or gpg):
         return []
-    with tempfile.NamedTemporaryFile("w", suffix=".allowed_signers", delete=False) as f:
-        f.write(signers)
-    try:
-        return [c for c in commits if not repo.ok("-c", f"gpg.ssh.allowedSignersFile={f.name}", "verify-commit", c)]
-    finally:
-        os.unlink(f.name)
+    with tempfile.TemporaryDirectory() as tmp:
+        signers = Path(tmp, "allowed_signers")
+        signers.write_text(ssh or "")
+        home = Path(tmp, "gnupg")
+        home.mkdir(mode=0o700)
+        env = {**os.environ, "GNUPGHOME": str(home)}
+        end = "-----END PGP PUBLIC KEY BLOCK-----"
+        try:
+            # A file gpg finds no key in adds none, as it does for comin.
+            for key in gpg:
+                subprocess.run(["gpg", "--batch", "--quiet", "--import"], input=key.split(end, 1)[0] + end, text=True, env=env, capture_output=True)
+            verify = ["git", "-C", repo.path, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit"]
+            return [c for c in commits if subprocess.run([*verify, c], env=env, capture_output=True).returncode != 0]
+        finally:
+            if gpg:
+                subprocess.run(["gpgconf", "--kill", "all"], env=env, capture_output=True)
 
 
 def trailers(repo: Repo, commit: str) -> dict[str, list[str]]:
@@ -207,7 +220,7 @@ def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str
     if not start or not repo.ancestor(start, end):
         return ""
     commits = repo.commits(start, end)
-    if not commits or unsigned(repo, plan.get("allowedSigners"), commits):
+    if not commits or unsigned(repo, plan, commits):
         return ""
     kinds = set()
     for c in commits:
@@ -512,8 +525,8 @@ class Promoter:
             return f"{target[:12]} isn't a fast-forward of {branch[:12]}"
         if not check_passed(self.repo_name, self.plan["checkWorkflow"], target, self.checks):
             return f"check didn't pass on {target[:12]}"
-        bad = unsigned(self.repo, self.plan.get("allowedSigners"), self.repo.commits(branch, target))
-        if bad:  # only when the fleet's hosts set allowedSignersFile
+        bad = unsigned(self.repo, self.plan, self.repo.commits(branch, target))
+        if bad:  # only when the fleet's hosts set allowedSignersFile or gpgPublicKeyFiles
             return f"not signed by an allowed key: {', '.join(c[:12] for c in bad[:5])}"
         return ""
 
@@ -594,8 +607,8 @@ class Promoter:
     def step(self) -> int:
         if self.args.action != "run":
             return self.manual()
-        if not self.plan.get("allowedSigners"):
-            print(f"{self.env}: the hosts set no allowedSignersFile, so commits aren't checked for signatures")
+        if not (self.plan.get("allowedSigners") or self.plan.get("gpgPublicKeys")):
+            print(f"{self.env}: the hosts set no allowedSignersFile or gpgPublicKeyFiles, so commits aren't checked for signatures")
         target = self.choose_target()
         if not target:
             print(f"{self.env}: nothing to roll")

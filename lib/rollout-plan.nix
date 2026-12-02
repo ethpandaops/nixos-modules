@@ -111,11 +111,16 @@ let
       deployBranch = c.ethpandaops.deploy.branch;
       readinessMinutes = (lib.foldl' lib.max 0 (map (check: check.timeout) readiness) + 59) / 60;
       trialMinutes = if trial.enable then (trial.deadline + 59) / 60 else 0;
+      # The keys comin accepts a commit signed by: its SSH allowed signers and
+      # each GPG key file's text.
       signers =
         let
           f = c.ethpandaops.deploy.allowedSignersFile;
         in
-        if f == null then null else builtins.readFile f;
+        {
+          ssh = if f == null then null else builtins.readFile f;
+          gpg = map builtins.readFile c.ethpandaops.deploy.gpgPublicKeyFiles;
+        };
     }
   ) hosts;
 
@@ -241,6 +246,16 @@ let
   ];
 
   signers = lib.unique (lib.mapAttrsToList (_: h: h.signers) info);
+  # The promoter checks every commit it moves a host to against these.
+  signer = lib.head (
+    signers
+    ++ [
+      {
+        ssh = null;
+        gpg = [ ];
+      }
+    ]
+  );
   fleets = lib.unique (lib.mapAttrsToList (_: h: h.fleet) info);
 
   waves = lib.genAttrs environments wavesFor;
@@ -370,7 +385,7 @@ assert lib.assertMsg (lib.all (
 ) classNames) "rolloutPlan: canaryExtra and promote need minutes for every class";
 assert lib.assertMsg (
   builtins.length signers <= 1
-) "rolloutPlan: every host must deploy with the same allowedSignersFile";
+) "rolloutPlan: every host must deploy with the same allowedSignersFile and gpgPublicKeyFiles";
 assert lib.assertMsg (builtins.length fleets <= 1) "rolloutPlan: every host must be in one fleet";
 assert lib.assertMsg (lib.isList alarms && lib.all (k: lib.elem k alarmKinds) alarms)
   "rolloutPlan: alarms is a list of the kinds of alarm to gate on, each one of ${toString alarmKinds}";
@@ -406,5 +421,6 @@ assert lib.assertMsg (lib.isList alarms && lib.all (k: lib.elem k alarmKinds) al
   budgets = budgets';
   kured = kured';
   windows = windows';
-  allowedSigners = lib.head (signers ++ [ null ]);
+  allowedSigners = signer.ssh;
+  gpgPublicKeys = signer.gpg;
 }

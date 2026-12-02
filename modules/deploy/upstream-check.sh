@@ -46,11 +46,11 @@ if [ -n "$upstream" ] && [ -n "$source_head" ]; then
   fi
 fi
 
-# A tip comin won't deploy for its signature. With allowedSignersFile set,
-# comin skips a commit no listed key signed and keeps running what it has,
-# saying so only in its own journal at info level. So read comin's own
-# verdict (comin status) and say it where people look: a metric, and a
-# notice to the admins once per tip, again each day it stays.
+# A tip comin won't deploy for its signature. With allowedSignersFile or
+# gpgPublicKeyFiles set, comin skips a commit no listed key signed and keeps
+# running what it has, saying so only in its own journal at info level. So
+# read comin's own verdict (comin status) and say it where people look: a
+# metric, and a notice to the admins once per tip, again each day it stays.
 signed=$(setting .signed)
 signature_ok=""
 unsigned=""

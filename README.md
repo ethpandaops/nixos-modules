@@ -178,10 +178,14 @@ outlives a job and no signing key for a binary cache the hosts trust: the
 first lets one job reach the next, the second reaches the hosts.
 
 The runners decide who can take over a job; what a job can do is its
-token's. With `ethpandaops.deploy.allowedSignersFile` (the hosts deploy only
-commits signed by a listed key, which no runner holds) and `mode: pr`, a job
-that pushes the deploy branch still deploys nothing a person didn't sign.
-Without it, write access, the runners' included, is root on the hosts.
+token's. With `ethpandaops.deploy.allowedSignersFile` (SSH keys) or
+`gpgPublicKeyFiles` (GPG keys) the hosts deploy only commits signed by a
+listed key, which no runner holds, and with `mode: pr`, a job that pushes
+the deploy branch still deploys nothing a person didn't sign. Without
+either, write access, the runners' included, is root on the hosts; and so
+it is with GitHub's own GPG key (`https://github.com/web-flow.gpg`) listed,
+which signs what GitHub commits for anyone with write access: its merge
+button's commits, and those a job's token makes through its API.
 
 ## Staged rollouts
 
@@ -201,13 +205,14 @@ applies the commit, and kured drains and reboots.
   ([lib/rollout-plan.nix](lib/rollout-plan.nix) lists every setting: change
   classes, soaks, promotion windows, kured's timings, the alarms gate).
 - **When a host moves:** the target is on the source branch and its check
-  passed; when the hosts set `allowedSignersFile`, every commit up to it is
-  signed by a listed key (without it, write access is the trust line). The
-  host's readiness checks pass, no PodDisruptionBudget blocks its drain, its
-  workloads are ready, nothing in the cluster is worse than when the roll
-  started, and, with `alarms`, the host's own recent report lists none of
-  the alarms of the kinds listed (below). The host tells the promoter about
-  itself on its Node; nothing outside the cluster is asked.
+  passed; when the hosts set `allowedSignersFile` or `gpgPublicKeyFiles`,
+  every commit up to it is signed by a listed key (without either, write
+  access is the trust line). The host's readiness checks pass, no
+  PodDisruptionBudget blocks its drain, its workloads are ready, nothing in
+  the cluster is worse than when the roll started, and, with `alarms`, the
+  host's own recent report lists none of the alarms of the kinds listed
+  (below). The host tells the promoter about itself on its Node; nothing
+  outside the cluster is asked.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot

@@ -401,6 +401,7 @@ in
           deploy = {
             branch = "deploy/${name}";
             allowedSignersFile = null;
+            gpgPublicKeyFiles = [ ];
           };
           checks = { };
           inherit fingerprint;
@@ -477,6 +478,31 @@ in
             k3sVersion = lib.mkIf true "1.35.10+k3s1";
           })
         )) minor;
+      # The hosts' GPG key files reach the promoter as text, and every host
+      # must list the same.
+      gpgKeysOf =
+        files:
+        builtins.tryEval
+          (self.lib.rolloutPlan {
+            hosts = lib.mapAttrs (
+              name: f: lib.recursiveUpdate (standIn [ ] name) { config.ethpandaops.deploy.gpgPublicKeyFiles = f; }
+            ) files;
+            environments = [ "production" ];
+            groups = [ "small" ];
+          }).gpgPublicKeys;
+      gpgKey = builtins.toFile "key.asc" "a key\n";
+      gpgChecked =
+        gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ gpgKey ];
+        } == {
+          success = true;
+          value = [ "a key\n" ];
+        }
+        && !(gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ ];
+        }).success;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -532,7 +558,8 @@ in
         && refused true
         && refused [ "smart:sda" ]
         && !refused [ "failed-unit" ]
-        && classesChecked;
+        && classesChecked
+        && gpgChecked;
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg classesChecked
@@ -550,7 +577,7 @@ in
   node-alarms = import ./node-alarms.nix { inherit pkgs; };
 
   # The promoter's tests: its decisions, and promote.py against a real git
-  # remote with SSH-signed commits and fake nix, kubectl and gh.
+  # remote with SSH- and GPG-signed commits and fake nix, kubectl and gh.
   promoter =
     pkgs.runCommand "promoter"
       {
@@ -559,6 +586,7 @@ in
           ruff
           git
           openssh
+          gnupg
         ];
         PLAN_JSON = self.checks.x86_64-linux.rollout-plan;
       }
