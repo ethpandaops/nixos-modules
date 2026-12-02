@@ -96,12 +96,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 signers=$tmp/allowed_signers gnupg=$tmp/gnupg
 # The keys a host's comin takes: its allowedSignersFile read (null for none)
-# and each of its gpgPublicKeyFiles read. A host on a nixos-modules older
-# than gpgPublicKeyFiles has none of those.
-lists='d: {
-  ssh = if d.allowedSignersFile == null then null else builtins.readFile d.allowedSignersFile;
-  gpg = map builtins.readFile (d.gpgPublicKeyFiles or [ ]);
-}'
+# and each of its gpgPublicKeyFiles read (deploy-keys.nix, which
+# tests/default.nix evaluates against the real options). A host on a
+# nixos-modules older than gpgPublicKeyFiles has none of those.
+lists='@deployKeys@'
 moving=() hosts=() problems=() signed=()
 for hb in "${pairs[@]}"; do
   h=${hb% *} b=${hb#* }
@@ -218,7 +216,9 @@ if [ "${#failed[@]}" -gt 0 ]; then
   echo "FAILED: ${failed[*]}: host-deploy stopped before moving their branches (its output above says why)" >&2
   exit 1
 fi
-echo "Deployed ${sha:0:12} to $environment. comin on each host takes it within a minute; fleet doctor --live shows each runs it and is healthy."
-if [ "${#signed[@]}" -gt 0 ]; then
+if [ "${#signed[@]}" = 0 ]; then
+  echo "Deployed ${sha:0:12} to $environment. comin on each host takes it within a minute; fleet doctor --live shows each runs it and is healthy."
+else
+  echo "Deployed ${sha:0:12} to $environment: each host's deploy branch has it. comin on each takes it within a minute if it accepts the tip's signature; fleet doctor --live shows which commit each host runs and whether it's healthy."
   echo "comin on ${signed[*]} checks the signature against the keys listed by the system it runs (its allowedSignersFile and gpgPublicKeyFiles). Those are the lists checked above, at its branch's previous commit, unless the host runs an older system (a rollback): then it may refuse ${sha:0:12}, keep what it runs and report the unsigned tip. fleet doctor --live shows which commit each host runs."
 fi

@@ -266,7 +266,10 @@ expect_exit 4 fleet-deploy staging
 expect_exit 0 env FLEET_CONFIRM="$(token)" fleet-deploy staging
 expect_out 'go given' && expect_out "Deployed ${tip:0:12} to staging"
 # The check above read the lists at staging-b's branch; a host that rolled
-# back runs older ones, so the run doesn't promise what comin will do.
+# back runs older ones, so the run doesn't promise what comin will do, not
+# even in its first line.
+expect_no_out 'comin on each host takes it within a minute' &&
+  expect_out "comin on each takes it within a minute if it accepts the tip's signature"
 expect_out "comin on staging-b checks the signature against the keys listed by the system it runs \(its allowedSignersFile and gpgPublicKeyFiles\)" &&
   expect_out "unless the host runs an older system \\(a rollback\\)"
 want="--host staging-a --sha $tip --branch deploy/staging-a

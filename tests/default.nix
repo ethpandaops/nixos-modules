@@ -313,6 +313,46 @@ in
         "touch $out"
     );
 
+  # fleet deploy's expression for the keys a host's comin takes
+  # (fleet/deploy-keys.nix), applied to ethpandaops.deploy as a host
+  # evaluates it. It takes a missing option as none, for hosts locked to an
+  # older nixos-modules, so one that names an option the module doesn't
+  # declare reads no keys and only this shows it. Evaluated, not built.
+  deploy-keys =
+    let
+      keysOf =
+        deploy:
+        import ../fleet/deploy-keys.nix
+          (server.extendModules { modules = [ { ethpandaops.deploy = deploy; } ]; })
+          .config.ethpandaops.deploy;
+      signers = builtins.toFile "allowed_signers" "alice@example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n";
+      gpg = builtins.toFile "alice.asc" "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
+      none = keysOf { };
+      both = keysOf {
+        allowedSignersFile = signers;
+        gpgPublicKeyFiles = [ gpg ];
+      };
+      show = v: lib.escapeShellArg (builtins.toJSON v);
+    in
+    pkgs.runCommand "deploy-keys" { } (
+      if
+        none != {
+          ssh = null;
+          gpg = [ ];
+        }
+      then
+        "echo 'with no keys set it read '${show none}; exit 1"
+      else if
+        both != {
+          ssh = builtins.readFile signers;
+          gpg = [ (builtins.readFile gpg) ];
+        }
+      then
+        "echo 'with allowedSignersFile and gpgPublicKeyFiles set it read '${show both}; exit 1"
+      else
+        "touch $out"
+    );
+
   # lib.rolloutPlan over a small fleet made from the example server: the
   # order it promises (canaries cheapest group first, groups in order with
   # their lead host first, `last` groups at the end), and the JSON the

@@ -15,10 +15,12 @@ export PATH="$BIN:$PATH"
 # Each command as fleet/default.nix packages it (lib.sh, gate.sh, the
 # command) and each CI script as ci/default.nix does (ci/lib.sh, the
 # script), run by this bash: a build sandbox has no /usr/bin/env.
+deploy_keys=$(cat "$ROOT/fleet/deploy-keys.nix")
 for f in "$ROOT"/fleet/*.sh; do
   name=$(basename "$f" .sh)
   case "$name" in lib | gate | fleet) continue ;; esac
-  { echo "#!$BASH"; cat "$ROOT/fleet/lib.sh" "$ROOT/fleet/gate.sh" "$f"; } >"$BIN/fleet-$name"
+  text=$(cat "$f")
+  { echo "#!$BASH"; cat "$ROOT/fleet/lib.sh" "$ROOT/fleet/gate.sh"; echo "${text//@deployKeys@/"$deploy_keys"}"; } >"$BIN/fleet-$name"
   chmod +x "$BIN/fleet-$name"
 done
 for name in fleet-plan fleet-deploy-plan workflows-read-only; do

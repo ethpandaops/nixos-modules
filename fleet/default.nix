@@ -32,9 +32,18 @@ let
     name:
     builtins.readFile ./lib.sh
     + builtins.readFile ./gate.sh
-    + builtins.replaceStrings [ "@nixpkgsRef@" ] [ nixpkgsRef ] (
+    + builtins.replaceStrings [ "@nixpkgsRef@" "@deployKeys@" ] [ nixpkgsRef deployKeys ] (
       builtins.readFile (./. + "/${name}.sh")
     );
+
+  # deploy.sh's expression for the keys a host's comin takes, between single
+  # quotes there.
+  deployKeys =
+    let
+      expr = builtins.readFile ./deploy-keys.nix;
+    in
+    assert lib.assertMsg (!lib.hasInfix "'" expr) "fleet/deploy-keys.nix can't hold a single quote";
+    expr;
 
   command =
     name: runtimeInputs:
