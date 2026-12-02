@@ -288,6 +288,8 @@ in
         out = metrics("updater-b-tick")
         assert value(out, 'updater_outcome{repository="b",task="tick",outcome="dry-run"}') == 1, out
         assert value(out, 'updater_apply{repository="b",task="tick"}') == 0, out
+        # Its timer fires every minute.
+        assert value(out, 'updater_interval_seconds{repository="b",task="tick"}') == 60, out
 
     with subtest("a task pushes through the pusher"):
         before = tip("fleet-a")
@@ -305,6 +307,8 @@ in
         assert value(out, 'updater_installation_ok{repository="a",task="bump"}') == 1, out
         assert value(out, 'updater_apply{repository="a",task="bump"}') == 1, out
         assert value(out, 'updater_last_success_timestamp_seconds{repository="a",task="bump"}') > 0, out
+        # Its schedule fires once, so there's no interval to wait on.
+        assert "updater_interval_seconds" not in out, out
 
     with subtest("a deploy branch moves to a system built through the daemon"):
         o = run("a", "deploy")
