@@ -537,8 +537,12 @@ class Promote(Fleet):
         code, out = self.run_env("staging")
         self.assertEqual(code, 0, out)
         self.assertNotIn("::error::", out)
-        self.assertIn("no host of this environment runs NixOS yet", out)
+        self.assertIn("none of staging's hosts is installed yet", out)
         self.assertEqual(self.remote_ref("deploy/s1"), "")
+        # Quiet: no roll begun, no target saved for hosts that will be
+        # installed at a newer commit than any target chosen now.
+        self.assertNotIn("Rolling", out)
+        self.assertEqual(self.state("staging"), {})
 
     def test_an_installed_host_without_its_deploy_branch_fails_the_run(self):
         # lib.mkFleet's fleet install pushes the branch first, so an installed
