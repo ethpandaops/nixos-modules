@@ -131,6 +131,42 @@ facter_report() {
   fi
 }
 
+# What `fleet placeholders --strict` holds an installed host to, before it
+# is installed: no REPLACE marker in its own files, its environment's
+# outside hosts/, or fleet.nix. A placeholder MAC or gateway installs a box
+# that never comes back on the network.
+no_placeholders() {
+  local env files all rc=0 found
+  env=$(field "$host" .env) || return 2
+  # Which files is decided here, not with exclude pathspecs: git ls-files
+  # 2.55 can list nothing under a .../production/hosts/<host> directory
+  # given ':!*/secrets.yaml'. secrets.yaml placeholders are the secrets check's.
+  mine() {
+    {
+      grep -e "^$dir/" -e '^fleet.nix' <<<"$1"
+      grep "^clusters/$env/" <<<"$1" | grep -v "^clusters/$env/hosts/"
+    } | grep -v -E '^[^:]*/secrets\.yaml(:|$)' | sort -u
+  }
+  files=$(git ls-files -- fleet.nix "clusters/$env") || return 2
+  files=$(mine "$files")
+  [ -n "$files" ] || {
+    echo "git lists none of fleet.nix, $dir or clusters/$env"
+    return 2
+  }
+  all=$(git grep -n -I -e 'REPLACE' -- fleet.nix "clusters/$env") || rc=$?
+  [ "$rc" -le 1 ] || {
+    echo "git grep failed (status $rc)"
+    return 2
+  }
+  found=$(mine "$all")
+  if [ -n "$found" ]; then
+    echo "$found"
+    echo "fix: fill each from the host (its default.nix says where from), then merge that first"
+    return 1
+  fi
+  echo "none in $(grep -c . <<<"$files") files: fleet.nix, $dir and clusters/$env outside hosts/"
+}
+
 host_key() {
   local age
   [ -f "$key" ] || {
@@ -258,6 +294,7 @@ check host "$cfg may be installed" not_installed
 check evaluates "$cfg's system evaluates" evaluates
 check target "$target answers over SSH" target_answers
 if [ "$facter" = 0 ]; then
+  check placeholders "no REPLACE marker is left in what configures $cfg" no_placeholders
   check facter "the hardware report the configuration reads is committed" facter_report
   check host-key "the host key in install-files/ is the one its secrets are encrypted to" host_key
   check secrets "every secret $cfg reads is encrypted to it" secrets_ready

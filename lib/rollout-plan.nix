@@ -26,7 +26,9 @@
 # the revision-free system is the same, otherwise the most disruptive class
 # whose `fields` differ (or whose `series` fields differ in major.minor). A
 # class can name groups that go `first` and fields it must not be mixed with
-# (`alone`). Soaks are minutes: per canary (and, with group canaries, per
+# (`alone`). Every field a class names must be a key of every host's
+# fingerprint, or evaluation stops: a key a fleet adds (a k3s version, say)
+# comes from a module of its own. Soaks are minutes: per canary (and, with group canaries, per
 # group's first host, then one bake at the group's end), the extra for a later
 # environment's first canary, and the promote soak before the next
 # environment may take a commit.
@@ -245,6 +247,87 @@ let
   inWaves = lib.concatMap (env: lib.concatMap (w: w.hosts) waves.${env}) environments;
 
   missing = lib.concatMap (env: lib.filter (c: !(soakFor.${env} ? ${c})) classNames) environments;
+
+  # A class fires only on keys of the hosts' fingerprints
+  # (ethpandaops.fingerprint): the promoter reads a key one side lacks as
+  # unknown, not changed. So a misspelt class attribute, a class after the
+  # first that compares nothing, and a field some host's fingerprint lacks
+  # (misspelt, or one a fleet's module was meant to add) each make a class
+  # that never fires for those hosts, without a word. Each one stops
+  # evaluation instead.
+  classAttrs = [
+    "name"
+    "fields"
+    "series"
+    "first"
+    "alone"
+  ];
+  hostNames = byName hosts;
+  fingerprintKeys = lib.mapAttrs (
+    _: host: lib.attrNames (host.config.ethpandaops.fingerprint or { })
+  ) hosts;
+  # The fingerprint is a lazyAttrsOf, so listing its keys doesn't evaluate
+  # them (toplevel is a second evaluation of the system). It also lists a
+  # key whose only definition is a mkIf that's false, and reading that key
+  # throws, as the promoter's evaluation of the whole fingerprint then
+  # would. So every key a fleet adds has to read. The ones
+  # modules/fingerprint.nix defines are unconditional, and reading them
+  # would cost a derivation each (the whole system, for toplevel), so they
+  # aren't read here.
+  ownKeys = [
+    "toplevel"
+    "kernel"
+    "kernelVersion"
+    "initrd"
+    "systemd"
+    "kernelParams"
+    "kernelModules"
+    "nixosRelease"
+    "inhibitors"
+  ];
+  unreadable = lib.concatLists (
+    lib.mapAttrsToList (
+      name: host:
+      let
+        fp = host.config.ethpandaops.fingerprint or { };
+      in
+      map (k: "${name}'s ethpandaops.fingerprint.${k}") (
+        lib.filter (k: !(builtins.tryEval (builtins.deepSeq fp.${k} true)).success) (
+          lib.subtractLists ownKeys (lib.attrNames fp)
+        )
+      )
+    ) hosts
+  );
+  classProblems = lib.concatLists (
+    lib.imap0 (
+      i: c:
+      let
+        label = c.name or "number ${toString (i + 1)}";
+        compared = (c.fields or [ ]) ++ (c.series or [ ]);
+        lacking = f: lib.filter (h: !(lib.elem f fingerprintKeys.${h})) hostNames;
+        some =
+          hs: lib.concatStringsSep ", " (lib.take 5 hs) + lib.optionalString (builtins.length hs > 5) ", ...";
+      in
+      map (
+        a: "class ${label} has an attribute ${a}; a class has ${lib.concatStringsSep ", " classAttrs}"
+      ) (lib.subtractLists classAttrs (lib.attrNames c))
+      ++ lib.optional (
+        i > 0 && compared == [ ]
+      ) "class ${label} compares nothing (no fields or series), so it never fires"
+      ++ lib.concatMap (
+        f:
+        let
+          l = lacking f;
+        in
+        lib.optional (l != [ ]) (
+          if builtins.length l == builtins.length hostNames then
+            "class ${label} names ${f}, which no host's ethpandaops.fingerprint has"
+          else
+            "class ${label} names ${f}, which the fingerprints of ${toString (builtins.length l)} of ${toString (builtins.length hostNames)} hosts lack: ${some l}"
+        )
+      ) (lib.unique (compared ++ (c.alone or [ ])))
+    ) classes
+  );
   windows' = lib.mapAttrs (_: w: {
     days =
       w.days or [
@@ -261,6 +344,16 @@ let
 in
 assert lib.assertMsg (lib.all (h: h.node != null) (lib.attrValues info))
   "rolloutPlan: every host must set ethpandaops.kubernetes.nodeName; the promoter reads each host's state from its Node";
+assert lib.assertMsg (unreadable == [ ]) (
+  "rolloutPlan: these fingerprint keys are listed but have no value (a definition under a mkIf that's false?), and the promoter can't read a fingerprint with one:\n  - "
+  + lib.concatStringsSep "\n  - " unreadable
+  + "\ndefine each key on every host, unconditionally"
+);
+assert lib.assertMsg (classProblems == [ ]) (
+  "rolloutPlan: these classes would never fire:\n  - "
+  + lib.concatStringsSep "\n  - " classProblems
+  + "\nadd each key to every host's ethpandaops.fingerprint (a fleet's own module can), or drop it from the class"
+);
 assert lib.assertMsg (lib.elem "reboot" classNames)
   "rolloutPlan: `classes` must have a reboot class; the drain gate and the promotion window start there";
 assert lib.assertMsg (lib.all (w: lib.elem w.fromClass classNames) (
