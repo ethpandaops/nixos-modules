@@ -196,6 +196,7 @@ cat >"$repo/clusters/staging/hosts/blue-007/default.nix" <<'NIX'
 {
   ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f";
   ethpandaops.network.ipv6.address = "2001:db8:42:7::2/64";
+  ethpandaops.network.ipv6.secondary = "2001:db8::2/64";
   ethpandaops.raid1Disks.disks = [
     "/dev/disk/by-id/nvme-EXVENDOR_EXMODEL0420-00A00_XSN0TEST4242_1"
     "/dev/disk/by-id/nvme-eui.0123456789abcdef"
@@ -246,6 +247,13 @@ expect_exit 0 leak "over IPv6 through $hz6a and $hz6b" && expect_out '^clean'
 next4=$(printf "%s.%s.%s.%s" 185 12 64 3) longer4=$(printf "%s.%s.%s.%s" 185 12 64 10)
 expect_exit 1 leak "seen from $next4" && expect_out ":$next4"
 expect_exit 1 leak "seen from $longer4" && expect_out ":$longer4"
+
+case_ "leak-check: a host's IPv6 /64 blocks however it's spelled, and only that /64"
+# The host's 2001:db8::2/64 is 2001:db8:0:0::/64, not 2001:db8::/32.
+expect_exit 1 leak "it answers on 2001:db8::1" && expect_out ':2001:db8::1'
+expect_exit 1 leak "or on 2001:0DB8:0000:0000:0000:0000:0000:0009" && expect_out ':2001:0DB8:0000'
+expect_exit 1 leak "the host's net, 2001:db8:42:7::/64" && expect_out ':2001:db8:42:7::/64'
+expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1 and ::1 are other networks" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
 # A public address, put together so this file holds none.
