@@ -178,9 +178,12 @@ def unsigned(repo: Repo, plan: dict, commits: list[str]) -> list[str]:
         env = {**os.environ, "GNUPGHOME": str(home)}
         end = "-----END PGP PUBLIC KEY BLOCK-----"
         try:
-            # A file gpg finds no key in adds none, as it does for comin.
-            for key in gpg:
-                subprocess.run(["gpg", "--batch", "--quiet", "--import"], input=key.split(end, 1)[0] + end, text=True, env=env, capture_output=True)
+            # comin doesn't start on a file it reads no key from, so a file
+            # gpg doesn't import stops the run, before anything moves.
+            for i, key in enumerate(gpg, 1):
+                imported = subprocess.run(["gpg", "--batch", "--quiet", "--import"], input=key.split(end, 1)[0] + end, text=True, env=env, capture_output=True)
+                if imported.returncode != 0:
+                    raise RuntimeError(f"the hosts' GPG key file {i} of {len(gpg)} doesn't import: {imported.stderr.strip()[-500:]}")
             verify = ["git", "-C", repo.path, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit"]
             return [c for c in commits if subprocess.run([*verify, c], env=env, capture_output=True).returncode != 0]
         finally:

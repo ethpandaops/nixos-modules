@@ -343,6 +343,14 @@ class Promote(Fleet):
         self.assertEqual(code, 1)
         self.assertIn(f"not signed by an allowed key: {c2[:12]}", out)
 
+    def test_a_gpg_key_file_that_doesnt_import_stops_the_run_before_anything_moves(self):
+        keys = self.gpg_keys()
+        self.plan["gpgPublicKeys"] = [keys["signer"], "not a key\n"]
+        self.write("plan.json", self.plan)
+        with self.assertRaisesRegex(RuntimeError, "the hosts' GPG key file 2 of 2 doesn't import"):
+            self.gpg_signed("signer")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
     def test_with_only_gpg_keys_an_ssh_signed_commit_halts(self):
         keys = self.gpg_keys()
         self.plan["allowedSigners"] = None
