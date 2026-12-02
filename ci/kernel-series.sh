@@ -79,11 +79,22 @@ pinned=$(series "$current")
 cutoff=$(utc +%Y-%m-%dT%H:%M:%SZ "-$min_days days")
 read -r then_rev then_date < <(gh api "repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&activity_type=push&actor=nixos-channel-bot&per_page=100" \
   --jq "[.[] | select(.timestamp <= \"$cutoff\")][0] // empty | \"\(.after) \(.timestamp)\"") || true
-if [ -z "${then_rev:-}" ]; then
-  echo "::error::no $ref release $min_days days old among the channel's last 100"
+# On an HTTP error gh prints the error body, whose first word isn't a commit.
+if ! [[ ${then_rev:-} =~ ^[0-9a-f]{40}$ ]]; then
+  echo "::error::no $ref release $min_days days old among the channel's last 100, or GitHub didn't answer"
   exit 1
 fi
-mapfile -t then_series < <(kernels "github:NixOS/nixpkgs/$then_rev" | cut -d. -f1-2)
+# A kernel list that can't be read is no list: read through `< <(...)` it
+# was an empty one, "nothing to move to", which closed an open proposal.
+if ! then_kernels=$(kernels "github:NixOS/nixpkgs/$then_rev") || [ -z "$then_kernels" ]; then
+  echo "::error::couldn't list the kernels of $ref at ${then_rev:0:12}"
+  exit 1
+fi
+if ! now_kernels=$(kernels nixpkgs) || [ -z "$now_kernels" ]; then
+  echo "::error::couldn't list the kernels of the locked nixpkgs"
+  exit 1
+fi
+mapfile -t then_series < <(cut -d. -f1-2 <<<"$then_kernels")
 
 # The newest series past the pinned one that qualifies.
 target="" target_series=""
@@ -95,7 +106,7 @@ while read -r version; do
   printf '%s\n' "${then_series[@]}" | grep -qxF "$s" || continue
   target=$version target_series=$s
   break
-done < <(kernels nixpkgs | sort -V -r)
+done < <(sort -V -r <<<"$now_kernels")
 echo "pinned: $current; channel release $min_days days old: ${then_rev:0:12} ($then_date); target: ${target:-none}"
 if [ -z "$target" ]; then
   close_proposal kernel-series "$branch" "Nothing to move to: no series newer than $pinned is at x.y.$min_patch in $ref and was in it $min_days days ago."
