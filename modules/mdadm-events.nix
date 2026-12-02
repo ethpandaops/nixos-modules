@@ -1,5 +1,6 @@
 # mdadm's monitor events to the admins through nixhost-notify, for any host
-# with md arrays (raid1-disks imports it). mdadm runs PROGRAM with
+# with md arrays (raid1-disks imports it); it turns on boot.swraid, which
+# runs the monitor. mdadm runs PROGRAM with
 # <event> <md device> [<component device>] for every event; only the ones
 # that need someone are sent:
 #
@@ -67,6 +68,10 @@ in
     # runs PROGRAM in the initrd. mdadm uses the first PROGRAM line, so this
     # one goes first.
     environment.systemPackages = [ mdadmEvent ];
-    boot.swraid.mdadmConf = lib.mkBefore "PROGRAM /run/current-system/sw/bin/nixhost-mdadm-event";
+    boot.swraid = {
+      # Without it NixOS has no mdadm, mdadm.conf or monitor, and nothing is sent.
+      enable = lib.mkDefault true;
+      mdadmConf = lib.mkBefore "PROGRAM /run/current-system/sw/bin/nixhost-mdadm-event";
+    };
   };
 }
