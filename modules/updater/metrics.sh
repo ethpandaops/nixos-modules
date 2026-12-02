@@ -1,10 +1,12 @@
-# updater-metrics <repository> <task> <apply 0|1> <outcome.json>: a task
-# unit's ExecStopPost, with full privileges, writing updater-<repository>-<task>.prom
-# from the run's outcome. The outcome is the decider's own report, read as
+# updater-metrics <repository> <task> <apply 0|1> <outcome.json> <schedule>:
+# a task unit's ExecStopPost, with full privileges, writing
+# updater-<repository>-<task>.prom from the run's outcome, and how often the
+# task's timer fires (its OnCalendar schedule), so an alert can tell a task
+# that stopped running without a list of what to expect. The outcome is the decider's own report, read as
 # untrusted: an outcome that isn't one of the known ones, or a "success" from
 # a run systemd saw fail, is an error, and only booleans become values. The
 # labels come from the configuration, never from the file.
-repository=$1 task=$2 apply=$3 file=$4
+repository=$1 task=$2 apply=$3 file=$4 schedule=$5
 name=updater-$repository-$task
 now=$(date +%s)
 labels="repository=\"$repository\",task=\"$task\""
@@ -33,6 +35,17 @@ else
   last_success=${last_success:-0}
 fi
 
+# The gap between the schedule's next two firings: 300 for every 5 minutes,
+# 86400 for daily. None for a schedule that fires once, which nothing waits
+# on.
+interval=""
+if elapses=$(TZ=UTC systemd-analyze calendar --iterations=2 "$schedule" 2>/dev/null); then
+  mapfile -t at < <(awk -F': ' '/^ *(Next elapse|Iteration #2):/ { print $2 }' <<<"$elapses")
+  if [ "${#at[@]}" = 2 ] && a=$(date -d "${at[0]#* }" +%s) && b=$(date -d "${at[1]#* }" +%s) && [ "$b" -gt "$a" ]; then
+    interval=$((b - a))
+  fi
+fi
+
 {
   echo "# HELP updater_last_run_timestamp_seconds When the task last finished a run."
   echo "# TYPE updater_last_run_timestamp_seconds gauge"
@@ -54,4 +67,9 @@ fi
   echo "# HELP updater_installation_ok Whether the GitHub App installation gave the last run a token."
   echo "# TYPE updater_installation_ok gauge"
   echo "updater_installation_ok{$labels} $installation_ok"
+  if [ -n "$interval" ]; then
+    echo "# HELP updater_interval_seconds How often the task's timer fires: the gap between its schedule's next two firings."
+    echo "# TYPE updater_interval_seconds gauge"
+    echo "updater_interval_seconds{$labels} $interval"
+  fi
 } | write_metrics "$name"
