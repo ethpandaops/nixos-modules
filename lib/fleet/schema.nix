@@ -235,7 +235,7 @@ in
               };
             };
         };
-        description = "Which scheduled workflows act. One that doesn't still runs its plan job, which says why.";
+        description = "Which scheduled workflows act. A daily job that doesn't still runs its plan job, which says why; promote, off, has no schedule at all, and runs only when a person dispatches it.";
       };
       kernelSeriesAutoMerge = mkOption {
         type = types.bool;

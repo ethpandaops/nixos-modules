@@ -17,8 +17,14 @@
 }:
 {
   options.ethpandaops.fingerprint = lib.mkOption {
-    type = lib.types.attrsOf lib.types.unspecified;
-    description = "Store paths and values a rollout compares between two commits to classify a change. Fleets may add keys.";
+    # Lazy: listing the keys (lib.rolloutPlan checks every class's) mustn't
+    # evaluate toplevel, a second evaluation of the whole system. A lazy
+    # attribute set keeps a key whose only definition is a mkIf that's
+    # false, unreadable, so a fleet defines its keys unconditionally;
+    # lib.rolloutPlan refuses one that doesn't read. Its ownKeys lists the
+    # keys defined below.
+    type = lib.types.lazyAttrsOf lib.types.unspecified;
+    description = "Store paths and values a rollout compares between two commits to classify a change. Fleets may add keys, each defined unconditionally on every host.";
   };
 
   config.ethpandaops.fingerprint = {

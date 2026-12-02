@@ -520,7 +520,7 @@ def updater_dry_run() -> bool:
 def notify(username: str, embed: dict, apply: bool) -> None:
     """Print, and with --apply post to the webhook too (webhook()): a
     Discord embed under the username, as nixhost-notify posts, with mentions
-    that never ping. main refuses an --apply run without the URL, or with a
+    that never ping. main refuses a run with --apply and no webhook, and a
     URL of another form, before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
     if apply and updater_dry_run():
@@ -941,7 +941,7 @@ class Promoter:
         # not be migrated yet; when none of those has its branch either,
         # it's the wrong remote or a token that can't read them. A host that
         # isn't installed yet has none, and a fleet's scheduled run covers
-        # its environments whose hosts all wait to be.
+        # its environments whose hosts all wait to be: those roll nothing.
         hosts = self.plan["hosts"]
         lost = [h for h in self.hosts if hosts[h].get("installed") is True and not refs[h]]
         if lost:
@@ -950,6 +950,12 @@ class Promoter:
                 f"{', '.join(hosts[h]['deployBranch'] for h in lost)}: check the remote, and that the token can read them"
             )
         installed = [h for h in self.hosts if hosts[h].get("installed") is not False]
+        if self.hosts and not installed:
+            # Nothing to roll, and no target to choose: one chosen now would be
+            # older than the commit `fleet install` puts on each host's
+            # branch, and halt the first real roll as no fast-forward of it.
+            print(f"{self.env}: none of {self.env}'s hosts is installed yet, so nothing rolls")
+            return 0
         if installed and not any(refs[h] for h in installed):
             branches = ", ".join(hosts[h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
             return self.fail(
@@ -1278,8 +1284,8 @@ def webhook_refused(apply: bool) -> bool:
         return True
     if apply and not url:
         print(
-            "::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook) or ROLLOUT_DISCORD_WEBHOOK_FILE: a run that moves hosts or halts a "
-            "roll without it would tell nobody. Nothing ran.",
+            "::error::No discord-webhook (the fleet's CI_WEBHOOK, or ROLLOUT_DISCORD_WEBHOOK_FILE): a run that moves hosts posts what it "
+            "does, and this one's notices would reach nobody. Nothing ran.",
             file=sys.stderr,
         )
         return True
