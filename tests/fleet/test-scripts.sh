@@ -232,6 +232,19 @@ x-grant: &grant
 permissions: *grant
 $job" && expect_out 'extra.yaml: permissions.contents is write'
 
+case_ "workflows-read-only: a YAML merge key fails, written inline (which yq reads as empty) or from an anchor"
+expect_exit 1 read_only_with extra.yaml "on: push
+permissions:
+  contents: read
+$job
+    permissions: {<<: &grant {contents: write}}" && expect_out 'extra.yaml: uses a YAML merge key'
+expect_exit 1 read_only_with extra.yaml "on: push
+x-read: &read
+  contents: read
+permissions:
+  <<: *read
+$job" && expect_out 'extra.yaml: uses a YAML merge key'
+
 case_ "workflows-read-only: each way of naming a secret fails"
 for ref in '${{ secrets.CI_WEBHOOK }}' "\${{ secrets['CI_WEBHOOK'] }}" '${{ toJSON(secrets) }}' '${{ secrets }}' '${{secrets}}' \
   '${{ Secrets.CI_WEBHOOK }}' '${{ SECRETS }}' "\${{ format('{0}', secrets.CI_WEBHOOK) }}"; do

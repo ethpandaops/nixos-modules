@@ -9,8 +9,10 @@
 # then, which may be write), when a permissions value anywhere is write-all
 # or grants write (or anything other than read or none) to a scope, or when
 # it reads a secret: the secrets context in any expression, however it's
-# spaced or cased, or a secrets key (below). No workflow at all fails too:
-# there'd be nothing checked. On a pass it says how many it read.
+# spaced or cased, or a secrets key (below), or when it uses a YAML merge
+# key (<<), which yq reads differently from the spec and GitHub may read
+# differently again. No workflow at all fails too: there'd be nothing
+# checked. On a pass it says how many it read.
 usage() {
   echo "usage: workflows-read-only <repository root>" >&2
   exit 2
@@ -100,12 +102,22 @@ for f in "${files[@]}"; do
     failed=1
     continue
   fi
+  # A merge key's map is dropped or merged depending on how it's written
+  # and on yq's flags, so what's checked may not be what GitHub runs.
+  if ! merges=$(yq '[.. | key | select(. == "<<")] | length' "$f" 2>"$err"); then
+    echo "FAIL $name: couldn't look for YAML merge keys: $(head -n 1 "$err")"
+    failed=1
+    continue
+  fi
+  if grep -qv '^0$' <<<"$merges"; then
+    problems+=("uses a YAML merge key (<<), whose result this check can't be sure of: write the keys out")
+  fi
   if ! found=$(jq -rs "$permissions" <<<"$doc"); then
     echo "FAIL $name: couldn't read its permissions"
     failed=1
     continue
   fi
-  [ -z "$found" ] || mapfile -t problems <<<"$found"
+  [ -z "$found" ] || mapfile -t -O "${#problems[@]}" problems <<<"$found"
   if ! found=$(jq -rs "$secrets" <<<"$doc"); then
     echo "FAIL $name: couldn't read its expressions"
     failed=1
