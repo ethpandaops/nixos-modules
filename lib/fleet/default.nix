@@ -252,6 +252,18 @@ let
 
   fleetView = (removeAttrs fleet [ "webhooks" ]) // {
     inherit repoName;
+    # fleet leak-check also blocks every repository of the fleet's owner
+    # named as a fleet's is, nixos-<name>, but the owner's nixos-modules:
+    # each fleet would otherwise list the same pattern.
+    leakCheck =
+      let
+        owner = lib.head (lib.splitString "/" fleet.repository);
+      in
+      fleet.leakCheck
+      // {
+        patterns = lib.unique ([ "${lib.escapeRegex owner}/nixos-[a-z0-9-]+" ] ++ fleet.leakCheck.patterns);
+        allow = lib.unique ([ "${owner}/nixos-modules" ] ++ fleet.leakCheck.allow);
+      };
     webhooks = {
       inherit (fleet.webhooks) ci;
       admin = lib.genAttrs envNames fleet.webhooks.admin;

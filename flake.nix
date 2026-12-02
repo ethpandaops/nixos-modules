@@ -94,8 +94,14 @@
           disko.nixosModules.disko
           ./modules/raid1-disks.nix
         ];
+        # For md arrays laid out some other way; raid1-disks includes it.
+        mdadm-events = module "mdadm-events" [ ./modules/mdadm-events.nix ];
         # What lib.mkFleet adds to every host of a fleet.
         fleet = module "fleet" [ ./modules/fleet.nix ];
+        # Jobs on timers against GitHub repositories, which push only through
+        # a pusher that holds the GitHub App keys (updater/), for one
+        # dedicated host.
+        updater = module "updater" [ ./modules/updater ];
 
         # What every server gets. Add static-network and raid1-disks for bare
         # metal, and reboot-interactive for a box with an interactive user.

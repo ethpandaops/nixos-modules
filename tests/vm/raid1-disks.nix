@@ -56,8 +56,31 @@ diskoLib.testLib.makeDiskoTest {
     machine.succeed("test -x /run/current-system/sw/bin/nixhost-mdadm-event")
     machine.succeed("mdadm --monitor --scan --oneshot --test")
     machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q 'RAID alert test: mdadm: TestMessage on /dev/md'")
-    # Assembling the arrays at boot (NewArray) and rebuild progress aren't news.
-    machine.succeed("nixhost-mdadm-event NewArray /dev/md/root", "nixhost-mdadm-event Rebuild40 /dev/md/root")
-    machine.fail("journalctl -t nixhost-notify | grep -qE 'NewArray|Rebuild40'")
+    # Events that need someone are sent, at their severity.
+    machine.succeed(
+        "nixhost-mdadm-event Fail /dev/md/esp /dev/vdz2",
+        "nixhost-mdadm-event RebuildFinished /dev/md/root ' mismatches found: 128 (on raid level 1)'",
+    )
+    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q 'critical: RAID member failed: mdadm: Fail on /dev/md/esp (/dev/vdz2)'")
+    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q 'warning: RAID check found mismatches: mdadm: RebuildFinished on /dev/md/root'")
+    # Arrays appearing at boot, resyncs that start, progress and finish
+    # cleanly, and spares that follow a failure aren't news.
+    machine.succeed(
+        "nixhost-mdadm-event NewArray /dev/md/root",
+        "nixhost-mdadm-event RebuildStarted /dev/md/root",
+        "nixhost-mdadm-event Rebuild40 /dev/md/root",
+        "nixhost-mdadm-event RebuildFinished /dev/md/root",
+        "nixhost-mdadm-event SpareActive /dev/md/esp /dev/vdz2",
+        "nixhost-mdadm-event MoveSpare /dev/md/esp /dev/md/root",
+    )
+    machine.fail("journalctl -t nixhost-notify | grep -qE 'NewArray|RebuildStarted|Rebuild40|RebuildFinished on /dev/md/root$|SpareActive|MoveSpare'")
+    # A member failing for real: mdadm's own monitor finds the ESP degraded
+    # and sends it, naming the array by its kernel node (/dev/mdNNN), as a
+    # monitor started with --scan does.
+    machine.succeed(
+        "m=$(basename $(readlink -f /dev/md/esp)); d=$(ls -d /sys/block/$m/md/dev-* | head -n1); mdadm /dev/md/esp --fail /dev/''${d##*/dev-}",
+        "mdadm --monitor --scan --oneshot",
+    )
+    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q \"critical: RAID array degraded: mdadm: DegradedArray on $(readlink -f /dev/md/esp)\"")
   '';
 }

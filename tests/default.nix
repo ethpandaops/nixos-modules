@@ -78,6 +78,7 @@ in
   banlist = vmTest ./vm/banlist.nix;
   k3s = vmTest ./vm/k3s.nix;
   digitalocean = vmTest ./vm/digitalocean.nix;
+  updater = vmTest ./vm/updater.nix;
   digitalocean-disk = import ./vm/digitalocean-disk.nix {
     inherit
       self
@@ -410,6 +411,7 @@ in
           deploy = {
             branch = "deploy/${name}";
             allowedSignersFile = null;
+            gpgPublicKeyFiles = [ ];
           };
           checks = { };
           inherit fingerprint;
@@ -486,6 +488,31 @@ in
             k3sVersion = lib.mkIf true "1.35.10+k3s1";
           })
         )) minor;
+      # The hosts' GPG key files reach the promoter as text, and every host
+      # must list the same.
+      gpgKeysOf =
+        files:
+        builtins.tryEval
+          (self.lib.rolloutPlan {
+            hosts = lib.mapAttrs (
+              name: f: lib.recursiveUpdate (standIn [ ] name) { config.ethpandaops.deploy.gpgPublicKeyFiles = f; }
+            ) files;
+            environments = [ "production" ];
+            groups = [ "small" ];
+          }).gpgPublicKeys;
+      gpgKey = builtins.toFile "key.asc" "a key\n";
+      gpgChecked =
+        gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ gpgKey ];
+        } == {
+          success = true;
+          value = [ "a key\n" ];
+        }
+        && !(gpgKeysOf {
+          a = [ gpgKey ];
+          b = [ ];
+        }).success;
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
@@ -547,7 +574,8 @@ in
         && refusedApproval [ "elsewhere" ]
         && refusedApproval "production"
         && !refusedApproval [ "production" ]
-        && classesChecked;
+        && classesChecked
+        && gpgChecked;
     in
     pkgs.writeText "rollout-plan.json" (
       assert lib.assertMsg classesChecked
@@ -565,7 +593,7 @@ in
   node-alarms = import ./node-alarms.nix { inherit pkgs; };
 
   # The promoter's tests: its decisions, and promote.py against a real git
-  # remote with SSH-signed commits and fake nix, kubectl and gh.
+  # remote with SSH- and GPG-signed commits and fake nix, kubectl and gh.
   promoter =
     pkgs.runCommand "promoter"
       {
@@ -574,6 +602,7 @@ in
           ruff
           git
           openssh
+          gnupg
         ];
         PLAN_JSON = self.checks.x86_64-linux.rollout-plan;
       }
@@ -585,6 +614,287 @@ in
         ruff check --no-cache .
         ruff format --no-cache --check .
         PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v
+        touch $out
+      '';
+
+  # The updater's pusher (updater/): every rule against real git
+  # repositories, the App JWT and token request against a fake GitHub that
+  # checks them, and requests from the real client over a Unix socket.
+  updater-pusher =
+    pkgs.runCommand "updater-pusher"
+      {
+        nativeBuildInputs = with pkgs; [
+          python3
+          ruff
+          git
+          openssl
+        ];
+      }
+      ''
+        export HOME=$TMPDIR
+        cp -r ${../updater} updater
+        chmod -R u+w updater
+        cd updater
+        ruff check --no-cache .
+        ruff format --no-cache --check .
+        PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v
+        touch $out
+      '';
+
+  # The updater's settings it refuses, each by the start of its message, and
+  # the units a valid one makes: no credential but the pusher's, the keys
+  # out of the deciders' reach. Evaluated, with the scripts built (which
+  # shellchecks them); the updater VM test runs them.
+  updater-config =
+    let
+      configWith =
+        repositories:
+        (server.extendModules {
+          modules = [
+            self.nixosModules.updater
+            {
+              ethpandaops.updater = {
+                enable = true;
+                inherit repositories;
+              };
+            }
+          ];
+        }).config;
+      task = {
+        command = [
+          "nix"
+          "run"
+          ".#update"
+        ];
+        schedule = "daily";
+        refs = [ "refs/heads/master" ];
+      };
+      repo = name: {
+        slug = "example/fleet-${name}";
+        appId = 1;
+        installationId = 2;
+        keyFile = "/run/keys/${name}.pem";
+        tasks.bump = task;
+      };
+      a = repo "a";
+      refused =
+        message: repositories:
+        lib.any (x: !x.assertion && lib.hasPrefix message x.message) (configWith repositories).assertions;
+      # A setting its option's type refuses.
+      invalid =
+        settings:
+        !(builtins.tryEval (
+          builtins.deepSeq
+            (configWith {
+              a = a // {
+                tasks.bump = task // settings;
+              };
+            }).ethpandaops.updater.repositories
+            null
+        )).success;
+      # Repository a with its task's settings changed.
+      withTask = settings: {
+        a = a // {
+          tasks.bump = task // settings;
+        };
+      };
+      refusedTask =
+        message: settings:
+        refused "ethpandaops.updater.repositories.a.tasks.bump.${message}" (withTask settings);
+      good = configWith {
+        inherit a;
+        b = repo "b";
+      };
+      # Every class, a state branch among them.
+      classed = configWith (withTask {
+        refs = [
+          "refs/heads/master"
+          "refs/heads/update/*"
+          "refs/heads/deploy/*"
+          "refs/heads/rollout-state"
+          "refs/heads/deployed/*"
+        ];
+        proposalPrefix = "refs/heads/update/";
+        deployRefs = [ "refs/heads/deploy/*" ];
+        # deployed/ is no deploy branch: overlap is by whole prefix.
+        stateRefs = [
+          "refs/heads/rollout-state"
+          "refs/heads/deployed/*"
+        ];
+      });
+      unit = good.systemd.services.updater-a-bump.serviceConfig;
+      pusher = good.systemd.services."updater-pusher@".serviceConfig;
+      socket = good.systemd.sockets.updater-pusher.socketConfig;
+      results = {
+        "a key in the store is refused" =
+          refused "ethpandaops.updater.repositories.a.keyFile is in the Nix store"
+            {
+              a = a // {
+                keyFile = "${pkgs.hello}/key.pem";
+              };
+            };
+        "a key as a Nix path is refused" =
+          refused "ethpandaops.updater.repositories.a.keyFile is a Nix path"
+            {
+              a = a // {
+                keyFile = ./server.nix;
+              };
+            };
+        "a name that can't be a user is refused" = refused "ethpandaops.updater.repositories.\"Fleet_A\"" {
+          Fleet_A = a;
+        };
+        "the pusher's name is refused" = refused "ethpandaops.updater.repositories.\"pusher\"" {
+          pusher = a;
+        };
+        "a task name that can't be a unit is refused" =
+          refused "ethpandaops.updater.repositories.a.tasks.\"Bump\""
+            {
+              a = a // {
+                tasks.Bump = task;
+              };
+            };
+        "names that make one unit are refused" =
+          refused "ethpandaops.updater: two repository and task names make the same unit name"
+            {
+              a = a // {
+                tasks.b-c = task;
+              };
+              a-b = repo "x" // {
+                tasks.c = task;
+              };
+            };
+        "a ref that isn't a branch is refused" = invalid { refs = [ "master" ]; };
+        "a wildcard inside a ref is refused" = invalid { refs = [ "refs/heads/up*" ]; };
+        "a proposal prefix without its slash is refused" = invalid {
+          proposalPrefix = "refs/heads/update";
+        };
+        "a ref in no class is refused" = refusedTask "refs: refs/heads/other is in no class" {
+          refs = [
+            "refs/heads/master"
+            "refs/heads/other"
+          ];
+        };
+        "a ref only partly in a class is refused" =
+          refusedTask "refs: refs/heads/env/* is only partly in one class (deploy)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              deployRefs = [ "refs/heads/env/live" ];
+            };
+        "a ref that's deploy and state is refused" =
+          refusedTask "refs: refs/heads/env/* is in more than one class (deploy and state)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              deployRefs = [ "refs/heads/env/*" ];
+              stateRefs = [ "refs/heads/env/state" ];
+            };
+        "a ref that's the default branch and state is refused" =
+          refusedTask "refs: refs/heads/master is in more than one class (default and state)"
+            { stateRefs = [ "refs/heads/master" ]; };
+        "a ref that's a proposal and deploy is refused" =
+          refusedTask "refs: refs/heads/env/* is in more than one class (deploy and proposal)"
+            {
+              refs = [ "refs/heads/env/*" ];
+              proposalPrefix = "refs/heads/env/";
+              deployRefs = [ "refs/heads/env/live" ];
+            };
+        "a state ref over the deploy branches is refused" =
+          refusedTask "stateRefs: refs/heads/deploy/* could hold refs/heads/deploy/*,"
+            {
+              refs = [ "refs/heads/deploy/*" ];
+              stateRefs = [ "refs/heads/deploy/*" ];
+            };
+        "a state ref that's the deploy branch is refused" =
+          refusedTask "stateRefs: refs/heads/deploy could hold refs/heads/deploy,"
+            {
+              refs = [ "refs/heads/deploy" ];
+              stateRefs = [ "refs/heads/deploy" ];
+            };
+        "a state ref that's a testing branch is refused" =
+          refusedTask "stateRefs: refs/heads/testing-a could hold refs/heads/testing-*,"
+            {
+              refs = [ "refs/heads/testing-a" ];
+              stateRefs = [ "refs/heads/testing-a" ];
+            };
+        "a proposal prefix over the deploy branches is refused" =
+          refusedTask "proposalPrefix: refs/heads/deploy/ could hold refs/heads/deploy/*,"
+            {
+              refs = [ "refs/heads/deploy/*" ];
+              proposalPrefix = "refs/heads/deploy/";
+            };
+        "a proposal prefix over testing branches is refused" =
+          refusedTask "proposalPrefix: refs/heads/testing-update/ could hold refs/heads/testing-*,"
+            {
+              refs = [ "refs/heads/testing-update/*" ];
+              proposalPrefix = "refs/heads/testing-update/";
+            };
+        "every class, a state branch among them, passes" = lib.all (x: x.assertion) classed.assertions;
+        "a valid configuration passes" = lib.all (x: x.assertion) good.assertions;
+        "a task runs as its repository's user" = unit.User == "updater-a";
+        "a task has no credential" = !(unit ? LoadCredential);
+        "a task can't reach any key" =
+          unit.InaccessiblePaths == [
+            "-/run/keys/a.pem"
+            "-/run/keys/b.pem"
+          ];
+        "the pusher has every key" =
+          pusher.LoadCredential == [
+            "a-key:/run/keys/a.pem"
+            "b-key:/run/keys/b.pem"
+          ];
+        "the pusher runs as its own user" = pusher.User == "updater-pusher";
+        "only the updater group opens the socket" =
+          socket.SocketGroup == "updater" && socket.SocketMode == "0660" && socket.Accept;
+        "deciders are in the updater group" = good.users.users.updater-a.extraGroups == [ "updater" ];
+        "the pusher isn't" = good.users.users.updater-pusher.extraGroups == [ ];
+        "a missed run runs at boot" = good.systemd.timers.updater-a-bump.timerConfig.Persistent;
+        "a task is dry-run by default" =
+          good.systemd.services.updater-a-bump.environment.UPDATER_APPLY == "0";
+        "a task's limit stops it" = unit.TimeoutStartSec == "1h" && unit.MemoryMax == "4G";
+        "the updater's users may use the daemon" =
+          lib.subtractLists good.nix.settings.allowed-users [
+            "@users"
+            "@updater"
+            "updater-pusher"
+          ] == [ ];
+      };
+      failed = lib.attrNames (lib.filterAttrs (_: ok: !ok) results);
+    in
+    pkgs.runCommand "updater-config"
+      {
+        nativeBuildInputs = [ pkgs.jq ];
+        failed = lib.concatStringsSep "; " failed;
+        # The pusher's configuration, the last argument of its ExecStart.
+        policy = lib.last (
+          lib.splitString " " classed.systemd.services."updater-pusher@".serviceConfig.ExecStart
+        );
+        # Builds the scripts behind them, which shellchecks them.
+        scripts = [
+          unit.ExecStart
+          unit.ExecStopPost
+          pusher.ExecStart
+          pusher.ExecStopPost
+          socket.ExecStartPost
+        ];
+      }
+      ''
+        if [ -n "$failed" ]; then
+          echo "updater-config failed: $failed"
+          exit 1
+        fi
+        # The pusher gets each pattern's class, not the settings to work it
+        # out from again.
+        jq -e '.repositories.a.tasks.bump | .refs == {
+          "refs/heads/master": "default",
+          "refs/heads/update/*": "proposal",
+          "refs/heads/deploy/*": "deploy",
+          "refs/heads/rollout-state": "state",
+          "refs/heads/deployed/*": "state"
+        } and (has("proposalPrefix") or has("deployRefs") or has("stateRefs") | not)' "$policy" || {
+          echo "updater-config failed: the pusher's policy isn't each pattern with its class:"
+          jq .repositories.a.tasks.bump "$policy"
+          exit 1
+        }
+        echo "${toString (lib.length (lib.attrNames results) + 1)} checks"
         touch $out
       '';
 
@@ -749,16 +1059,20 @@ in
         justifications = {"component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
                           "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"}
         w = load("defaults")
-        assert sorted(w.entries) == ["brotli-1.2.1", "glibc-2.42-103", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2"], list(w.entries)
+        assert sorted(w.entries) == ["brotli-1.2.1", "dbus-1", "gcc-16.2.0", "git-2.56.1", "glibc-2.42-103", "glibc-2.44-57", "jq-1.8.2",
+                                    "libssh2-1.11.1", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2", "zlib-1.4"], list(w.entries)
         for name, rule in w.entries.items():
             assert rule.until is not None, name
             assert rule.comment[0].split(": ", 1)[0] in justifications, (name, rule.comment)
         assert covers(w, "brotli", "1.2.1", "CVE-2026-111497")
         assert not covers(w, "brotli", "1.2.2", "CVE-2026-111497"), "an entry covers another version"
         assert not covers(w, "brotli", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
+        # NixOS's D-Bus configuration directory, whose whole version is "1".
+        assert covers(w, "dbus", "1", "CVE-2022-42010")
+        assert not covers(w, "dbus", "1.12.20", "CVE-2022-42010"), "dbus-1 covers a real dbus"
 
         merged = load("defaults", "host")
-        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
+        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-57432", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
         assert merged["perl-5.42.3"].until == w["perl-5.42.3"].until
 
         c = load("changed")
@@ -930,6 +1244,9 @@ in
           && !(lib.hasInfix "schedule:" promoterOffFiles.".github/workflows/promote.yaml")
           && lib.hasInfix "workflow_dispatch:" promoterOffFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
+          # fleet.nix lists no leakCheck; the owner's nixos-* repositories are derived.
+          && example.fleet.leakCheck.patterns == [ "example/nixos-[a-z0-9-]+" ]
+          && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {

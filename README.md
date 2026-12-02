@@ -54,7 +54,9 @@ is [tests/server.nix](tests/server.nix).
 | `k3s` | `ethpandaops.k3s`: k3s for either role from a package each cluster sets (node name, IPs, labels, taints, data dir, extra flags); a server that would start a new etcd cluster from an empty data dir refuses until a person creates its bootstrap file; scheduled etcd snapshots to S3-compatible storage with the endpoint and keys from sops, and one before a reboot into a new k3s minor; k3s version changes (and a server's unit and snapshot settings) wait for a reboot and are a rollback guard; graceful node shutdown with logind's delay to match; the `k3s`, `kubelet` and `node-ready` checks |
 | `static-network` | a static, MAC-matched uplink with systemd-networkd |
 | `digitalocean` | a droplet installed with nixos-anywhere over one of DigitalOcean's own images: disko's layout on `/dev/vda` (a BIOS boot partition for GRUB, ext4 root), and both NICs from the droplet metadata, reached over link-local as cloud-init does, since DigitalOcean serves DHCP only to custom images. The public NIC gets IPv4, the anchor IP, IPv6, default routes and DNS; the VPC NIC its address and routes to other private networks; MACs are checked first, before `network-online.target`, and the unit is an outside health check. Nothing runs from user data or vendor data; the droplet's SSH keys log in only to `metadataKeysUser`, if set. Droplets have no hardware watchdog, so reboot trials run without one |
-| `raid1-disks` | disko layout: mdadm RAID1 for the ESP and root on every listed disk (the root RAID0 with `rootLevel = 0`), GRUB on each |
+| `raid1-disks` | disko layout: mdadm RAID1 for the ESP and root on every listed disk (the root RAID0 with `rootLevel = 0`), GRUB on each, with `mdadm-events` |
+| `mdadm-events` | mdadm's monitor events that need someone, to the admins: a failed member, a degraded or disappeared array (critical), missing spares and a resync or check that found mismatches (warning), and `mdadm --monitor --test`. Arrays appearing at boot, resync progress and a clean finish aren't sent |
+| `updater` | `ethpandaops.updater`, for one dedicated host: jobs on timers against GitHub repositories, which hold no credential and push only through the pusher ([updater/](updater)), the one process with the GitHub App keys. Each task (`updater-<repository>-<task>`) runs as its repository's own user, fetches with a read token the pusher gives it, holds while the hold file is on the default branch, and runs its command at the default branch's tip, which calls `updater-push` for each ref it wants moved. The pusher answers only the deciders' group, tells the repository from the caller's uid and the task from its unit, and checks every update against the task's rules: its refs, the remote's ref unmoved, fast-forwards only outside the proposal prefix, deploy branches only to commits on the default branch with a system the host built, changed paths within the task's (except on state branches no host applies), and a flake.lock that keeps its inputs and their sources. Each of a task's refs is exactly one class (the default branch, a proposal, a deploy branch or a state branch), which decides its rules: evaluation fails for a ref in none or in two, and for a state branch or proposal prefix that could hold a branch hosts apply by default. Then it pushes with a token for that repository alone, or with `apply = false` answers what it would push. `updater_*` metrics: each task's outcome, last run, last success and how often its timer fires, and the pusher's refusals |
 
 Every box-side check writes `nixhost_*` metrics through node-exporter's
 textfile collector; alert rules live with the scraper.
@@ -178,10 +180,14 @@ outlives a job and no signing key for a binary cache the hosts trust: the
 first lets one job reach the next, the second reaches the hosts.
 
 The runners decide who can take over a job; what a job can do is its
-token's. With `ethpandaops.deploy.allowedSignersFile` (the hosts deploy only
-commits signed by a listed key, which no runner holds) and `mode: pr`, a job
-that pushes the deploy branch still deploys nothing a person didn't sign.
-Without it, write access, the runners' included, is root on the hosts.
+token's. With `ethpandaops.deploy.allowedSignersFile` (SSH keys) or
+`gpgPublicKeyFiles` (GPG keys) the hosts deploy only commits signed by a
+listed key, which no runner holds, and with `mode: pr`, a job that pushes
+the deploy branch still deploys nothing a person didn't sign. Without
+either, write access, the runners' included, is root on the hosts; and so
+it is with GitHub's own GPG key (`https://github.com/web-flow.gpg`) listed,
+which signs what GitHub commits for anyone with write access: its merge
+button's commits, and those a job's token makes through its API.
 
 ## Staged rollouts
 
@@ -207,13 +213,14 @@ log where it isn't a GitHub Actions run.
   ([lib/rollout-plan.nix](lib/rollout-plan.nix) lists every setting: change
   classes, soaks, promotion windows, kured's timings, the alarms gate).
 - **When a host moves:** the target is on the source branch and its check
-  passed; when the hosts set `allowedSignersFile`, every commit up to it is
-  signed by a listed key (without it, write access is the trust line). The
-  host's readiness checks pass, no PodDisruptionBudget blocks its drain, its
-  workloads are ready, nothing in the cluster is worse than when the roll
-  started, and, with `alarms`, the host's own recent report lists none of
-  the alarms of the kinds listed (below). The host tells the promoter about
-  itself on its Node; nothing outside the cluster is asked.
+  passed; when the hosts set `allowedSignersFile` or `gpgPublicKeyFiles`,
+  every commit up to it is signed by a listed key (without either, write
+  access is the trust line). The host's readiness checks pass, no
+  PodDisruptionBudget blocks its drain, its workloads are ready, nothing in
+  the cluster is worse than when the roll started, and, with `alarms`, the
+  host's own recent report lists none of the alarms of the kinds listed
+  (below). The host tells the promoter about itself on its Node; nothing
+  outside the cluster is asked.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot
