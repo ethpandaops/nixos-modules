@@ -1,8 +1,9 @@
 # The scripts behind the reusable workflows in .github/workflows (host-check,
 # host-deploy, host-promote, update-nixpkgs, refresh-keys, bump-modules,
 # cve-scan, kernel-series, nixos-release, and fleet-plan and
-# fleet-deploy-plan for lib.mkFleet's). A host repo's workflow runs the
-# ones its own flake.lock pins:
+# fleet-deploy-plan for lib.mkFleet's), and fleet-deploy-auto, which an
+# updater task runs instead of check's deploy job. A host repo's workflow
+# runs the ones its own flake.lock pins:
 #   nix run --inputs-from . nixos-modules#host-deploy -- --host <host> --sha <commit>
 # so they move with the repo's nixos-modules lock, not with the workflow's
 # pin. They use the runner's nix and git, so the checkout's credentials and
@@ -47,11 +48,16 @@ let
     '';
   };
   cve-evidence = script "cve-evidence" [ ];
+  host-deploy = script "host-deploy" [ ];
 in
 {
-  inherit update-nixpkgs cve-evidence host-promote;
+  inherit
+    update-nixpkgs
+    cve-evidence
+    host-promote
+    host-deploy
+    ;
   host-check = script "host-check" [ ];
-  host-deploy = script "host-deploy" [ ];
   refresh-keys = script "refresh-keys" (
     with pkgs;
     [
@@ -77,5 +83,10 @@ in
   # lib.mkFleet's plans, for host-fleet-plan and host-fleet-deploy-plan.
   fleet-plan = script "fleet-plan" [ ];
   fleet-deploy-plan = script "fleet-deploy-plan" [ pkgs.gh ];
+  # What check deploys on master, for an updater task to poll.
+  fleet-deploy-auto = script "fleet-deploy-auto" [
+    pkgs.gh
+    host-deploy
+  ];
   nixos-release = script "nixos-release" [ pkgs.gh ];
 }

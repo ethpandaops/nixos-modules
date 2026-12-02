@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # stubs and jq filters are single-quoted on purpose
 # The daily jobs (ci/: update-nixpkgs, bump-modules, refresh-keys, cve-scan,
-# kernel-series, nixos-release, and lib.sh's land and propose) on made-up
-# repositories, with nix, gh, curl and vulnix stubbed and git recorded, in
-# both places they run:
+# kernel-series, nixos-release, and lib.sh's land and propose), host-deploy
+# and fleet-deploy-auto on made-up repositories, with nix, gh, curl and
+# vulnix stubbed and git recorded, in both places they run:
 # - GitHub Actions (no UPDATER_TASK): each case's git and gh commands are
 #   compared with fixtures/jobs/<case>.gha, which the scripts recorded as
 #   they were before they could run under the updater, so they still issue
@@ -24,7 +24,7 @@ source "$(dirname "$0")/harness.sh"
 CI=${JOBS_CI:-$ROOT/ci}
 MODES=${JOBS_MODES:-gha updater}
 FIXTURES=$ROOT/tests/fleet/fixtures/jobs
-for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release; do
+for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release host-deploy fleet-deploy-auto; do
   { echo "#!$BASH"; echo "set -euo pipefail"; cat "$CI/lib.sh" "$CI/$name.sh"; } >"$BIN/$name"
   chmod +x "$BIN/$name"
 done
@@ -96,6 +96,16 @@ case "$1 $2" in
   echo "https://github.com/example/fleet-a/pull/7"
   ;;
 "workflow run" | "pr edit" | "pr close" | "issue create" | "issue edit" | "issue close") ;;
+# check's runs for a commit, from $STUB/runs/<commit> (ran), or none; an
+# error body and a failure from runs-fail.<commit>.
+"run list")
+  commit=$(arg --commit)
+  if [ -e "$STUB/runs-fail.$commit" ]; then
+    echo '{"message": "Server Error", "status": "502"}'
+    exit 1
+  fi
+  cat "$STUB/runs/$commit" 2>/dev/null || echo '[]'
+  ;;
 *)
   echo "gh stub: no answer for $*" >&2
   exit 1
@@ -118,8 +128,22 @@ case "$*" in
   jq --arg ref "$ref" '.nodes.nixpkgs.original.ref = $ref' flake.lock >flake.lock.new
   mv flake.lock.new flake.lock
   ;;
-"build -L --no-link --print-out-paths "*) echo /nix/store/00000000000000000000000000000000-nixos-system-a ;;
-"build -L --no-link "*) ;;
+# A system's path names the host and the commit it was built at.
+"build -L --no-link --print-out-paths .#nixosConfigurations."*)
+  host=${5#.#nixosConfigurations.} && host=${host%%.*}
+  [ ! -e "$STUB/build-fails.$host" ] || { echo "error: $host doesn't build" >&2 && exit 1; }
+  echo "/nix/store/00000000000000000000000000000000-nixos-system-$host-$("$REAL_GIT" rev-parse --short=12 HEAD)"
+  ;;
+"build -L --no-link .#nixosConfigurations."*)
+  host=${4#.#nixosConfigurations.} && host=${host%%.*}
+  [ ! -e "$STUB/build-fails.$host" ] || { echo "error: $host doesn't build" >&2 && exit 1; }
+  ;;
+# A fleet's, from fleet.json at the checkout's commit (fleet_seed).
+"eval --json .#ci")
+  ! jq -e .evalFails fleet.json >/dev/null || { echo "error: the flake doesn't evaluate" >&2 && exit 1; }
+  jq -c .ci fleet.json
+  ;;
+"eval --raw .#fleet.repository") jq -j .repository fleet.json ;;
 "eval --raw .#nixosConfigurations."*".kernel.version")
   if grep -qw linuxPackages_7_3 hosts/a.nix; then echo 7.3.5; else echo 7.1.12; fi
   ;;
@@ -184,13 +208,14 @@ EOF
 stub_file updater-push <<'EOF'
 { printf updater-push; printf ' %q' "$@"; echo; } >>"$JOB_LOG"
 [ -z "${GH_TOKEN:-}" ] || echo "updater-push ran with GH_TOKEN" >>"$JOB_PROBLEMS"
-ref="" old="" new="" delete=false
+ref="" old="" new="" toplevel="" delete=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --task) [ "$2" = "$UPDATER_TASK" ] || echo "updater-push for task $2" >>"$JOB_PROBLEMS" && shift 2 ;;
   --ref) ref=$2 && shift 2 ;;
   --old) old=$2 && shift 2 ;;
   --new) new=$2 && shift 2 ;;
+  --toplevel) toplevel=$2 && shift 2 ;;
   --delete) delete=true && shift ;;
   *) echo "updater-push: $1?" >>"$JOB_PROBLEMS" && exit 2 ;;
   esac
@@ -199,6 +224,15 @@ done
 $delete || [[ $new =~ ^[0-9a-f]{40}$ ]] || echo "updater-push --new $new isn't a commit id" >>"$JOB_PROBLEMS"
 [ "$("$REAL_GIT" -C "$ORIGIN" rev-parse -q --verify "$ref" || echo 0000000000000000000000000000000000000000)" = "$old" ] ||
   echo "updater-push --old $old isn't where $ref is" >>"$JOB_PROBLEMS"
+# A deploy branch, as the pusher's rules take one: a commit on master, and
+# the system built from it.
+if [[ $ref == refs/heads/deploy/* ]]; then
+  "$REAL_GIT" -C "$ORIGIN" merge-base --is-ancestor "$new" refs/heads/master 2>/dev/null ||
+    echo "updater-push $ref --new $new isn't on master" >>"$JOB_PROBLEMS"
+  [[ $toplevel =~ ^/nix/store/[0-9a-z]{32}-[^/]+$ ]] || echo "updater-push $ref without the system built (--toplevel $toplevel)" >>"$JOB_PROBLEMS"
+elif [ -n "$toplevel" ]; then
+  echo "updater-push $ref with --toplevel" >>"$JOB_PROBLEMS"
+fi
 if [ -e "$STUB/refuse" ]; then
   echo '{"result": "refused", "reasons": ["refused by the test"]}'
   exit 1
@@ -718,6 +752,266 @@ if has gha; then
   case_ "nixos-release in GitHub Actions, a release out less than a month: closes any proposal and waits, as before"
   run release-wait gha 0 nixos-release
   check_gha release-wait
+fi
+
+# ---------------------------------------------------------------- host-deploy
+
+# fleet_seed <case> [jq filter]: a fleet's origin. master's first-parent
+# history is start, two, three (merging side, a commit off two) and four;
+# each commit has the fleet's .#ci and repository in fleet.json, which the
+# nix stub reads at the checkout's commit, less the filter's changes: alpha
+# and bravo deploy from every commit, charlie from four on. Where the
+# filter sets .replace, the commit has a REPLACE marker in fleet.nix.
+# deploy/alpha, deploy/bravo and deploy/charlie are at start. Its commits
+# are the same each run, and so are the recordings that name them.
+fleet_seed() {
+  local src=$WORK/$1/src filter=${2:-.}
+  git init -q -b master "$src"
+  fleet_json() { # <commit> <hosts...>
+    jq -n --arg n "$1" '{repository: "example/fleet-a", ci: {autoTargets: ($ARGS.positional | map({host: ., branch: "deploy/\(.)"}))}, commit: $n}' \
+      --args "${@:2}" | jq "$filter" >"$src/fleet.json"
+    git -C "$src" add fleet.json
+    if jq -e .replace "$src/fleet.json" >/dev/null; then
+      echo '{ } # REPLACE' >"$src/fleet.nix" && git -C "$src" add fleet.nix
+    else
+      git -C "$src" rm -q --ignore-unmatch fleet.nix
+    fi
+  }
+  fleet_json start alpha bravo && git -C "$src" commit -q -m start
+  fleet_json two alpha bravo && git -C "$src" commit -q -m two
+  git -C "$src" switch -q -c side
+  echo side >"$src/side.txt" && git -C "$src" add side.txt && git -C "$src" commit -q -m side
+  git -C "$src" switch -q master
+  git -C "$src" merge -q --no-ff --no-commit side >/dev/null 2>&1
+  fleet_json three alpha bravo && git -C "$src" commit -q -m three
+  fleet_json four alpha bravo charlie && git -C "$src" commit -q -m four
+  git init -q --bare "$WORK/$1/origin.git"
+  git -C "$src" push -q "$WORK/$1/origin.git" master side \
+    master~3:refs/heads/deploy/alpha master~3:refs/heads/deploy/bravo master~3:refs/heads/deploy/charlie
+}
+# at <case> <commit>: the case's commit of that name (start, two, side,
+# three or four).
+at() { git -C "$WORK/$1/src" log --all --format='%H %s' | awk -v n="$2" '$2 == n { print $1 }'; }
+
+# seed_deploy <case> [deploy/alpha's commit] [jq filter]: fleet_seed, and the
+# checkouts, at four.
+seed_deploy() {
+  fleet_seed "$1" "${3:-.}"
+  if [ -n "${2:-}" ]; then git -C "$WORK/$1/origin.git" update-ref refs/heads/deploy/alpha "$(at "$1" "$2")"; fi
+  checkouts "$1"
+}
+# system <case> <host> <commit>: the system the nix stub builds for the host
+# at the commit.
+system() { echo "/nix/store/00000000000000000000000000000000-nixos-system-$2-$(at "$1" "$3" | cut -c1-12)"; }
+
+seed_deploy deploy
+if has gha; then
+  case_ "host-deploy in GitHub Actions: builds and fast-forwards the deploy branch, as before"
+  run deploy gha 0 host-deploy --host alpha --sha "$(at deploy four)" --branch deploy/alpha
+  check_gha deploy
+  [ "$(tip deploy refs/heads/deploy/alpha gha)" = "$(at deploy four)" ] || fail_case "deploy/alpha isn't at four"
+fi
+
+seed_deploy deploy-contained four
+if has gha; then
+  case_ "host-deploy in GitHub Actions, the branch past the commit already: says so and pushes nothing, as before"
+  git -C "$WORK/deploy-contained/gha" checkout -q --detach "$(at deploy-contained three)"
+  run deploy-contained gha 0 host-deploy --host alpha --sha "$(at deploy-contained three)" --branch deploy/alpha
+  check_gha deploy-contained
+  expect_out "deploy/alpha already contains $(at deploy-contained three)"
+fi
+
+seed_deploy deploy-retry
+if has gha; then
+  case_ "host-deploy in GitHub Actions, a rejected push: looks again and pushes, as before"
+  # The remote turns the first push away, as one that lost a race would be.
+  printf '#!%s\n[ -e "$GIT_DIR/rejected" ] && exit 0\n: >"$GIT_DIR/rejected"\necho "rejected by the test" >&2\nexit 1\n' "$BASH" \
+    >"$WORK/deploy-retry/gha-origin.git/hooks/pre-receive"
+  chmod +x "$WORK/deploy-retry/gha-origin.git/hooks/pre-receive"
+  run deploy-retry gha 0 host-deploy --host alpha --sha "$(at deploy-retry four)" --branch deploy/alpha
+  check_gha deploy-retry
+  expect_out 'push 1 rejected; looking again'
+  [ "$(tip deploy-retry refs/heads/deploy/alpha gha)" = "$(at deploy-retry four)" ] || fail_case "deploy/alpha isn't at four"
+fi
+
+if has updater; then
+  case_ "host-deploy under the updater: checks the commit out, builds it there, and the pusher moves the branch from where the run read it, naming the system"
+  seed_deploy deploy-push
+  three=$(at deploy-push three)
+  run deploy-push updater 0 host-deploy --host alpha --sha "$three" --branch deploy/alpha
+  expect_line deploy-push updater "updater-push $(q --task daily --ref refs/heads/deploy/alpha --old "$(at deploy-push start)" --new "$three" \
+    --toplevel "$(system deploy-push alpha three)")"
+  expect_line deploy-push updater "nix $(q build -L --no-link --print-out-paths .#nixosConfigurations.alpha.config.system.build.toplevel)"
+  [ "$(git -C "$WORK/deploy-push/updater" rev-parse HEAD)" = "$three" ] || fail_case "the checkout isn't at the commit deployed"
+  [ "$(tip deploy-push refs/heads/deploy/alpha)" = "$three" ] || fail_case "deploy/alpha isn't at three"
+  [ "$(git -C "$WORK/deploy-push/updater" rev-parse refs/remotes/origin/deploy/alpha)" = "$three" ] ||
+    fail_case "the checkout's origin/deploy/alpha didn't move with the push"
+  [ "$(tip deploy-push refs/heads/deploy/bravo)" = "$(at deploy-push start)" ] || fail_case "deploy/bravo moved"
+
+  case_ "host-deploy under the updater: a REPLACE marker at the commit stops it, though the tip has none"
+  seed_deploy deploy-replace "" 'if .commit == "three" then .replace = true else . end'
+  run deploy-replace updater 1 host-deploy --host alpha --sha "$(at deploy-replace three)" --branch deploy/alpha
+  expect_out 'REPLACE markers are left'
+  expect_none deploy-replace updater '^(updater-push|nix build)'
+
+  case_ "host-deploy under the updater, the branch past the commit already: says so, builds nothing and asks the pusher nothing"
+  seed_deploy deploy-has four
+  run deploy-has updater 0 host-deploy --host alpha --sha "$(at deploy-has three)" --branch deploy/alpha
+  expect_out "deploy/alpha already contains $(at deploy-has three)"
+  expect_none deploy-has updater '^(updater-push|nix build)'
+  [ "$(tip deploy-has refs/heads/deploy/alpha)" = "$(at deploy-has four)" ] || fail_case "deploy/alpha moved"
+
+  case_ "host-deploy under the updater: a refused push fails the run, with no second try"
+  seed_deploy deploy-refused
+  touch "$STUB/refuse"
+  run deploy-refused updater 1 host-deploy --host alpha --sha "$(at deploy-refused four)" --branch deploy/alpha
+  rm "$STUB/refuse"
+  expect_out "pusher didn't move refs/heads/deploy/alpha"
+  [ "$(grep -c '^updater-push ' "$WORK/deploy-refused/updater.log")" = 1 ] || fail_case "asked the pusher $(grep -c '^updater-push ' "$WORK/deploy-refused/updater.log") times, want 1"
+  [ "$(tip deploy-refused refs/heads/deploy/alpha)" = "$(at deploy-refused start)" ] || fail_case "deploy/alpha moved"
+
+  case_ "host-deploy under the updater, as a dry run: succeeds, and nothing moves"
+  seed_deploy deploy-dry
+  run deploy-dry updater 0 UPDATER_APPLY=0 host-deploy --host alpha --sha "$(at deploy-dry four)" --branch deploy/alpha
+  expect_out '"result": ?"dry-run"' && expect_out 'a dry run: deploy/alpha stays at'
+  expect_part deploy-dry updater "updater-push $(q --task daily --ref refs/heads/deploy/alpha)"
+  [ "$(tip deploy-dry refs/heads/deploy/alpha)" = "$(at deploy-dry start)" ] || fail_case "a dry run moved deploy/alpha"
+  [ "$(git -C "$WORK/deploy-dry/updater" rev-parse refs/remotes/origin/deploy/alpha)" = "$(at deploy-dry start)" ] ||
+    fail_case "a dry run moved origin/deploy/alpha"
+
+  case_ "host-deploy under the updater, no deploy branch fetched: fails, and asks the pusher nothing"
+  seed_deploy deploy-none
+  git -C "$WORK/deploy-none/updater" update-ref -d refs/remotes/origin/deploy/alpha
+  run deploy-none updater 1 host-deploy --host alpha --sha "$(at deploy-none four)" --branch deploy/alpha
+  expect_out 'the run fetched no deploy/alpha' && expect_none deploy-none updater '^updater-push'
+fi
+
+# ---------------------------------------------------------------- fleet-deploy-auto
+
+# ran <case> <commit> <passed|failed|pending...>: check's runs for the
+# commit, as gh run list answers.
+ran() {
+  local commit n=0 state runs=()
+  commit=$(at "$1" "$2")
+  for state in "${@:3}"; do
+    n=$((n + 1))
+    case "$state" in
+    passed) runs+=("{\"status\": \"completed\", \"conclusion\": \"success\", \"databaseId\": $n, \"event\": \"push\"}") ;;
+    failed) runs+=("{\"status\": \"completed\", \"conclusion\": \"failure\", \"databaseId\": $n, \"event\": \"push\"}") ;;
+    pending) runs+=("{\"status\": \"in_progress\", \"conclusion\": \"\", \"databaseId\": $n, \"event\": \"push\"}") ;;
+    esac
+  done
+  (IFS=, && echo "[${runs[*]}]") >"$STUB/runs/$commit"
+}
+# no_runs: no commit has a check run yet, and every one answers.
+no_runs() {
+  rm -rf "$STUB/runs" "$STUB"/runs-fail.* "$STUB"/build-fails.*
+  mkdir -p "$STUB/runs"
+}
+# deployed <case> <mode> <commit> <host...>: the run moved each host's
+# deploy branch to the commit (for the updater, through the pusher, from
+# start, with the system built there), and no other.
+deployed() {
+  local case=$1 mode=$2 commit=$3 host want
+  want=$(at "$case" "$commit")
+  shift 3
+  for host in "$@"; do
+    if [ "$mode" = updater ]; then
+      expect_line "$case" updater "updater-push $(q --task daily --ref "refs/heads/deploy/$host" --old "$(at "$case" start)" --new "$want" \
+        --toplevel "$(system "$case" "$host" "$commit")")"
+    fi
+    [ "$(tip "$case" "refs/heads/deploy/$host" "${mode/updater/}")" = "$want" ] || fail_case "deploy/$host isn't at $commit"
+  done
+  [ "$(grep -c '^updater-push ' "$WORK/$case/$mode.log")" = "$([ "$mode" = updater ] && echo $# || echo 0)" ] ||
+    fail_case "$(grep -c '^updater-push ' "$WORK/$case/$mode.log") pusher calls, want one each for $*"
+}
+# deployed_nothing <case> <mode>: no deploy branch moved, and nothing was built.
+deployed_nothing() {
+  local host
+  expect_none "$1" "$2" '^(updater-push|nix build|git push)'
+  for host in alpha bravo charlie; do
+    [ "$(tip "$1" "refs/heads/deploy/$host" "${2/updater/}")" = "$(at "$1" start)" ] || fail_case "deploy/$host moved"
+  done
+}
+
+if has updater; then
+  case_ "fleet-deploy-auto: the newest commit whose check passed, over a tip whose check is running, to that commit's auto hosts"
+  seed_deploy auto-pending && no_runs
+  ran auto-pending four pending && ran auto-pending three passed && ran auto-pending two passed
+  run auto-pending updater 0 fleet-deploy-auto
+  # charlie deploys from four on, so not at three.
+  deployed auto-pending updater three alpha bravo
+  expect_none auto-pending updater 'charlie'
+  expect_line auto-pending updater "gh $(q run list --workflow check.yaml --commit "$(at auto-pending four)" --limit 50 --json conclusion,status,databaseId,event)"
+  [ "$(git -C "$WORK/auto-pending/updater" rev-parse HEAD)" = "$(at auto-pending three)" ] || fail_case "the checkout isn't at three"
+  [ "$(wc -l <"$STUB/read-tokens")" = 1 ] || fail_case "asked the pusher for $(wc -l <"$STUB/read-tokens") read tokens, want 1"
+
+  case_ "fleet-deploy-auto: past a failed tip and a running commit, an older one whose check passed in one of its runs"
+  seed_deploy auto-failed && no_runs
+  ran auto-failed four failed && ran auto-failed three pending && ran auto-failed two failed passed
+  run auto-failed updater 0 fleet-deploy-auto
+  deployed auto-failed updater two alpha bravo
+
+  case_ "fleet-deploy-auto: a tip that doesn't evaluate, whose check failed, doesn't hold back an older commit that passed"
+  seed_deploy auto-broken "" 'if .commit == "four" then .evalFails = true else . end' && no_runs
+  ran auto-broken four failed && ran auto-broken three passed
+  run auto-broken updater 0 fleet-deploy-auto
+  deployed auto-broken updater three alpha bravo
+  expect_no_out "doesn't evaluate"
+
+  case_ "fleet-deploy-auto: a tip whose check passed goes to every target, even when the first fails; then the run fails"
+  seed_deploy auto-partial && no_runs
+  ran auto-partial four passed
+  touch "$STUB/build-fails.alpha"
+  run auto-partial updater 1 fleet-deploy-auto
+  deployed auto-partial updater four bravo charlie
+  expect_out "alpha: deploying $(at auto-partial four) to deploy/alpha failed" && expect_out "didn't deploy to alpha"
+
+  case_ "fleet-deploy-auto: no commit on master's first-parent history passed (a merged branch's commit did): nothing deployed, and that's no failure"
+  seed_deploy auto-none && no_runs
+  ran auto-none four failed && ran auto-none three failed && ran auto-none two pending && ran auto-none side passed
+  run auto-none updater 0 fleet-deploy-auto
+  expect_out 'nothing to deploy' && deployed_nothing auto-none updater
+
+  case_ "fleet-deploy-auto: a commit's runs gh can't read, or that don't parse, stop it before anything deploys"
+  seed_deploy auto-gh && no_runs
+  ran auto-gh four pending && ran auto-gh two passed
+  touch "$STUB/runs-fail.$(at auto-gh three)"
+  run auto-gh updater 1 fleet-deploy-auto
+  expect_out "couldn't read check's runs for $(at auto-gh three)" && deployed_nothing auto-gh updater
+  no_runs
+  echo 'not json' >"$STUB/runs/$(at auto-gh four)"
+  ran auto-gh three passed
+  run auto-gh updater 1 fleet-deploy-auto
+  expect_out "check's runs for $(at auto-gh four) didn't parse" && deployed_nothing auto-gh updater
+
+  case_ "fleet-deploy-auto: a fleet.nix that names another repository, at the tip or at the commit, deploys nothing and fails"
+  seed_deploy auto-elsewhere "" '.repository = "example/fleet-b"' && no_runs
+  ran auto-elsewhere four passed
+  run auto-elsewhere updater 1 fleet-deploy-auto
+  expect_out 'fleet.nix says repository = "example/fleet-b", but this is example/fleet-a'
+  deployed_nothing auto-elsewhere updater
+  seed_deploy auto-elsewhere-then "" 'if .commit == "three" then .repository = "example/fleet-b" else . end' && no_runs
+  ran auto-elsewhere-then four pending && ran auto-elsewhere-then three passed
+  run auto-elsewhere-then updater 1 fleet-deploy-auto
+  expect_out 'fleet.nix says repository = "example/fleet-b"' && deployed_nothing auto-elsewhere-then updater
+
+  case_ "fleet-deploy-auto: no installed host in an auto environment at the commit that passed is nothing to deploy"
+  seed_deploy auto-empty "" '.ci.autoTargets = []' && no_runs
+  ran auto-empty four passed
+  run auto-empty updater 0 fleet-deploy-auto
+  expect_out "$(at auto-empty four) has no installed host in an auto environment: nothing to deploy"
+  deployed_nothing auto-empty updater
+fi
+
+if has gha && [ -z "${JOBS_RECORD:-}" ]; then
+  case_ "fleet-deploy-auto outside the updater: gh reads with its own token, and host-deploy pushes the commit it checked out"
+  seed_deploy auto-gha && no_runs
+  ran auto-gha four pending && ran auto-gha three passed
+  run auto-gha gha 0 fleet-deploy-auto
+  deployed auto-gha gha three alpha bravo
+  expect_line auto-gha gha "git $(q push origin "$(at auto-gha three):refs/heads/deploy/alpha")"
+  [ "$(git -C "$WORK/auto-gha/gha" rev-parse HEAD)" = "$(at auto-gha three)" ] || fail_case "the checkout isn't at three"
 fi
 
 finish

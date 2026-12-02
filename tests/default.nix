@@ -1132,9 +1132,10 @@ in
 
   # The fleet commands' and plans' own tests (tests/fleet): the gate runner,
   # lib.sh, and the commands that decide what CI deploys or passes, each
-  # against the inputs that must stop it; and the daily jobs (ci/), which
-  # issue the same git and gh commands in GitHub Actions as before and
-  # write only through the pusher as updater tasks.
+  # against the inputs that must stop it; and the daily jobs, host-deploy
+  # and fleet-deploy-auto (ci/), which issue the same git and gh commands in
+  # GitHub Actions as before and write only through the pusher as updater
+  # tasks.
   fleet-scripts =
     pkgs.runCommand "fleet-scripts"
       {

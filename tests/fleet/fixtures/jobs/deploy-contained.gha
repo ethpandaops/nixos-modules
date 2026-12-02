@@ -1,0 +1,3 @@
+git grep -n -e \#\ REPLACE -- \*.nix .sops.yaml
+git fetch -q origin +refs/heads/deploy/alpha:refs/remotes/origin/deploy/alpha
+git merge-base --is-ancestor 6d3e38e60b88f512ce145ca3a664ff97ef4000a4 origin/deploy/alpha

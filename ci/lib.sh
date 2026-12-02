@@ -2,16 +2,18 @@
 # host repo, from the reusable workflows in .github/workflows/host-*.yaml and
 # friends, with the runner's nix and git, and GH_TOKEN and GH_REPO set.
 #
-# The daily jobs also run as tasks of nixosModules.updater, which sets
-# UPDATER_TASK. A task holds no credential, so there:
+# The daily jobs, and host-deploy under fleet-deploy-auto, also run as tasks
+# of nixosModules.updater, which sets UPDATER_TASK. A task holds no
+# credential, so there:
 # - gh reads with a token the pusher gives, which only gh's own environment
 #   gets (gh below), and pull requests and issues aren't read at all: a
 #   proposal's branch, named by its target, is the proposal
 #   (proposal_branch);
 # - nothing fetches: the run fetched every branch before it started;
 # - every write goes through the pusher: updater-push for refs (land,
-#   propose), updater-propose for pull requests and issues. An App's push
-#   starts workflows by itself, so nothing dispatches check.
+#   propose, and a deploy branch with the system built for it),
+#   updater-propose for pull requests and issues. An App's push starts
+#   workflows by itself, so nothing dispatches check.
 # Without UPDATER_TASK each of these does exactly what it did before.
 #
 # Inputs a run can be replayed at, in either place: UPDATER_NOW (epoch
@@ -368,19 +370,24 @@ proposal_branch() {
   fi
 }
 
-# updater_push <ref> <old> <new, or nothing to delete>: ask the pusher to
-# move one of the task's refs from where this run saw it, and print its
-# answer. Fails unless it pushed or, with the repository's apply off, would
-# have (a dry run: nothing changes, and dry_run is set). A push moves the
-# checkout's origin/<branch> as git push would, so a later step (cve-scan's
-# whitelist after its fast path) starts from what was pushed.
+# updater_push <ref> <old> <new, or nothing to delete> [toplevel]: ask the
+# pusher to move one of the task's refs from where this run saw it, and
+# print its answer; for a deploy branch, toplevel is the system this host
+# built from new, which the pusher wants valid on its host. Fails unless it
+# pushed or, with the repository's apply off, would have (a dry run: nothing
+# changes, and dry_run is set). A push moves the checkout's origin/<branch>
+# as git push would, so a later step (cve-scan's whitelist after its fast
+# path) starts from what was pushed.
 updater_push() {
-  local ref=$1 old=$2 new=$3 answer args tracking=refs/remotes/origin/${1#refs/heads/}
+  local ref=$1 old=$2 new=$3 toplevel=${4:-} answer args tracking=refs/remotes/origin/${1#refs/heads/}
   args=(--task "$UPDATER_TASK" --ref "$ref" --old "$old")
   if [ -n "$new" ]; then
     args+=(--new "$new")
   else
     args+=(--delete)
+  fi
+  if [ -n "$toplevel" ]; then
+    args+=(--toplevel "$toplevel")
   fi
   if ! answer=$(updater-push "${args[@]}" </dev/null); then
     echo "::error::the updater's pusher didn't move $ref: ${answer:-no answer}"
