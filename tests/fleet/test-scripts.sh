@@ -247,13 +247,18 @@ expect_exit 0 leak "over IPv6 through $hz6a and $hz6b" && expect_out '^clean'
 next4=$(printf "%s.%s.%s.%s" 185 12 64 3) longer4=$(printf "%s.%s.%s.%s" 185 12 64 10)
 expect_exit 1 leak "seen from $next4" && expect_out ":$next4"
 expect_exit 1 leak "seen from $longer4" && expect_out ":$longer4"
+# The IPv6 resolvers' /64 still points at what clusters/ lists: only the two
+# published addresses are clean.
+next6=$(printf "%s:%s:%s::%s:%s" 2a01 4ff ff00 add 3)
+expect_exit 1 leak "seen from $next6" && expect_out ":$next6"
 
 case_ "leak-check: a host's IPv6 /64 blocks however it's spelled, and only that /64"
 # The host's 2001:db8::2/64 is 2001:db8:0:0::/64, not 2001:db8::/32.
 expect_exit 1 leak "it answers on 2001:db8::1" && expect_out ':2001:db8::1'
 expect_exit 1 leak "or on 2001:0DB8:0000:0000:0000:0000:0000:0009" && expect_out ':2001:0DB8:0000'
 expect_exit 1 leak "the host's net, 2001:db8:42:7::/64" && expect_out ':2001:db8:42:7::/64'
-expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1 and ::1 are other networks" && expect_out '^clean'
+expect_exit 1 leak "its last 32 bits dotted, 2001:db8:42:7:0:0:192.0.2.1" && expect_out ':2001:db8:42:7:0:0:192.0.2.1'
+expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1, 2001:db8:42:8:0:0:192.0.2.1 and ::1 are other networks" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
 # A public address, put together so this file holds none.
