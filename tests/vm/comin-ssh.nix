@@ -197,7 +197,7 @@ in
         assert notices() == 1, notices()
         machine.succeed(
             "journalctl -t nixhost-notify -o cat --no-pager"
-            f" | grep -q 'deploy is at {tip[:12]}.*no key in this host.s allowed signers signed'"
+            f" | grep -q 'deploy is at {tip[:12]}.*which no key this host takes'"
         )
         lag()
         assert notices() == 1, "a second look at the same tip posted again"
