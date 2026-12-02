@@ -553,6 +553,78 @@ touch "$STUB/host-down"
 expect_exit nonzero doctor --only live && expect_out 'FAIL +blue +deploy-key-blue-1.*couldn.t read it' && expect_no_out 'PASS +deploy-key-blue-1'
 rm -f "$STUB/host-down"
 
+# Secrets: real sops files, encrypted to a throwaway age key.
+age-keygen -o "$WORK/age.key" 2>/dev/null
+export SOPS_AGE_KEY_FILE=$WORK/age.key
+sops_file() { # <path> <json object>
+  mkdir -p "$(dirname "$1")"
+  printf '%s' "$2" | sops encrypt --age "$(age-keygen -y "$WORK/age.key")" --input-type json --output-type yaml \
+    --filename-override "$1" /dev/stdin >"$1"
+}
+cat >"$WORK/doctor-inventory.json" <<'JSON'
+{"blue-1": {"name": "blue-1", "env": "production", "installed": true, "address": "192.0.2.10",
+  "deployKey": "file", "deployKeyFile": "/var/lib/comin/deploy_key", "deployBranch": "deploy/blue-1",
+  "secrets": {"host": ["tailscale-authkey"], "cluster": ["cloud-token", "k3s-token"]}}}
+JSON
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "tskey-auth-0123456789"}'
+sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789abcdef", "k3s-token": "6f1c0e5a9b"}'
+
+case_ "doctor: an environment's and a host's secrets that are all real values pass"
+expect_exit 3 doctor --only secrets && expect_out 'PASS +secrets-production' && expect_out 'PASS +secrets-blue-1' &&
+  expect_out '2 keys, each a real value: cloud-token k3s-token'
+
+case_ "doctor: a PENDING value in the environment's file fails, named by key, and isn't printed"
+sops_file clusters/production/secrets.yaml '{"cloud-token": "PENDING", "k3s-token": "6f1c0e5a9b"}'
+expect_exit 1 doctor --only secrets && expect_out 'FAIL +blue +secrets-production' &&
+  expect_out 'cloud-token hold a placeholder' && expect_out 'fleet secrets set production' && expect_no_out '6f1c0e5a9b'
+
+case_ "doctor: a host's PENDING or missing key fails"
+sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789abcdef", "k3s-token": "6f1c0e5a9b"}'
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "PENDING"}'
+expect_exit 1 doctor --only secrets && expect_out 'FAIL +blue +secrets-blue-1' && expect_out 'tailscale-authkey hold a placeholder'
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"other": "x"}'
+expect_exit 1 doctor --only secrets && expect_out 'has no tailscale-authkey'
+
+case_ "doctor: secrets it can't decrypt are unread, not a pass"
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "tskey-auth-0123456789"}'
+SOPS_AGE_KEY_FILE=/nonexistent expect_exit 1 doctor --only secrets && expect_out 'couldn.t decrypt' && expect_no_out 'PASS +secrets-'
+
+# fleet install's gate: every check runs, so the secrets check's line is
+# there whatever the others say; the gate refuses (2) with any FAIL.
+jq '."blue-1".installed = false | ."blue-1".ageRecipient = "'"$(age-keygen -y "$WORK/age.key")"'"' \
+  "$WORK/doctor-inventory.json" >"$WORK/install-inventory.json"
+install_gate() {
+  env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/install-inventory.json" \
+    FLEET_RECORD_DIR="$WORK/record" fleet-install blue-1 --target root@192.0.2.10
+}
+mkdir -p "$WORK/record"
+
+case_ "install gate: secrets whose values are all real pass the secrets check"
+expect_exit 2 install_gate && expect_out 'PASS +secrets ' && expect_out "none a placeholder"
+
+case_ "install gate: a PENDING value in the environment's file or the host's refuses the install, naming the key and its fix"
+sops_file clusters/production/secrets.yaml '{"cloud-token": "PENDING", "k3s-token": "6f1c0e5a9b"}'
+expect_exit 2 install_gate && expect_out 'FAIL +blue-1 +secrets ' && expect_out 'cloud-token is a placeholder' &&
+  expect_out 'fix: fleet secrets set production cloud-token' && expect_no_out '6f1c0e5a9b'
+sops_file clusters/production/secrets.yaml '{"cloud-token": "dop_v1_0123456789abcdef", "k3s-token": "6f1c0e5a9b"}'
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "REPLACE"}'
+expect_exit 2 install_gate && expect_out 'tailscale-authkey is a placeholder' && expect_out 'fix: fleet secrets host blue-1'
+
+case_ "install gate: secrets it can't decrypt are unread, not passed"
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "tskey-auth-0123456789"}'
+SOPS_AGE_KEY_FILE=/nonexistent expect_exit 2 install_gate && expect_out 'FAIL +blue-1 +secrets .*couldn.t read it' && expect_no_out 'PASS +secrets '
+
+case_ "secrets host: a key holding a placeholder counts as lacking, so the fix the gate names fixes it"
+secrets_host() { env FLEET_FLEET="$WORK/doctor-fleet.json" FLEET_INVENTORY="$WORK/install-inventory.json" fleet-secrets host blue-1; }
+printf 'creation_rules:\n  - path_regex: secrets\\.yaml$\n    age: %s\n' "$(age-keygen -y "$WORK/age.key")" >.sops.yaml
+mkdir -p install-files/blue-1/var/lib/comin && echo key >install-files/blue-1/var/lib/comin/deploy_key
+expect_exit 0 secrets_host && expect_out 'has every secret it reads from its own file: tailscale-authkey'
+sops_file clusters/production/hosts/blue-1/secrets.yaml '{"tailscale-authkey": "PENDING"}'
+# It asks for the value at a terminal, which a test hasn't got.
+expect_exit nonzero secrets_host && expect_out 'lacks, or holds a placeholder for: tailscale-authkey'
+SOPS_AGE_KEY_FILE=/nonexistent expect_exit 1 secrets_host && expect_out "couldn't decrypt"
+rm -r .sops.yaml install-files
+
 # ---------------------------------------------------------------- fleet init
 
 stub nix '[ "$1 $2" = "flake lock" ] && [ ! -e "$STUB/lock-fails" ] && echo "{}" >flake.lock'

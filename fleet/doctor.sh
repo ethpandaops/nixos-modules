@@ -160,33 +160,52 @@ admin_webhook() {
   echo "Discord has it, named \"$name\""
 }
 
-host_secrets() {
-  local cfg=$1 host dir file key value n=0
-  host=$(host_json "$cfg") || return 2
-  dir=$(host_dir "$host")
-  file=$dir/secrets.yaml
+# secrets_values <file> <fix> <key>...: the keys the file must hold, each
+# there and none a placeholder (lib.sh's placeholder_values, decrypted with
+# your key).
+secrets_values() {
+  local file=$1 fix=$2 k status=0 found missing=()
+  shift 2
   encrypted "$file" || {
     echo "$file isn't encrypted"
-    echo "fix: fleet secrets host $cfg"
+    echo "fix: $fix"
     return 1
   }
-  mapfile -t keys < <(jq -r '.secrets.host[]?' <<<"$host")
-  for key in "${keys[@]}"; do
-    value=$(decrypted "$file" "$key") || {
-      echo "couldn't decrypt $key (your PGP key, or the key is missing)"
-      return 2
-    }
-    case "$value" in
-    "" | REPLACE | *REPLACE*)
-      echo "$key is empty or a placeholder"
-      echo "fix: fleet secrets host $cfg"
-      return 1
-      ;;
-    esac
-    n=$((n + 1))
+  for k in "$@"; do
+    yq -e "has(\"$k\")" "$file" >/dev/null 2>&1 || missing+=("$k")
   done
-  unset value
-  echo "$n keys decrypt to real values: ${keys[*]}"
+  found=$(placeholder_values "$file" "$@") || status=$?
+  [ "$status" != 2 ] || {
+    echo "couldn't decrypt $file (your key, or the file)"
+    return 2
+  }
+  if [ "${#missing[@]}" -gt 0 ] || [ "$status" = 1 ]; then
+    [ "${#missing[@]}" = 0 ] || echo "$file has no ${missing[*]}"
+    [ "$status" != 1 ] || echo "$file: $(paste -sd ' ' <<<"$found") hold a placeholder (empty, REPLACE or PENDING)"
+    echo "fix: $fix"
+    return 1
+  fi
+  echo "$file: $# keys, each a real value: $*"
+}
+
+host_secrets() {
+  local cfg=$1 host keys=()
+  host=$(host_json "$cfg") || return 2
+  read_lines keys jq -r '.secrets.host[]?' <<<"$host" || return 2
+  [ "${#keys[@]}" -gt 0 ] || {
+    echo "$cfg reads nothing from its own file"
+    return 0
+  }
+  secrets_values "$(host_dir "$host")/secrets.yaml" "fleet secrets host $cfg" "${keys[@]}"
+}
+
+# cluster_secrets <env>: the environment's file holds every key its
+# installed hosts read from it, none a placeholder.
+cluster_secrets() {
+  local env=$1 keys=()
+  # shellcheck disable=SC2016 # jq's variables
+  read_lines keys jq -r --arg e "$env" '[.[] | select(.env == $e and .installed) | .secrets.cluster[]?] | unique | .[]' "$FLEET_INVENTORY" || return 2
+  secrets_values "clusters/$env/secrets.yaml" "fleet secrets set $env <key> (fleet secrets webhook $env for admin-webhook)" "${keys[@]}"
 }
 
 if on secrets; then
@@ -194,6 +213,12 @@ if on secrets; then
     # Environments with an installed host that reads the webhook from there.
     if jq -e --arg e "$env" '[.[] | select(.env == $e and .installed and ((.secrets.cluster // []) | index("admin-webhook")))] | length > 0' "$FLEET_INVENTORY" >/dev/null; then
       check "admin-webhook-$env" "$env's admin webhook decrypts, is plain Discord, and Discord names it as the fleet's convention says" admin_webhook "$env"
+    fi
+  done
+  for env in "${envs[@]}"; do
+    # Environments whose installed hosts read something from their file.
+    if jq -e --arg e "$env" '[.[] | select(.env == $e and .installed) | .secrets.cluster[]?] | length > 0' "$FLEET_INVENTORY" >/dev/null; then
+      check "secrets-$env" "$env's own secrets decrypt to real values" cluster_secrets "$env"
     fi
   done
   for cfg in "${installed[@]}"; do
