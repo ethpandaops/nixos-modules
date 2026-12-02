@@ -16,14 +16,18 @@ from which updater-run tells a task that pushed from one that didn't.
   updater-propose --head R --title T --body-file F [--issue-body-file F]
                   [--base B] [--task T]
   updater-propose --close --head R --comment C [--base B] [--task T]
+  updater-propose --find --head R [--base B] [--task T]
 
 asks the pusher to open the pull request that proposes R (a branch under
 the task's proposal prefix) into B (by default $UPDATER_DEFAULT_BRANCH,
 the only base it takes), or update the open one, or where pull requests
 can't be opened the issue that proposes it (its text from
 --issue-body-file, by default the body); or with --close, to close R's
-open pull request or issue with the comment. It prints the answer and
-exits 0 when it was done or would have been (dry-run), 1 when it was
+open pull request or issue with the comment; or with --find, to say which
+pull request or issue is open for R, if any (action "found" with its kind
+and number, or "none"), changing nothing, with the apply off too. It
+prints the answer and exits 0 when it was done or would have been
+(dry-run), 1 when it was
 refused or failed; the answer goes to $UPDATER_ANSWERS too.
 
   client.py read-token
@@ -165,12 +169,17 @@ def propose(argv: list[str]) -> int:
     ap.add_argument("--issue-body-file", help="the issue's body, where pull requests can't be opened; default: the body")
     ap.add_argument("--close", action="store_true", help="close the open pull request or issue instead")
     ap.add_argument("--comment", help="for --close: why")
+    ap.add_argument("--find", action="store_true", help="say which pull request or issue is open for it, if any, and change nothing")
     args = ap.parse_args(argv)
     if not args.task:
         ap.error("--task is needed outside a task's run")
     if not args.base:
         ap.error("--base is needed outside a task's run")
-    if args.close:
+    if args.find:
+        if args.close or args.comment or args.title or args.body_file or args.issue_body_file:
+            ap.error("--find takes no --close, comment, title or body")
+        request = {"op": "propose", "task": args.task, "action": "find", "head": args.head, "base": args.base}
+    elif args.close:
         if not args.comment or args.title or args.body_file or args.issue_body_file:
             ap.error("--close takes a --comment, and no title or body")
         request = {"op": "propose", "task": args.task, "action": "close", "head": args.head, "base": args.base, "comment": args.comment}
@@ -179,7 +188,7 @@ def propose(argv: list[str]) -> int:
             ap.error("give --title and --body-file, or --close and --comment")
         request = {"op": "propose", "task": args.task, "action": "open", "head": args.head, "base": args.base, "title": args.title}
     try:
-        if not args.close:
+        if request["action"] == "open":
             with open(args.body_file, encoding="utf-8") as f:
                 request["body"] = f.read()
             with open(args.issue_body_file or args.body_file, encoding="utf-8") as f:

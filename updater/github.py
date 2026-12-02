@@ -22,6 +22,9 @@ WRITE = {"contents": "write"}
 # branch; an installation without pull requests proposes with an issue.
 PROPOSE = {"pull_requests": "write", "issues": "write"}
 ISSUES = {"issues": "write"}
+# Finding a branch's open pull request or issue, which changes nothing.
+FIND = {"pull_requests": "read", "issues": "read"}
+FIND_ISSUES = {"issues": "read"}
 # GitHub refuses a JWT that expires more than 10 minutes after it's issued;
 # iat is backdated a minute for clock drift, so exp stays 9 minutes out.
 BACKDATE = 60

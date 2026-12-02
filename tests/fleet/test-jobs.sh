@@ -209,18 +209,28 @@ fi
 jq -nc --arg result "$result" --arg ref "$ref" --arg old "$old" --arg new "${new:-0000000000000000000000000000000000000000}" --argjson delete "$delete" \
   '{result: $result, updates: [{ref: $ref, old: $old, new: $new, delete: $delete, proposal: ($ref | startswith("refs/heads/update/"))}]}'
 EOF
+# --find answers with the proposal's pull request open, or with none when
+# $STUB/proposal-closed says a person closed it, or with the pusher's refusal
+# when $STUB/find-refused exists; whatever the apply, as the pusher does.
 stub_file updater-propose <<'EOF'
 { printf updater-propose; printf ' %q' "$@"; echo; } >>"$JOB_LOG"
 [ -z "${GH_TOKEN:-}" ] || echo "updater-propose ran with GH_TOKEN" >>"$JOB_PROBLEMS"
+find=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --body-file) cp "$2" "$STUB/proposal-body.md" && shift 2 ;;
   --issue-body-file) cp "$2" "$STUB/proposal-issue.md" && shift 2 ;;
   --close) shift ;;
+  --find) find=true && shift ;;
   --task | --head | --base | --title | --comment) shift 2 ;;
   *) echo "updater-propose: $1?" >>"$JOB_PROBLEMS" && exit 2 ;;
   esac
 done
+if $find; then
+  if [ -e "$STUB/find-refused" ]; then echo '{"result": "refused", "reasons": ["refused by the test"]}' && exit 1; fi
+  if [ -e "$STUB/proposal-closed" ]; then echo '{"result": "ok", "action": "none"}'; else echo '{"result": "ok", "action": "found", "kind": "pull request", "number": 7}'; fi
+  exit 0
+fi
 if [ "$UPDATER_APPLY" = 1 ]; then echo '{"result": "ok", "action": "opened"}'; else echo '{"result": "dry-run"}'; fi
 EOF
 
@@ -540,8 +550,30 @@ if [ -z "${JOBS_RECORD:-}" ]; then
     [ -n "$proposal" ] || fail_case "there's no $branch"
     run modules-stale "$mode" 0 bump-modules --build a
     expect_out "$branch already has ${MODULES_NEW:0:12}"
-    expect_none modules-stale "$mode" '^(git push|gh workflow|gh pr|updater-push|updater-propose)'
+    expect_none modules-stale "$mode" '^(git push|gh workflow|gh pr|updater-push)|^updater-propose (.* )?--(title|close)'
     [ "$(tip modules-stale "refs/heads/$branch" "${mode/updater/}")" = "$proposal" ] || fail_case "the proposal's branch was rewritten"
+    if [ "$mode" = updater ]; then
+      # The pusher said its pull request is open: that's what left it.
+      expect_line modules-stale updater "updater-propose $(q --task daily --find --head "refs/heads/$branch" --base master)"
+
+      case_ "bump-modules under the updater, its proposal closed with the branch left: proposed again, from that branch as it is"
+      git -C "$WORK/modules-stale/updater" checkout -q -f --detach refs/remotes/origin/master
+      touch "$STUB/proposal-closed"
+      run modules-stale updater 0 bump-modules --build a
+      rm "$STUB/proposal-closed"
+      expect_out "$branch is there already"
+      expect_part modules-stale updater "updater-propose $(q --task daily --head "refs/heads/$branch" --base master --title)"
+      expect_none modules-stale updater '^updater-push'
+      [ "$(tip modules-stale "refs/heads/$branch")" = "$proposal" ] || fail_case "the proposal's branch was rewritten"
+
+      case_ "bump-modules under the updater, when the pusher won't say whether the proposal is open: fails, and proposes nothing"
+      git -C "$WORK/modules-stale/updater" checkout -q -f --detach refs/remotes/origin/master
+      touch "$STUB/find-refused"
+      run modules-stale updater 1 bump-modules --build a
+      rm "$STUB/find-refused"
+      expect_out "the updater's pusher didn't say whether $branch is proposed"
+      expect_none modules-stale updater '^updater-push|^updater-propose (.* )?--(title|close)'
+    fi
   done
   rm "$STUB/stale.workflows"
 
