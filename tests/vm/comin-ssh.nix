@@ -48,6 +48,8 @@ in
   };
 
   testScript = ''
+    import re
+
     start_all()
     gitserver.wait_for_unit("sshd.service")
     gitserver.succeed(
@@ -106,6 +108,18 @@ in
             f" | select(.selected_commit_id == \"{commit}\" and .selected_commit_signed == {signed})'"
         )
 
+    # The remote gone, as when the network or the deploy key fails.
+    def remote(up):
+        if up:
+            gitserver.succeed("mv /srv/away.git /srv/config.git")
+        else:
+            gitserver.succeed("mv /srv/config.git /srv/away.git")
+
+    fetch_failed = (
+        "comin status --json | jq -e '.fetcher.git_repository_status.remotes[]"
+        " | select((.fetch_error_msg // \"\") != \"\")'"
+    )
+
     def commit(signed, message):
         sign = "-c gpg.format=ssh -c user.signingkey=/tmp/signer commit -S" if signed else "commit"
         gitserver.succeed(
@@ -130,7 +144,7 @@ in
         prom = lag()
         assert "nixhost_deploy_signature_check_ok 1" in prom, prom
         assert "nixhost_deploy_tip_unsigned 1" in prom, prom
-        assert "nixhost_deploy_tip_unsigned_since_timestamp_seconds " in prom, prom
+        assert re.search(r"^nixhost_deploy_tip_unsigned_since_timestamp_seconds [0-9]+$", prom, re.M), prom
         assert notices() == 1, notices()
         machine.succeed(
             "journalctl -t nixhost-notify -o cat --no-pager"
@@ -140,18 +154,51 @@ in
         assert notices() == 1, "a second look at the same tip posted again"
 
     with subtest("a signed tip clears it"):
-        commit(True, "signed")
+        signed = commit(True, "signed")
         prom = lag()
         assert "nixhost_deploy_tip_unsigned 0" in prom, prom
         assert "nixhost_deploy_tip_unsigned_since" not in prom, prom
         machine.fail("test -e /var/lib/nixhost-deploy/unsigned-tip")
 
-    with subtest("a new unsigned tip on top is told about again"):
+    with subtest("a failed fetch isn't an unsigned tip: the check can't tell, and says so"):
+        remote(False)
+        # comin then checks no commit, and calls the signed one it chose last unsigned.
+        machine.wait_until_succeeds(f"{fetch_failed} && {selected(signed, 'false')}", timeout=60)
+        prom = lag()
+        assert "nixhost_deploy_signature_check_ok 0" in prom, prom
+        assert "nixhost_deploy_tip_unsigned" not in prom, prom
+        assert notices() == 1, notices()
+        machine.fail("test -e /var/lib/nixhost-deploy/unsigned-tip")
+        remote(True)
+        machine.wait_until_succeeds(selected(signed, "true"), timeout=60)
+
+    with subtest("a new unsigned tip on top is told about again, naming what the host runs"):
         unsigned = commit(False, "unsigned on top")
+        # What comin's post-deploy hook records once it has deployed a commit.
+        machine.succeed(f"""printf '{{"sha":"%s","at":0}}' {signed} > /var/lib/nixhost-deploy/deployed.json""")
         prom = lag()
         assert "nixhost_deploy_tip_unsigned 1" in prom, prom
         assert notices() == 2, notices()
-        machine.succeed(f"journalctl -t nixhost-notify -o cat --no-pager | grep -q 'deploy is at {unsigned[:12]}'")
+        machine.succeed(
+            "journalctl -t nixhost-notify -o cat --no-pager"
+            f" | grep -q 'deploy is at {unsigned[:12]}.*keeps running {signed[:12]}\\. A listed signer'"
+        )
+
+    with subtest("comin restarted with the remote down chooses no commit: unknown, and the noted tip is kept"):
+        noted = machine.succeed("cat /var/lib/nixhost-deploy/unsigned-tip")
+        remote(False)
+        machine.succeed("systemctl restart comin.service")
+        machine.wait_until_succeeds(fetch_failed, timeout=60)
+        machine.succeed("comin status --json | jq -e '(.fetcher.git_repository_status.selected_commit_id // \"\") == \"\"'")
+        prom = lag()
+        assert "nixhost_deploy_signature_check_ok 0" in prom, prom
+        assert "nixhost_deploy_tip_unsigned" not in prom, prom
+        assert machine.succeed("cat /var/lib/nixhost-deploy/unsigned-tip") == noted, "the noted tip changed"
+        remote(True)
+        machine.wait_until_succeeds(selected(unsigned, "false"), timeout=60)
+        prom = lag()
+        assert "nixhost_deploy_tip_unsigned 1" in prom, prom
+        assert notices() == 2, "the same tip was told about again after comin restarted"
 
     with subtest("comin unreachable: the check says it couldn't tell, not that the tip is fine"):
         machine.succeed("systemctl stop comin.service")

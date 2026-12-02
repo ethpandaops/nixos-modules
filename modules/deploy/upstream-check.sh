@@ -55,11 +55,31 @@ unsigned=""
 unsigned_file=$STATE_DIR/unsigned-tip
 if [ -n "$signed" ]; then
   signature_ok=0
+  # comin's verdict is about the branch's tip only when its last pass chose
+  # that commit: the remote it came from fetched, and the branch it came from
+  # was read at that commit. Before comin's first fetch there's no commit,
+  # and after a failed one comin checks no commit at all and calls the last
+  # one it chose unsigned. Either way, whether the tip is signed is unknown.
+  # shellcheck disable=SC2016 # jq's $s
+  current='. as $s
+    | ($s.selected_commit_id // "") as $tip
+    | [.remotes[]?
+        | select(.name == $s.selected_remote_name and (.fetch_error_msg // "") == "")
+        | (.main, .testing)
+        | objects
+        | select(.name == $s.selected_branch_name and (.error_msg // "") == "" and .commit_id == $tip)]
+    | if $tip != "" and length > 0 then $tip else "" end'
+  tip=""
   if status=$(timeout 30 comin status --json --unix-socket-path "$(setting .cominSocket)" 2>/dev/null) &&
     repo=$(jq -ce '.fetcher.git_repository_status | objects' <<<"$status" 2>/dev/null); then
+    tip=$(jq -r "$current" <<<"$repo") || tip=""
+    [ -n "$tip" ] || echo "comin's last fetch didn't choose the branch's tip, so whether it's signed is unknown"
+  else
+    echo "could not read comin's status, so whether the tip is signed is unknown"
+  fi
+  if [ -n "$tip" ]; then
     signature_ok=1
-    tip=$(jq -r '.selected_commit_id // ""' <<<"$repo")
-    if [ -n "$tip" ] && [ "$(jq -r '.selected_commit_should_be_signed' <<<"$repo")" = true ] &&
+    if [ "$(jq -r '.selected_commit_should_be_signed' <<<"$repo")" = true ] &&
       [ "$(jq -r '.selected_commit_signed' <<<"$repo")" != true ]; then
       unsigned=1
       tip_branch=$(jq -r '.selected_branch_name // ""' <<<"$repo")
@@ -73,8 +93,9 @@ if [ -n "$signed" ]; then
       [[ $noted_at =~ ^[0-9]+$ ]] || noted_at=0
       [[ $since =~ ^[0-9]+$ ]] || since=$now
       if [ $((now - noted_at)) -ge 86400 ]; then
+        running=${deployed:0:12}
         notify_admins warning "Deploy tip isn't signed" \
-          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running ${deployed:+${deployed:0:12}}${deployed:-what it runs now}. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
+          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running ${running:-what it runs now}. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
         noted_at=$now
       fi
       printf '%s %s\n%s\n' "$tip" "$noted_at" "$since" >"$unsigned_file.new" && mv "$unsigned_file.new" "$unsigned_file"
@@ -82,8 +103,6 @@ if [ -n "$signed" ]; then
       unsigned=0
       rm -f "$unsigned_file"
     fi
-  else
-    echo "could not read comin's status, so whether the tip is signed is unknown"
   fi
 fi
 
@@ -110,7 +129,7 @@ fi
     fi
   fi
   if [ -n "$signature_ok" ]; then
-    echo "# HELP nixhost_deploy_signature_check_ok Whether comin's status could be read, to tell whether the tip it selected is signed."
+    echo "# HELP nixhost_deploy_signature_check_ok Whether comin's status says whether the branch's tip is signed: 0 when it can't be read, or comin's last fetch failed or chose no commit."
     echo "# TYPE nixhost_deploy_signature_check_ok gauge"
     echo "nixhost_deploy_signature_check_ok $signature_ok"
   fi
