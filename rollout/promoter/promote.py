@@ -520,7 +520,7 @@ def updater_dry_run() -> bool:
 def notify(username: str, embed: dict, apply: bool) -> None:
     """Print, and with --apply post to the webhook too (webhook()): a
     Discord embed under the username, as nixhost-notify posts, with mentions
-    that never ping. main refuses an --apply run without the URL, or with a
+    that never ping. main refuses a run with --apply and no webhook, and a
     URL of another form, before the run."""
     text = embed["title"] + (f": {embed['description']}" if embed.get("description") else "")
     if apply and updater_dry_run():
@@ -613,13 +613,14 @@ class Promoter:
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
         self.repo_name = repository()
         # A run waits on an API that doesn't answer while a host is in flight
-        # (logic.plan_step); the actions stop as before (resume rebaselines
-        # on the cluster).
+        # (logic.plan_step). Of the actions only resume reads the cluster
+        # (its new baseline), so only resume stops; approve and abandon
+        # change the state alone.
         self.unreachable = ""
         try:
             self.cluster = load_cluster(args.context)
         except Unreachable as err:
-            if args.action != "run":
+            if args.action == "resume":
                 raise
             self.cluster, self.unreachable = logic.Cluster(nodes={}), str(err)
         self.nodes = views(self.plan, self.cluster, self.hosts)
@@ -941,7 +942,7 @@ class Promoter:
         # not be migrated yet; when none of those has its branch either,
         # it's the wrong remote or a token that can't read them. A host that
         # isn't installed yet has none, and a fleet's scheduled run covers
-        # its environments whose hosts all wait to be.
+        # its environments whose hosts all wait to be: those roll nothing.
         hosts = self.plan["hosts"]
         lost = [h for h in self.hosts if hosts[h].get("installed") is True and not refs[h]]
         if lost:
@@ -950,6 +951,12 @@ class Promoter:
                 f"{', '.join(hosts[h]['deployBranch'] for h in lost)}: check the remote, and that the token can read them"
             )
         installed = [h for h in self.hosts if hosts[h].get("installed") is not False]
+        if self.hosts and not installed:
+            # Nothing to roll, and no target to choose: one chosen now would be
+            # older than the commit `fleet install` puts on each host's
+            # branch, and halt the first real roll as no fast-forward of it.
+            print(f"{self.env}: none of {self.env}'s hosts is installed yet, so nothing rolls")
+            return 0
         if installed and not any(refs[h] for h in installed):
             branches = ", ".join(hosts[h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
             return self.fail(
@@ -1248,6 +1255,8 @@ class Reader:
                 return True
             except SystemExit as err:  # not halted, no target to abandon
                 reason = f"{request['action']} on {env}: {err}"
+            except Unreachable as err:  # resume's baseline is the cluster's
+                reason = f"{request['action']} on {env}: the cluster API doesn't answer ({err}), and resume reads its new baseline from it. Ask again once it answers"
         print(f"request {r['id']} by {who} refused: {reason}")
         failed = len(NOTIFY_FAILED)
         embed = embed_of(
@@ -1278,8 +1287,8 @@ def webhook_refused(apply: bool) -> bool:
         return True
     if apply and not url:
         print(
-            "::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook) or ROLLOUT_DISCORD_WEBHOOK_FILE: a run that moves hosts or halts a "
-            "roll without it would tell nobody. Nothing ran.",
+            "::error::No discord-webhook (the fleet's CI_WEBHOOK, or ROLLOUT_DISCORD_WEBHOOK_FILE): a run that moves hosts posts what it "
+            "does, and this one's notices would reach nobody. Nothing ran.",
             file=sys.stderr,
         )
         return True
