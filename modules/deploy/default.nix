@@ -39,6 +39,10 @@ let
       # Such as 26.05.20261121.94c3211, with the nixpkgs commit date.
       nixosVersion = config.system.nixos.version;
       healthCheck = { inherit (hc) enable; };
+      # Whether comin deploys only signed commits: the lag check then reports
+      # a tip it skipped for its signature.
+      signed = cfg.allowedSignersFile != null;
+      cominSocket = config.services.comin.grpc.unix_socket_path;
     }
   );
 
@@ -92,7 +96,10 @@ let
         ]
       );
   upstreamCheck = script "nixhost-deploy-lag" (builtins.readFile ./upstream-check.sh) (
-    common ++ [ pkgs.gawk ]
+    common
+    ++ [ pkgs.gawk ]
+    # comin status: whether the tip it selected is signed.
+    ++ lib.optional (cfg.allowedSignersFile != null) config.services.comin.package
   );
 
   # The built-in health checks' commands.
@@ -190,7 +197,10 @@ in
       example = lib.literalExpression "../../allowed_signers";
       description = ''
         An OpenSSH allowed_signers file. When set, comin deploys only commits
-        signed by a key listed in it. Null deploys any commit on the branch.
+        signed by a key listed in it, and keeps running what it has when the
+        branch's tip isn't: the lag check (every 5 minutes) then sets
+        nixhost_deploy_tip_unsigned and tells the admins, once per tip and
+        again each day it stays. Null deploys any commit on the branch.
       '';
     };
 
