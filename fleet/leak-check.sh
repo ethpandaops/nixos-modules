@@ -38,9 +38,10 @@ git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
 fleet_load
 # Addresses a provider publishes in its own documentation for all its
 # customers, which a module may name (static-network's resolvers): never a
-# fleet's own, so neither a term derived from clusters/ nor a hit. Exact
-# addresses, each with its source; one joins this list as a reviewed change
-# of its own, never to let a single run through.
+# fleet's own, so never a hit, nor a term derived from clusters/. Exact
+# addresses, each with its source: an IPv6 one clusters/ lists still gives
+# its /64, so its neighbours block. One joins this list as a reviewed
+# change of its own, never to let a single run through.
 #   Hetzner's recursive name servers, IPv4 and IPv6:
 #   https://docs.hetzner.com/robot/dedicated-server/general-information/recursive-name-servers
 published='^(185\.12\.64\.[12]|2a01:4ff:ff00::add:[12])$'
@@ -119,7 +120,7 @@ trap 'rm -f "$terms" "$nets"' EXIT
 }
 # The /64 of each IPv6 address clusters/ records: another address in a
 # host's /64 points at the host as well.
-{ git grep -h -o -I -i -E "$ipv6" -- clusters || true; } | { grep -v -i -E "$published" || true; } | net64 | sort -u >"$nets"
+{ git grep -h -o -I -i -E "$ipv6" -- clusters || true; } | net64 | sort -u >"$nets"
 
 patterns=$(jq -r '.leakCheck.patterns[]' "$FLEET_FLEET")
 allow=$(jq -r '.leakCheck.allow[]' "$FLEET_FLEET")
@@ -170,7 +171,8 @@ scan() {
         grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
       fi
       grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok PUBLISHED=$published awk -F: '$2 !~ ENVIRON["IP_OK"] && $2 !~ ENVIRON["PUBLISHED"]' || true
-      grep -n -o -i -E "$ipv6" <<<"$text" | net64 "$nets" || true
+      grep -n -o -i -E "$ipv6" <<<"$text" | net64 "$nets" |
+        PUBLISHED=$published awk '{ a = tolower(substr($0, index($0, ":") + 1)) } a !~ ENVIRON["PUBLISHED"]' || true
       grep -n -o -i -E "$agent" <<<"$text" || true
     } | sort -t: -k1,1n -u
   )
