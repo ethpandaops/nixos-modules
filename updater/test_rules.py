@@ -297,6 +297,24 @@ class Rules(unittest.TestCase):
         data["nodes"]["srvos"]["locked"]["url"] = "https://example.org/elsewhere.git"
         self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "srvos.locked.url changes")
 
+    def test_lock_changes_a_path_inputs_path(self):
+        data = lock()
+        data["nodes"]["local"] = {
+            "locked": {"type": "path", "path": "/srv/a", "narHash": "sha256-3", "lastModified": 3},
+            "original": {"type": "path", "path": "/srv/a"},
+        }
+        data["nodes"]["root"]["inputs"]["local"] = "local"
+        base = self.lock_change(data)
+        self.remote["refs/heads/master"] = base
+        for part in ("locked", "original"):
+            moved = json.loads(json.dumps(data))
+            moved["nodes"]["local"][part]["path"] = "/srv/b"
+            self.refused(Update("refs/heads/master", base, self.commit({"flake.lock": text(moved)}, parent=base)), f"local.{part}.path changes")
+
+    def test_lock_adds_a_field_it_doesnt_know(self):
+        """Any field but the ones a bump moves counts as the source."""
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"submodules": True}))), "nixpkgs.locked.submodules changes")
+
     def test_lock_changes_type(self):
         self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"type": "tarball"}))), "nixpkgs.locked.type changes")
 
@@ -306,8 +324,8 @@ class Rules(unittest.TestCase):
         self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "root's inputs change")
 
     def test_lock_moves_rev_and_narhash(self):
-        data = lock(locked={"rev": "9" * 40, "narHash": "sha256-9", "lastModified": 9})
-        data["nodes"]["srvos"]["locked"].update(rev="8" * 40, narHash="sha256-8")
+        data = lock(locked={"rev": "9" * 40, "narHash": "sha256-9", "lastModified": 9}, original={"ref": "nixos-27.05"})
+        data["nodes"]["srvos"]["locked"].update(rev="8" * 40, narHash="sha256-8", revCount=8)
         self.allowed(Update("refs/heads/master", self.c1, self.lock_change(data)))
 
     def test_lock_in_a_proposal(self):

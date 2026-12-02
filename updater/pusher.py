@@ -32,11 +32,14 @@ one JSON answer line:
 
 Who asks decides what they may ask about: the peer's uid (SO_PEERCRED) is
 one repository's decider user, and a push or proposal must come from that
-task's own unit, so one task can't borrow another's rules. Every push,
-proposal and refusal is a JSON line in the journal; refusals under the rules
-are also counted in refusals.json, which the unit's ExecStopPost turns into
-updater_pusher_refusals_total. A push whose ref moved since the task read it
-lost a race, and isn't counted.
+task's own unit, so one task's job can't push or propose under another's
+rules by mistake. A repository's tasks share that user and its state
+directory, so code acting as the user can change what another task runs:
+against that, the limit is what any of the repository's tasks may push.
+Every push, proposal and refusal is a JSON line in the journal; refusals
+under the rules are also counted in refusals.json, which the unit's
+ExecStopPost turns into updater_pusher_refusals_total. A push whose ref
+moved since the task read it lost a race, and isn't counted.
 
   pusher.py <config.json>
 """

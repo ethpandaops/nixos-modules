@@ -30,8 +30,13 @@
 #
 # The jobs' code comes from the repositories they govern, so the trust line
 # is the repository: anything a task runs can act as its repository's user,
-# and so ask for that repository's read token. What it can't do is write
-# anything its task's rules refuse, read another repository, or read a key.
+# and so ask for that repository's read token. Every task of a repository
+# runs as that user in one state directory, so such code can also change
+# what another of its tasks runs next (that task's checkout, its git hooks).
+# A task's own rules hold its job to its refs against the job's mistakes;
+# against code acting as the user, the limit is what any of the
+# repository's tasks may push. What it can't do is write anything all of
+# them refuse, read another repository, or read a key.
 {
   config,
   lib,
