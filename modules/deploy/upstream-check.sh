@@ -46,11 +46,11 @@ if [ -n "$upstream" ] && [ -n "$source_head" ]; then
   fi
 fi
 
-# A tip comin won't deploy for its signature. With allowedSignersFile set,
-# comin skips a commit no listed key signed and keeps running what it has,
-# saying so only in its own journal at info level. So read comin's own
-# verdict (comin status) and say it where people look: a metric, and a
-# notice to the admins once per tip, again each day it stays.
+# A tip comin won't deploy for its signature. With allowedSignersFile or
+# gpgPublicKeyFiles set, comin skips a commit no listed key signed and keeps
+# running what it has, saying so only in its own journal at info level. So
+# read comin's own verdict (comin status) and say it where people look: a
+# metric, and a notice to the admins once per tip, again each day it stays.
 signed=$(setting .signed)
 signature_ok=""
 unsigned=""
@@ -106,7 +106,7 @@ if [ -n "$signed" ]; then
           running="its current system, which isn't that of ${deployed:0:12}, the commit it last deployed (a rollback or a switch since)"
         fi
         notify_admins warning "Deploy tip isn't signed" \
-          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running $running. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
+          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key this host takes (its allowed signers or GPG keys) signed, so comin won't deploy it: the host keeps running $running. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
         noted_at=$now
       fi
       printf '%s %s\n%s\n' "$tip" "$noted_at" "$since" >"$unsigned_file.new" && mv "$unsigned_file.new" "$unsigned_file"
@@ -145,7 +145,7 @@ fi
     echo "nixhost_deploy_signature_check_ok $signature_ok"
   fi
   if [ -n "$unsigned" ]; then
-    echo "# HELP nixhost_deploy_tip_unsigned Whether comin skipped the branch's tip because no key in the allowed signers signed it."
+    echo "# HELP nixhost_deploy_tip_unsigned Whether comin skipped the branch's tip because no key it takes (allowed signers or GPG keys) signed it."
     echo "# TYPE nixhost_deploy_tip_unsigned gauge"
     echo "nixhost_deploy_tip_unsigned $unsigned"
     if [ "$unsigned" = 1 ]; then

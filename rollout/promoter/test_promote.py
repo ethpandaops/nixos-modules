@@ -1,6 +1,7 @@
 """Tests for promote.py, the part that reads git, the cluster and Nix: a real
-git remote with SSH-signed commits, and fake `nix`, `kubectl` and `gh` on
-PATH that answer from JSON files. Run: python3 -m unittest (in this directory).
+git remote with SSH- and GPG-signed commits, and fake `nix`, `kubectl` and
+`gh` on PATH that answer from JSON files. Run: python3 -m unittest (in this
+directory).
 """
 
 import argparse
@@ -181,12 +182,14 @@ class Fleet(unittest.TestCase):
         )
 
     def commit(self, message, files, sign=True, push=False):
+        """sign: True signs with the SSH key, a GPG key's user ID with that key."""
         for name, text in files.items():
             path = self.work / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
             self.git("add", name)
-        self.git("commit", "-q", "-m", message, *([] if sign else ["--no-gpg-sign"]))
+        gpg = ["-c", "gpg.format=openpgp", "-c", f"user.signingkey={sign}"] if isinstance(sign, str) else []
+        self.git(*gpg, "commit", "-q", "-m", message, *([] if sign else ["--no-gpg-sign"]))
         if push:
             self.git("push", "-q", "origin", "master")
         return self.git("rev-parse", "HEAD")
@@ -295,6 +298,82 @@ class Promote(Fleet):
         self.assertEqual(code, 1)
         self.assertIn("not signed by an allowed key", out)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def gpg_keys(self):
+        """GPG keys without a passphrase: other, signer and unlisted; returns
+        each one's armored public key."""
+        os.environ["GNUPGHOME"] = str(self.dir / "gnupg")
+        (self.dir / "gnupg").mkdir(mode=0o700)
+        self.addCleanup(subprocess.run, ["gpgconf", "--kill", "all"], env=dict(os.environ), capture_output=True)
+        for name in ("other", "signer", "unlisted"):
+            self.sh("gpg", "--batch", "--passphrase", "", "--quick-gen-key", f"{name} <{name}@example.org>", "ed25519", "sign", "never")
+        return {name: self.sh("gpg", "--armor", "--export", f"{name}@example.org") for name in ("other", "signer", "unlisted")}
+
+    def gpg_signed(self, key):
+        """Halts or not on a commit the key signed, on top of the SSH-signed c1."""
+        c2 = self.commit("gpg", {"README": "fleet 2\n"}, sign=f"{key}@example.org", push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2") for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        return c2, *self.run_env("staging")
+
+    def test_a_commit_signed_by_a_listed_gpg_key_moves(self):
+        # One armored block of two keys, the signer's second, as gpg exports them.
+        self.gpg_keys()
+        self.plan["gpgPublicKeys"] = [self.sh("gpg", "--armor", "--export", "other@example.org", "signer@example.org")]
+        self.write("plan.json", self.plan)
+        c2, code, out = self.gpg_signed("signer")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote_ref("deploy/s1"), c2)
+
+    def test_a_commit_signed_by_an_unlisted_gpg_key_halts(self):
+        keys = self.gpg_keys()
+        self.plan["gpgPublicKeys"] = [keys["other"], keys["signer"]]
+        self.write("plan.json", self.plan)
+        c2, code, out = self.gpg_signed("unlisted")
+        self.assertEqual(code, 1)
+        self.assertIn(f"not signed by an allowed key: {c2[:12]}", out)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def test_a_gpg_key_files_second_block_counts_for_nothing_as_with_comin(self):
+        keys = self.gpg_keys()
+        self.plan["gpgPublicKeys"] = [keys["other"] + "\n" + keys["signer"]]
+        self.write("plan.json", self.plan)
+        c2, code, out = self.gpg_signed("signer")
+        self.assertEqual(code, 1)
+        self.assertIn(f"not signed by an allowed key: {c2[:12]}", out)
+
+    def test_a_gpg_key_file_that_doesnt_import_stops_the_run_before_anything_moves(self):
+        keys = self.gpg_keys()
+        self.plan["gpgPublicKeys"] = [keys["signer"], "not a key\n"]
+        self.write("plan.json", self.plan)
+        with self.assertRaisesRegex(RuntimeError, "the hosts' GPG key file 2 of 2 doesn't import"):
+            self.gpg_signed("signer")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def test_a_gpg_key_file_whose_first_block_isnt_a_key_stops_the_run(self):
+        """comin reads the first armored block alone, whatever it is: a key
+        after a signature block counts for nothing, and the file stops the
+        run as it stops comin."""
+        keys = self.gpg_keys()
+        signature = subprocess.run(
+            ["gpg", "--batch", "--armor", "--local-user", "other@example.org", "--detach-sign"], input="x\n", text=True, capture_output=True, check=True
+        ).stdout
+        self.plan["gpgPublicKeys"] = [signature + "\n" + keys["signer"]]
+        self.write("plan.json", self.plan)
+        with self.assertRaisesRegex(RuntimeError, "the hosts' GPG key file 1 of 1 doesn't import"):
+            self.gpg_signed("signer")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
+    def test_with_only_gpg_keys_an_ssh_signed_commit_halts(self):
+        keys = self.gpg_keys()
+        self.plan["allowedSigners"] = None
+        self.plan["gpgPublicKeys"] = [keys["signer"]]
+        self.write("plan.json", self.plan)
+        _, code, out = self.gpg_signed("signer")
+        self.assertEqual(code, 1)
+        # c1 alone: the GPG-signed commit on top is fine.
+        self.assertIn(f"halt s1 not signed by an allowed key: {self.c1[:12]}\n", out)
 
     def test_a_check_lookup_that_fails_stops_the_run_before_anything_moves(self):
         self.write("passed.json", [self.c0])
