@@ -81,9 +81,11 @@ fresh checkout acts on it again; one it refuses gets one notice saying who
 asked for what and why not, and its id goes into the reader's own record,
 _requests.json on the state branch. Each keeps the last 200 ids; a run older
 than the window is never acted on, which bounds what a lost record could
-replay. Runs on other branches, from other events or files are ignored. An
-action that fails (a cluster that doesn't answer a resume, a refused state
-write) stops the pass with that run unrecorded, for the next pass to try.
+replay. Runs on other branches, from other events or files are ignored. A
+resume the cluster doesn't answer is refused like any other: one notice,
+and its id recorded, so a person asks again once the cluster answers. A
+state write that fails stops the pass with that run unrecorded, for the next
+pass to try.
 """
 
 from __future__ import annotations
@@ -1279,13 +1281,15 @@ class Reader:
 
 def webhook_refused(apply: bool) -> bool:
     """Whether the notices' webhook stops the run before it reads anything:
-    none with --apply, or one that isn't a plain Discord webhook URL."""
+    none with --apply, unless the updater doesn't apply the repository
+    (updater_dry_run: nothing is posted), or one that isn't a plain Discord
+    webhook URL."""
     try:
         url = webhook()
     except OSError as err:
         print(f"::error::ROLLOUT_DISCORD_WEBHOOK_FILE can't be read ({err.strerror}), so notices would be lost. Nothing ran.", file=sys.stderr)
         return True
-    if apply and not url:
+    if apply and not url and not updater_dry_run():
         print(
             "::error::No discord-webhook (the fleet's CI_WEBHOOK, or ROLLOUT_DISCORD_WEBHOOK_FILE): a run that moves hosts posts what it "
             "does, and this one's notices would reach nobody. Nothing ran.",
