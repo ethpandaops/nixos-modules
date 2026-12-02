@@ -42,9 +42,10 @@ fleet_load
 # addresses, each with its source: an IPv6 one clusters/ lists still gives
 # its /64, so its neighbours block. One joins this list as a reviewed
 # change of its own, never to let a single run through.
+# Each is written out whole, so this line names only published addresses.
 #   Hetzner's recursive name servers, IPv4 and IPv6:
 #   https://docs.hetzner.com/robot/dedicated-server/general-information/recursive-name-servers
-published='^(185\.12\.64\.[12]|2a01:4ff:ff00::add:[12])$'
+published='^(185\.12\.64\.1|185\.12\.64\.2|2a01:4ff:ff00::add:1|2a01:4ff:ff00::add:2)$'
 
 # An IPv6 address, as written in a file or a text, its last 32 bits in
 # hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). The
