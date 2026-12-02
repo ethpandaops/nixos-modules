@@ -191,15 +191,16 @@ push, so `fleet-deploy-auto` looks every few minutes instead. It takes the
 newest commit on the default branch's first-parent history (the last 30)
 whose `check.yaml` run passed, and runs host-deploy for each of that
 commit's `autoTargets`: a tip whose check is still running or failed
-doesn't hold back an older commit that passed, and a branch that has the
-commit already stays as it is. There host-deploy fetches and pushes
+doesn't hold back an older commit that passed, even when the tip doesn't
+evaluate (only the commit that deploys is evaluated), and a branch that has
+the commit already stays as it is. There host-deploy fetches and pushes
 nothing: it checks the commit out, builds the host's system there, and asks
 `updater-push` to fast-forward the branch from where the run read it, with
 `--toplevel` the system it built. A refusal fails the run, with no second
 try. (Without `UPDATER_TASK` host-deploy issues the git commands it always
 has, which `tests/fleet/test-jobs.sh` holds it to.) Every host is tried,
-and the run fails if one failed; it deploys nothing and fails when
-`fleet.nix` names another repository than the task's, or when GitHub's
+and the run fails if one failed; it deploys nothing and fails when that
+commit's `fleet.nix` names another repository than the task's, or when GitHub's
 answer about a commit's runs can't be had or doesn't parse. It holds no
 write credential itself.
 
