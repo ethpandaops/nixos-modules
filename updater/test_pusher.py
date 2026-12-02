@@ -427,6 +427,10 @@ class Pusher(unittest.TestCase):
         status, answer = self.propose("--find", "--head", head)
         self.assertEqual((status, answer["action"]), (0, "none"), answer)
         self.assertEqual([(i["state"], i["title"]) for i in self.items()], [("closed", "flake.lock: nixpkgs 1..2")])
+        # Only the open is among what the run did, so updater-run tells it
+        # from a run that only looked.
+        recorded = [json.loads(line) for line in (self.dir / "answers.jsonl").read_text().splitlines()]
+        self.assertEqual([r["request"]["action"] for r in recorded], ["open"])
         read, write = {"pull_requests": "read", "issues": "read"}, {"pull_requests": "write", "issues": "write"}
         self.assertEqual([p for _, p in self.token_requests()], [read, write, read, read])
         self.assertEqual([json.loads(r)["action"] for r in self.journal], ["none", "opened", "found", "none"])
