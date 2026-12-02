@@ -89,9 +89,26 @@ pr_branch=$(proposal_branch "bump-$input" "$new_rev")
 proposes() {
   [ "$(git show "$1:flake.lock" | jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.rev')" = "$new_rev" ]
 }
-if [ "$mode" = pr ] && rev=$(fetched "$pr_branch" 2>/dev/null) && proposes "$rev"; then
-  echo "the $pr_branch pull request already has ${new_rev:0:12}"
-  exit 0
+# left_open: what proposes the new commit already, which the run leaves as
+# it is: the bump's branch having it, in GitHub Actions; under the updater,
+# the branch's open pull request or issue, as one a person closed, leaving
+# the branch, is proposed again from it (proposal). Nothing when neither.
+left_open() {
+  local rev found
+  rev=$(fetched "$pr_branch" 2>/dev/null) && proposes "$rev" || return 0
+  if [ -z "${UPDATER_TASK:-}" ]; then
+    echo "$pr_branch"
+    return
+  fi
+  found=$(proposal "$pr_branch" "$branch") || return 1
+  [ -z "$found" ] || echo "$found from $pr_branch"
+}
+if [ "$mode" = pr ]; then
+  open=$(left_open)
+  if [ -n "$open" ]; then
+    echo "$open already has ${new_rev:0:12}"
+    exit 0
+  fi
 fi
 nix flake lock --override-input "$input" "github:$repo/$new_rev"
 if [ "$(jq -r --arg input "$input" '.nodes[.nodes.root.inputs[$input]].locked.lastModified' flake.lock)" -le "$old_modified" ]; then
@@ -119,9 +136,12 @@ if [ -f fleet.nix ]; then
   done
 fi
 # A person may have run fleet upgrade on the proposal already: it stays.
-if [ "${#stale[@]}" -gt 0 ] && [ "$mode" != pr ] && rev=$(fetched "$pr_branch" 2>/dev/null) && proposes "$rev"; then
-  echo "$pr_branch already has ${new_rev:0:12}, for a person to run fleet upgrade on and merge"
-  exit 0
+if [ "${#stale[@]}" -gt 0 ] && [ "$mode" != pr ]; then
+  open=$(left_open)
+  if [ -n "$open" ]; then
+    echo "$open already has ${new_rev:0:12}, for a person to run fleet upgrade on and merge"
+    exit 0
+  fi
 fi
 
 message=$(mktemp)

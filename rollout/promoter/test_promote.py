@@ -1295,6 +1295,20 @@ class Task(Stubbed):
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertEqual(len(self.pushes()), 4)
 
+    def test_a_dry_run_task_needs_no_webhook(self):
+        """The task always passes --apply, and with the repository's apply
+        off nothing is posted, so no webhook is no reason to fail; applying
+        still needs one."""
+        os.environ["UPDATER_APPLY"] = "0"
+        os.environ.pop("ROLLOUT_DISCORD_WEBHOOK", None)
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.task), "--apply"), 0, self.err)
+        self.assertIn("refs/heads/deploy/s1: a dry run, as the updater doesn't apply this repository", self.log)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        os.environ["UPDATER_APPLY"] = "1"
+        self.assertEqual(self.main("--env", "staging", "--repo", str(self.task), "--apply"), 1)
+        self.assertIn("::error::No discord-webhook", self.err)
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
     def test_the_read_token_reaches_gh_alone(self):
         # A newer commit whose check hasn't passed: two lookups, one token.
         self.commit("next", {"README": "fleet 2\n"}, push=True)

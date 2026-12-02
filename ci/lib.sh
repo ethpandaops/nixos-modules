@@ -292,16 +292,25 @@ proposal_marker() {
 # the branch ("pull request #12"), or else the open issue that proposes it
 # ("issue #12"), or nothing.
 #
-# Under the updater, the pr branch is named by what it proposes, and reading
-# its pull request would take a token the task doesn't have: the branch
-# being there, as the run fetched it, is the proposal.
+# Under the updater, the pr branch is named by what it proposes, and the
+# pusher says whether a pull request or issue for it is open (the task has
+# no token that reads them): a proposal a person closed, leaving its branch,
+# is none, so the next run proposes the branch again, as GitHub Actions'
+# run opens a new pull request.
 proposal() {
-  local number
+  local number answer
   if [ -n "${UPDATER_TASK:-}" ]; then
-    if git rev-parse --verify -q "refs/remotes/origin/$1" >/dev/null; then
-      echo "the proposal $1"
-    fi
-    return 0
+    git rev-parse --verify -q "refs/remotes/origin/$1" >/dev/null || return 0
+    answer=$(updater-propose --task "$UPDATER_TASK" --find --head "refs/heads/$1" --base "$2" </dev/null) || true
+    case "$(printf '%s' "$answer" | jq -r '.action // empty' 2>/dev/null)" in
+    found) printf '%s' "$answer" | jq -r '"\(.kind) #\(.number)"' ;;
+    none) ;;
+    *)
+      echo "::error::the updater's pusher didn't say whether $1 is proposed: $(printf '%s' "$answer" | jq -c '{result, reasons}' 2>/dev/null)" >&2
+      return 1
+      ;;
+    esac
+    return
   fi
   number=$(gh pr list --head "$1" --base "$2" --state open --json number --jq '.[0].number // empty')
   if [ -n "$number" ]; then

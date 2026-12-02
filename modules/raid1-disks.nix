@@ -4,7 +4,7 @@
 # rootLevel says RAID0. GRUB installs to every disk for BIOS and to the ESP's
 # removable path for UEFI, so the server boots in either firmware mode and,
 # with a mirrored root, from either disk alone.
-# mdadm events go to the admins through nixhost-notify.
+# mdadm events that need someone go to the admins (mdadm-events.nix).
 #
 # Needs a 6.19 or newer kernel, so it defaults to pkgs.linuxPackages_latest.
 # Since 6.19 (upstream commit a4166f1c4893) a new array records its logical
@@ -20,42 +20,9 @@
 }:
 let
   cfg = config.ethpandaops.raid1;
-  # mdadm's PROGRAM: <event> <md device> [<component device>]. Events that
-  # need someone are sent with the array's /proc/mdstat lines; NewArray
-  # (every array at every boot) and RebuildNN (progress) aren't news.
-  mdadmEvent = pkgs.writeShellApplication {
-    name = "nixhost-mdadm-event";
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.gawk
-    ];
-    text = ''
-      event=$1 array=$2 member=''${3:-}
-      case "$event" in
-      Fail) severity=critical title="RAID member failed" ;;
-      FailSpare) severity=critical title="RAID spare failed while rebuilding" ;;
-      DegradedArray) severity=critical title="RAID array degraded" ;;
-      DeviceDisappeared) severity=critical title="RAID array disappeared" ;;
-      SparesMissing) severity=warning title="RAID array missing spares" ;;
-      RebuildStarted) severity=info title="RAID rebuild started" ;;
-      RebuildFinished) severity=ok title="RAID rebuild finished" ;;
-      SpareActive) severity=ok title="RAID spare in use" ;;
-      MoveSpare) severity=info title="RAID spare moved" ;;
-      TestMessage) severity=info title="RAID alert test" ;;
-      *) exit 0 ;;
-      esac
-      name=$(basename "$(readlink -f "$array")")
-      details="mdadm: $event on $array''${member:+ ($member)}"
-      if mdstat=$(awk -v md="$name" '$1 == md { found = 1 } found && NF == 0 { exit } found' /proc/mdstat) &&
-        [ -n "$mdstat" ]; then
-        details+=$'\n```\n'"$mdstat"$'\n```'
-      fi
-      exec ${lib.getExe config.ethpandaops.notify.package} --severity "$severity" --title "$title" admins "$details"
-    '';
-  };
 in
 {
-  imports = [ ./notify.nix ];
+  imports = [ ./mdadm-events.nix ];
 
   options.ethpandaops.raid1.disks = lib.mkOption {
     type = lib.types.listOf lib.types.str;
@@ -104,16 +71,7 @@ in
 
     boot.kernelPackages = lib.mkDefault pkgs.linuxPackages_latest;
 
-    # mdadm.conf is also copied into the initrd, so PROGRAM names a stable
-    # path rather than the script's store path: otherwise every change to
-    # nixhost-notify would change the initrd and ask for a reboot. Nothing
-    # runs PROGRAM in the initrd. mdadm uses the first PROGRAM line, so this
-    # one goes first.
-    environment.systemPackages = [ mdadmEvent ];
-    boot.swraid = {
-      enable = true;
-      mdadmConf = lib.mkBefore "PROGRAM /run/current-system/sw/bin/nixhost-mdadm-event";
-    };
+    boot.swraid.enable = true;
     # systemd-boot can't install to an ESP on mdadm; GRUB can.
     boot.loader.systemd-boot.enable = false;
     boot.loader.grub = {

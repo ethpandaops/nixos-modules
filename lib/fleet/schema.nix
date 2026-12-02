@@ -190,7 +190,7 @@ in
       patterns = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        description = "Extended regular expressions it treats as the fleet's own, such as its organisation's private repositories.";
+        description = "Extended regular expressions it treats as the fleet's own, beyond the one it derives: every `<owner>/nixos-<name>` repository of the fleet's owner but `<owner>/nixos-modules`.";
       };
       allow = mkOption {
         type = types.listOf types.str;
