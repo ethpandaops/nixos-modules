@@ -915,6 +915,9 @@ in
           && !(lib.hasInfix "schedule:" promoterOffFiles.".github/workflows/promote.yaml")
           && lib.hasInfix "workflow_dispatch:" promoterOffFiles.".github/workflows/promote.yaml"
           && example.fleet.webhooks.admin.production == "example-production admin"
+          # fleet.nix lists no leakCheck; the owner's nixos-* repositories are derived.
+          && example.fleet.leakCheck.patterns == [ "example/nixos-[a-z0-9-]+" ]
+          && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {
