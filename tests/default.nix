@@ -314,6 +314,46 @@ in
         "touch $out"
     );
 
+  # fleet deploy's expression for the keys a host's comin takes
+  # (fleet/deploy-keys.nix), applied to ethpandaops.deploy as a host
+  # evaluates it. It takes a missing option as none, for hosts locked to an
+  # older nixos-modules, so one that names an option the module doesn't
+  # declare reads no keys and only this shows it. Evaluated, not built.
+  deploy-keys =
+    let
+      keysOf =
+        deploy:
+        import ../fleet/deploy-keys.nix
+          (server.extendModules { modules = [ { ethpandaops.deploy = deploy; } ]; })
+          .config.ethpandaops.deploy;
+      signers = builtins.toFile "allowed_signers" "alice@example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n";
+      gpg = builtins.toFile "alice.asc" "-----BEGIN PGP PUBLIC KEY BLOCK-----\n";
+      none = keysOf { };
+      both = keysOf {
+        allowedSignersFile = signers;
+        gpgPublicKeyFiles = [ gpg ];
+      };
+      show = v: lib.escapeShellArg (builtins.toJSON v);
+    in
+    pkgs.runCommand "deploy-keys" { } (
+      if
+        none != {
+          ssh = null;
+          gpg = [ ];
+        }
+      then
+        "echo 'with no keys set it read '${show none}; exit 1"
+      else if
+        both != {
+          ssh = builtins.readFile signers;
+          gpg = [ (builtins.readFile gpg) ];
+        }
+      then
+        "echo 'with allowedSignersFile and gpgPublicKeyFiles set it read '${show both}; exit 1"
+      else
+        "touch $out"
+    );
+
   # lib.rolloutPlan over a small fleet made from the example server: the
   # order it promises (canaries cheapest group first, groups in order with
   # their lead host first, `last` groups at the end), and the JSON the
@@ -1176,6 +1216,7 @@ in
           git
           gnugrep
           gnused
+          gnupg # GPG-signed commits fleet deploy takes or refuses
           hostname
           jq
           openssh
@@ -1270,6 +1311,18 @@ in
         rev = "0123456789abcdef0123456789abcdef01234567";
         hash = "0";
       };
+      # A fleet whose deploy branches move from outside GitHub Actions gets
+      # only the check workflow, which can't push or read a secret.
+      external = self.lib.mkFleet {
+        self = { };
+        inherit nixpkgs;
+        root = ./fleet/fixtures/external;
+      };
+      externalFiles = external.fleetRender {
+        rev = "0123456789abcdef0123456789abcdef01234567";
+        hash = "0";
+      };
+      externalCheck = externalFiles.".github/workflows/check.yaml";
       # A fleet whose environments all deploy with the promoter has no deploy
       # workflow: its environment choice would have no options.
       promoterFiles =
@@ -1318,10 +1371,27 @@ in
           && example.fleet.leakCheck.patterns == [ "example/nixos-[a-z0-9-]+" ]
           && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
+          && example.ci.writer == "workflows"
+          && !(example.checks.x86_64-linux ? workflows-read-only)
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {
           inherit (example) inventory ci;
         };
+      externalViews =
+        assert lib.assertMsg (
+          external.fleetProblems == [ ]
+          && external.ci.writer == "external"
+          &&
+            lib.attrNames externalFiles == [
+              ".github/actionlint.yaml"
+              ".github/workflows/check.yaml"
+            ]
+          && !lib.hasInfix "write" externalCheck
+          && !lib.hasInfix "secrets" externalCheck
+          && !lib.hasInfix "host-deploy" externalCheck
+          && external.checks.x86_64-linux ? workflows-read-only
+        ) "a fleet with ci.writer = \"external\" generates more than a check that only reads";
+        builtins.toJSON (lib.attrNames externalFiles);
     in
     pkgs.runCommand "fleet-example"
       {
@@ -1336,13 +1406,15 @@ in
         systems = lib.mapAttrsToList (
           _: h: builtins.unsafeDiscardStringContext h.config.system.build.toplevel.drvPath
         ) example.nixosConfigurations;
-        inherit views;
+        inherit views externalViews;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
+        externalFiles = builtins.toJSON externalFiles;
         promoterOffFiles = builtins.toJSON promoterOffFiles;
         passAsFile = [
           "files"
           "promoterFiles"
+          "externalFiles"
           "promoterOffFiles"
         ];
       }
@@ -1366,6 +1438,15 @@ in
         write "$filesPath" repo
         write "$promoterFilesPath" promoter
         write "$promoterOffFilesPath" promoter-off
+        write "$externalFilesPath" external
+        # checks.workflows-read-only passes what an external fleet
+        # generates, and fails what a fleet whose workflows push generates.
+        ${lib.getExe self.packages.x86_64-linux.workflows-read-only} external
+        if ${lib.getExe self.packages.x86_64-linux.workflows-read-only} repo >read-only.out; then
+          echo "workflows-read-only passed workflows that push"; exit 1
+        fi
+        grep -q 'contents is write' read-only.out || { cat read-only.out; exit 1; }
+        echo "workflows-read-only refuses the workflows that push: $(grep -c '^FAIL' read-only.out) problems"
         n=$(jq length "$filesPath")
         echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
         touch $out
