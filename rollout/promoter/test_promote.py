@@ -1408,6 +1408,23 @@ class Requests(Stubbed):
         self.requests()
         self.assertEqual(len(self.posts), 3)
 
+    def test_with_the_cluster_api_down_approve_and_abandon_act_and_resume_is_refused(self):
+        # Only resume reads the cluster. Its refusal doesn't stop the pass:
+        # the requests after it still act.
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        (self.fake / "kubectl-down").write_text("")
+        self.dispatch(501, "production resume", hours=2)
+        self.dispatch(502, f"production approve {self.c1}", hours=1)
+        self.dispatch(503, "production abandon", hours=0.5)
+        self.assertEqual(self.requests(), 0, self.err)
+        state = self.state("production")
+        self.assertEqual((state["approved"], state["abandoned"], state["requests"]), ([self.c1], [self.c1], [502, 503]))
+        self.assertNotIn("halted", state)
+        got = self.refusals()
+        self.assertEqual([r[1] for r in got], ["`production resume`"])
+        self.assertIn("Resume on production: the cluster API doesn't answer", got[0][2])
+        self.assertEqual(self.state("_requests"), {"refused": [501]})
+
     def test_someone_not_listed_is_refused_with_one_notice(self):
         self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
         self.dispatch(301, "production resume", actor="mallory", hours=2)

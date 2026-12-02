@@ -613,13 +613,14 @@ class Promoter:
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
         self.repo_name = repository()
         # A run waits on an API that doesn't answer while a host is in flight
-        # (logic.plan_step); the actions stop as before (resume rebaselines
-        # on the cluster).
+        # (logic.plan_step). Of the actions only resume reads the cluster
+        # (its new baseline), so only resume stops; approve and abandon
+        # change the state alone.
         self.unreachable = ""
         try:
             self.cluster = load_cluster(args.context)
         except Unreachable as err:
-            if args.action != "run":
+            if args.action == "resume":
                 raise
             self.cluster, self.unreachable = logic.Cluster(nodes={}), str(err)
         self.nodes = views(self.plan, self.cluster, self.hosts)
@@ -1254,6 +1255,8 @@ class Reader:
                 return True
             except SystemExit as err:  # not halted, no target to abandon
                 reason = f"{request['action']} on {env}: {err}"
+            except Unreachable as err:  # resume's baseline is the cluster's
+                reason = f"{request['action']} on {env}: the cluster API doesn't answer ({err}), and resume reads its new baseline from it. Ask again once it answers"
         print(f"request {r['id']} by {who} refused: {reason}")
         failed = len(NOTIFY_FAILED)
         embed = embed_of(
