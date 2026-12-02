@@ -21,7 +21,7 @@ for f in "$ROOT"/fleet/*.sh; do
   { echo "#!$BASH"; cat "$ROOT/fleet/lib.sh" "$ROOT/fleet/gate.sh" "$f"; } >"$BIN/fleet-$name"
   chmod +x "$BIN/fleet-$name"
 done
-for name in fleet-plan fleet-deploy-plan; do
+for name in fleet-plan fleet-deploy-plan workflows-read-only; do
   { echo "#!$BASH"; echo "set -euo pipefail"; cat "$ROOT/ci/lib.sh" "$ROOT/ci/$name.sh"; } >"$BIN/$name"
   chmod +x "$BIN/$name"
 done

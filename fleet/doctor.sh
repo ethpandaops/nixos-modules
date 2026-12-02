@@ -47,6 +47,7 @@ on() { [[ " ${sections[*]} " == *" $1 "* ]]; }
 
 fleet_load
 repo=$(jq -er .repository "$FLEET_FLEET") || die "fleet.nix has no repository"
+writer=$(jq -er .ci.writer "$FLEET_FLEET") || die "couldn't read fleet.nix ci.writer"
 fleet=$(jq -er .name "$FLEET_FLEET")
 installed=() envs=()
 read_lines installed hosts_list '.installed' || die "couldn't list the installed hosts"
@@ -231,6 +232,29 @@ ci_webhook_secret() {
   echo "CI_WEBHOOK is set (its value can't be read back; fleet secrets ci-webhook checked it when set)"
 }
 
+# no_actions_secrets: for a fleet whose branches move from outside GitHub
+# Actions (ci.writer "external"), the repository holds no Actions secret.
+# No workflow there may read one, and one left there is readable by any
+# workflow a writer pushes.
+no_actions_secrets() {
+  local s n
+  s=$(gh_json "repos/$repo/actions/secrets") || {
+    echo "fix: this needs admin on $repo"
+    return 2
+  }
+  # A list, or it's no answer: an empty count from a missing list isn't none.
+  n=$(jq -e '.secrets | arrays | length' <<<"$s") || {
+    echo "GitHub's answer has no list of secrets"
+    return 2
+  }
+  [ "$n" = 0 ] || {
+    echo "Actions secrets on $repo ($n): $(jq -r '[.secrets[].name] | join(", ")' <<<"$s")"
+    echo "fix: delete them (gh secret delete <name> -R $repo): with fleet.nix ci.writer \"external\" no workflow may read one"
+    return 1
+  }
+  echo "no Actions secret: fleet.nix ci.writer is \"external\", and no workflow may read one"
+}
+
 deploy_keys() {
   local keys cfg missing=() n=0
   keys=$(gh_json "repos/$repo/keys") || {
@@ -322,7 +346,11 @@ deploy_branches() {
 
 if on github; then
   check repo-settings "$repo is private and can't be forked" repo_settings
-  check ci-webhook "the CI_WEBHOOK Actions secret is set" ci_webhook_secret
+  if [ "$writer" = external ]; then
+    check actions-secrets "the repository holds no Actions secret" no_actions_secrets
+  else
+    check ci-webhook "the CI_WEBHOOK Actions secret is set" ci_webhook_secret
+  fi
   check deploy-keys "each installed host has its read-only deploy key, and no key can write" deploy_keys
   # A host whose key is a file on it is compared in --live, over SSH.
   for cfg in "${installed[@]}"; do
