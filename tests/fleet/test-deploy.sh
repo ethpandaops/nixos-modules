@@ -60,14 +60,16 @@ cd "$repo" || exit 1
 export STUB=$WORK/stub
 mkdir -p "$STUB"
 cat "$repo/gpg/listed.asc" <(GNUPGHOME=$WORK/gnupg gpg --armor --export "<outsider@example.org>") >"$STUB/two-blocks.asc"
+{ echo x | GNUPGHOME=$WORK/gnupg gpg --batch --armor --local-user "<listed@example.org>" --detach-sign; GNUPGHOME=$WORK/gnupg gpg --armor --export "<outsider@example.org>"; } >"$STUB/sig-first.asc"
 # nix answers .#ci from a file, and the keys a host's comin takes at a
 # commit as the flake at that commit would: its allowedSignersFile read, from
 # that commit's allowed_signers for a host marked signed.<host> (null for the
 # others), and its gpgPublicKeyFiles read, that commit's gpg/* for a host
 # marked gpg.<host> ([ ] for the others), a file that isn't a key after
-# them for one marked gpg-bad.<host>, and one of two armored blocks,
-# `listed`'s then `outsider`'s, for one marked gpg-second.<host>. The
-# expression has to take a
+# them for one marked gpg-bad.<host>, one of two armored blocks, `listed`'s
+# then `outsider`'s, for one marked gpg-second.<host>, and one whose first
+# block is a signature and second `outsider`'s key for one marked
+# gpg-sig-first.<host>. The expression has to take a
 # missing gpgPublicKeyFiles as none: a flake locked to a nixos-modules older
 # than the option has none.
 stub nix '
@@ -90,6 +92,7 @@ case "$*" in
   fi
   [ ! -e "$STUB/gpg-bad.$h" ] || gpg=$(jq ". + [\"not a key\n\"]" <<<"$gpg")
   [ ! -e "$STUB/gpg-second.$h" ] || gpg=$(jq --rawfile two "$STUB/two-blocks.asc" ". + [\$two]" <<<"$gpg")
+  [ ! -e "$STUB/gpg-sig-first.$h" ] || gpg=$(jq --rawfile two "$STUB/sig-first.asc" ". + [\$two]" <<<"$gpg")
   jq -n --argjson ssh "$ssh" --argjson gpg "$gpg" "{gpg: \$gpg, ssh: \$ssh}" ;;
 *) echo "nix stub: no answer for $*" >&2; exit 1 ;;
 esac'
@@ -246,6 +249,13 @@ expect_exit 2 fleet-deploy staging
 expect_out "staging-a: $(git rev-parse --short=12 HEAD) isn't signed by a key comin on staging-a takes at ${one:0:12} \(gpg: "
 expect_out "staging-b: $(git rev-parse --short=12 HEAD) isn't signed by a key comin on staging-b takes at ${one:0:12} \(no SSH signature; gpg: "
 expect_no_out 'NEEDS A PERSON'
+
+case_ "a GPG key file whose first armored block is a signature is no pass, though its second holds the signer's key"
+touch "$STUB/gpg-sig-first.staging-a"
+expect_exit 2 fleet-deploy staging
+expect_out "staging-a: couldn't import GPG key 2 of the 2 comin on staging-a takes at ${one:0:12}"
+expect_no_out 'NEEDS A PERSON'
+rm "$STUB/gpg-sig-first.staging-a"
 
 case_ "a GPG key in a file's second armored block is no pass: comin reads the first alone"
 touch "$STUB/gpg-second.staging-a"
