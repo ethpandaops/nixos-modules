@@ -149,8 +149,11 @@ for hb in "${pairs[@]}"; do
       problems+=("$h: couldn't read which keys comin on $h takes at ${running:0:12}")
       continue
     fi
+    # comin reads a file's first armored block alone (gpgPublicKeyFiles), as
+    # the promoter does: a key in a later block doesn't count.
     for ((i = 0; i < gpg_keys; i++)); do
-      if ! out=$(jq -j ".gpg[$i]" <<<"$keys" | GNUPGHOME=$gnupg gpg -q --batch --import 2>&1); then
+      if ! out=$(jq -j ".gpg[$i]" <<<"$keys" | awk '!done { print } /-----END PGP PUBLIC KEY BLOCK-----/ { done = 1 }' |
+        GNUPGHOME=$gnupg gpg -q --batch --import 2>&1); then
         problems+=("$h: couldn't import GPG key $((i + 1)) of the $gpg_keys comin on $h takes at ${running:0:12}: $(tail -n 1 <<<"$out")")
         continue 2
       fi
