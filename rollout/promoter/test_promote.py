@@ -572,6 +572,11 @@ class Promote(Fleet):
         self.assertEqual(code, 0, out)
         self.assertNotIn("::error::", out)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        # No target chosen, announced or saved: hosts added later would find
+        # it older than their branches.
+        self.assertIn("staging: the plan lists no host for staging, so nothing rolls", out)
+        self.assertNotIn("Rolling", out)
+        self.assertEqual(self.state("staging"), {})
 
     def test_an_unreachable_cluster_api_is_a_wait_on_the_host_in_flight(self):
         # 30 minutes into kured's lock, whose budget is 125, and past the

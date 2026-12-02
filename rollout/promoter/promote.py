@@ -707,11 +707,15 @@ class Promoter:
                 f"{', '.join(hosts[h]['deployBranch'] for h in lost)}: check the remote, and that the token can read them"
             )
         installed = [h for h in self.hosts if hosts[h].get("installed") is not False]
-        if self.hosts and not installed:
+        if not installed:
             # Nothing to roll, and no target to choose: one chosen now would be
             # older than the commit `fleet install` puts on each host's
             # branch, and halt the first real roll as no fast-forward of it.
-            print(f"{self.env}: none of {self.env}'s hosts is installed yet, so nothing rolls")
+            # An environment the plan lists no host for is the same.
+            if self.hosts:
+                print(f"{self.env}: none of {self.env}'s hosts is installed yet, so nothing rolls")
+            else:
+                print(f"{self.env}: the plan lists no host for {self.env}, so nothing rolls")
             return 0
         if installed and not any(refs[h] for h in installed):
             branches = ", ".join(hosts[h]["deployBranch"] for h in installed[:3]) + (", …" if len(installed) > 3 else "")
