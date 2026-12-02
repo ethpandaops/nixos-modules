@@ -6,7 +6,9 @@
 #   nix run --inputs-from . nixos-modules#host-deploy -- --host <host> --sha <commit>
 # so they move with the repo's nixos-modules lock, not with the workflow's
 # pin. They use the runner's nix and git, so the checkout's credentials and
-# Nix settings apply.
+# Nix settings apply. workflows-read-only is behind one of lib.mkFleet's
+# checks instead, and `fleet deploy` runs fleet-deploy-plan and host-deploy
+# from a person's checkout.
 { pkgs, lib }:
 let
   script =
@@ -78,5 +80,13 @@ in
   # lib.mkFleet's plans, for host-fleet-plan and host-fleet-deploy-plan.
   fleet-plan = script "fleet-plan" [ ];
   fleet-deploy-plan = script "fleet-deploy-plan" [ pkgs.gh ];
+  # lib.mkFleet's checks.workflows-read-only.
+  workflows-read-only = script "workflows-read-only" (
+    with pkgs;
+    [
+      findutils
+      yq-go
+    ]
+  );
   nixos-release = script "nixos-release" [ pkgs.gh ];
 }
