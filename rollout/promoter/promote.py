@@ -161,6 +161,11 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
     return cache[sha]
 
 
+# The end of a file's first armored block, whatever its type: comin reads
+# that block alone, and doesn't start when it isn't a public key.
+FIRST_ARMOR = re.compile(r"-----END PGP [A-Z ]+-----")
+
+
 def unsigned(repo: Repo, plan: dict, commits: list[str]) -> list[str]:
     """Commits not signed by an allowed key: one in the hosts' allowed
     signers (SSH) or GPG public key files. Of a GPG key file only its first
@@ -176,12 +181,14 @@ def unsigned(repo: Repo, plan: dict, commits: list[str]) -> list[str]:
         home = Path(tmp, "gnupg")
         home.mkdir(mode=0o700)
         env = {**os.environ, "GNUPGHOME": str(home)}
-        end = "-----END PGP PUBLIC KEY BLOCK-----"
         try:
             # comin doesn't start on a file it reads no key from, so a file
             # gpg doesn't import stops the run, before anything moves.
             for i, key in enumerate(gpg, 1):
-                imported = subprocess.run(["gpg", "--batch", "--quiet", "--import"], input=key.split(end, 1)[0] + end, text=True, env=env, capture_output=True)
+                first = FIRST_ARMOR.search(key)
+                imported = subprocess.run(
+                    ["gpg", "--batch", "--quiet", "--import"], input=key[: first.end()] if first else key, text=True, env=env, capture_output=True
+                )
                 if imported.returncode != 0:
                     raise RuntimeError(f"the hosts' GPG key file {i} of {len(gpg)} doesn't import: {imported.stderr.strip()[-500:]}")
             verify = ["git", "-C", repo.path, "-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit"]
