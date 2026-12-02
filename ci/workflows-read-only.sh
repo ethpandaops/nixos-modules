@@ -68,17 +68,24 @@ permissions='
 # workflow_call's own). A property that happens to be called secrets
 # (inputs.secrets) isn't the context; a context name inside a string literal
 # counts anyway, which only ever fails a workflow that could have passed.
+# An expression ends at the first }} outside a string literal: a literal
+# may hold }} (format() escapes braces by doubling them), and quotes double
+# to escape (\x27 is the quote, which this shell string can't hold). A ${{
+# that never closes can't be read, and fails.
 # shellcheck disable=SC2016 # jq's $p, $s and $at
 secrets='
   def context: test("(^|[^A-Za-z0-9_.-])secrets([^A-Za-z0-9_-]|$)"; "i");
+  def expr: "\\$\\{\\{((?:\\x27(?:[^\\x27]|\\x27\\x27)*\\x27|[^\\x27}]|\\}(?!\\}))*)\\}\\}";
   select(length == 1 and (.[0] | type) == "object")
   | .[0]
   | (paths(strings) as $p
       | getpath($p) as $s
       | ($p | map(tostring) | join(".")) as $at
-      | ([$s | scan("\\$\\{\\{(.*?)\\}\\}"; "gp") | .[0] | select(context)]
+      | (([$s | scan(expr; "g") | .[0] | select(context)]
           + (if $p[-1] == "if" and ($s | context) then [$s] else [] end))[]
-      | "names a secret in \($at): \(gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ") | .[0:80])"),
+          | "names a secret in \($at): \(gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ") | .[0:80])"),
+        (select($s | gsub(expr; "") | contains("${{"))
+          | "has a ${{ in \($at) that never closes, so its expression can\u0027t be read")),
     (paths | select(.[-1] == "secrets")
       | "\(map(tostring) | join(".")) is a secrets key: it hands secrets to a workflow or declares them")'
 

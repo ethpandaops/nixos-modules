@@ -538,8 +538,12 @@ class Promote(Fleet):
         code, out = self.run_env("staging")
         self.assertEqual(code, 0, out)
         self.assertNotIn("::error::", out)
-        self.assertIn("no host of this environment runs NixOS yet", out)
+        self.assertIn("none of staging's hosts is installed yet", out)
         self.assertEqual(self.remote_ref("deploy/s1"), "")
+        # Quiet: no roll begun, no target saved for hosts that will be
+        # installed at a newer commit than any target chosen now.
+        self.assertNotIn("Rolling", out)
+        self.assertEqual(self.state("staging"), {})
 
     def test_an_installed_host_without_its_deploy_branch_fails_the_run(self):
         # lib.mkFleet's fleet install pushes the branch first, so an installed
@@ -749,6 +753,25 @@ class Notify(Fleet):
         os.environ["ROLLOUT_DISCORD_WEBHOOK"] = "REPLACE"
         self.assertEqual(self.main("staging")[0], 1)
 
+    def test_no_webhook_stops_a_run_that_applies_before_it_does_anything(self):
+        code, err = self.main("staging")
+        self.assertEqual(code, 1)
+        self.assertIn("No discord-webhook", err)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.state("staging"), {})
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+        os.environ["ROLLOUT_DISCORD_WEBHOOK"] = ""
+        self.assertEqual(self.main("staging")[0], 1)
+
+    def test_a_dry_run_needs_no_webhook(self):
+        argv = ["host-promote", "--env", "staging", "--repo", str(self.work)]
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = promote.main()
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("(dry run)", out.getvalue())
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
+
     def test_a_refused_notice_fails_the_run_after_the_move_is_saved(self):
         os.environ["ROLLOUT_DISCORD_WEBHOOK"] = self.url("/api/webhooks/1/gone")
         code, err = self.main("staging")
@@ -764,7 +787,7 @@ class Notify(Fleet):
             with self.subTest(extra=extra):
                 code, err = self.main("production", *extra)
                 self.assertEqual(code, 1)
-                self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK", err)
+                self.assertIn("::error::No discord-webhook", err)
                 # Before it read anything: not even the plan.
                 self.assertEqual(self.nix_calls(), [])
                 self.assertEqual(self.state("production"), {})
@@ -1385,6 +1408,23 @@ class Requests(Stubbed):
         self.requests()
         self.assertEqual(len(self.posts), 3)
 
+    def test_with_the_cluster_api_down_approve_and_abandon_act_and_resume_is_refused(self):
+        # Only resume reads the cluster. Its refusal doesn't stop the pass:
+        # the requests after it still act.
+        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
+        (self.fake / "kubectl-down").write_text("")
+        self.dispatch(501, "production resume", hours=2)
+        self.dispatch(502, f"production approve {self.c1}", hours=1)
+        self.dispatch(503, "production abandon", hours=0.5)
+        self.assertEqual(self.requests(), 0, self.err)
+        state = self.state("production")
+        self.assertEqual((state["approved"], state["abandoned"], state["requests"]), ([self.c1], [self.c1], [502, 503]))
+        self.assertNotIn("halted", state)
+        got = self.refusals()
+        self.assertEqual([r[1] for r in got], ["`production resume`"])
+        self.assertIn("Resume on production: the cluster API doesn't answer", got[0][2])
+        self.assertEqual(self.state("_requests"), {"refused": [501]})
+
     def test_someone_not_listed_is_refused_with_one_notice(self):
         self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
         self.dispatch(301, "production resume", actor="mallory", hours=2)
@@ -1471,7 +1511,7 @@ class Requests(Stubbed):
         os.environ.pop("ROLLOUT_DISCORD_WEBHOOK")
         self.dispatch(701, "production resume")
         self.assertEqual(self.requests(), 1)
-        self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK", self.err)
+        self.assertIn("::error::No discord-webhook", self.err)
         self.assertEqual(self.jsonl("gh-calls"), [])
         with self.assertRaisesRegex(SystemExit, "isn't a GitHub login"):
             (self.fake / "requesters").write_text("alice bob\n")
@@ -1502,7 +1542,7 @@ class WebhookFile(Stubbed):
         secret.write_text("")
         os.environ["ROLLOUT_DISCORD_WEBHOOK_FILE"] = str(secret)
         self.assertEqual(self.main("--env", "staging", "--repo", str(self.work), "--apply"), 1)
-        self.assertIn("::error::--apply needs ROLLOUT_DISCORD_WEBHOOK (discord-webhook) or ROLLOUT_DISCORD_WEBHOOK_FILE", self.err)
+        self.assertIn("::error::No discord-webhook (the fleet's CI_WEBHOOK, or ROLLOUT_DISCORD_WEBHOOK_FILE)", self.err)
         secret.unlink()
         self.assertEqual(self.main("--env", "staging", "--repo", str(self.work)), 1)
         self.assertIn("::error::ROLLOUT_DISCORD_WEBHOOK_FILE can't be read", self.err)

@@ -85,6 +85,11 @@ in
   # lib.mkFleet's plans, for host-fleet-plan and host-fleet-deploy-plan.
   fleet-plan = script "fleet-plan" [ ];
   fleet-deploy-plan = script "fleet-deploy-plan" [ pkgs.gh ];
+  # What check deploys on master, for an updater task to poll.
+  fleet-deploy-auto = script "fleet-deploy-auto" [
+    pkgs.gh
+    host-deploy
+  ];
   # lib.mkFleet's checks.workflows-read-only.
   workflows-read-only = script "workflows-read-only" (
     with pkgs;
@@ -93,10 +98,5 @@ in
       yq-go
     ]
   );
-  # What check deploys on master, for an updater task to poll.
-  fleet-deploy-auto = script "fleet-deploy-auto" [
-    pkgs.gh
-    host-deploy
-  ];
   nixos-release = script "nixos-release" [ pkgs.gh ];
 }

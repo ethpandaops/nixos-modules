@@ -4,9 +4,11 @@
 now=$(date +%s)
 deployed=""
 deployed_at=0
+deployed_system=""
 if [ -r "$STATE_DIR/deployed.json" ]; then
   deployed=$(jq -r .sha "$STATE_DIR/deployed.json")
   deployed_at=$(jq -r .at "$STATE_DIR/deployed.json")
+  deployed_system=$(jq -r '.system // ""' "$STATE_DIR/deployed.json")
 fi
 
 branch=$(setting .branch)
@@ -93,9 +95,18 @@ if [ -n "$signed" ]; then
       [[ $noted_at =~ ^[0-9]+$ ]] || noted_at=0
       [[ $since =~ ^[0-9]+$ ]] || since=$now
       if [ $((now - noted_at)) -ge 86400 ]; then
-        running=${deployed:0:12}
+        # The commit comin last deployed is what the host runs only while its
+        # system is still the current one: a health-check rollback, or a
+        # reboot out of a test deploy, leaves deployed.json behind.
+        if [ -z "$deployed" ]; then
+          running="what it runs now"
+        elif [ "$deployed_system" = "$(readlink -f /run/current-system)" ]; then
+          running=${deployed:0:12}
+        else
+          running="its current system, which isn't that of ${deployed:0:12}, the commit it last deployed (a rollback or a switch since)"
+        fi
         notify_admins warning "Deploy tip isn't signed" \
-          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running ${running:-what it runs now}. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
+          "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key in this host's allowed signers signed, so comin won't deploy it: the host keeps running $running. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."
         noted_at=$now
       fi
       printf '%s %s\n%s\n' "$tip" "$noted_at" "$since" >"$unsigned_file.new" && mv "$unsigned_file.new" "$unsigned_file"

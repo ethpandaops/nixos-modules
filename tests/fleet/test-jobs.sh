@@ -139,7 +139,10 @@ case "$*" in
   [ ! -e "$STUB/build-fails.$host" ] || { echo "error: $host doesn't build" >&2 && exit 1; }
   ;;
 # A fleet's, from fleet.json at the checkout's commit (fleet_seed).
-"eval --json .#ci") jq -c .ci fleet.json ;;
+"eval --json .#ci")
+  ! jq -e .evalFails fleet.json >/dev/null || { echo "error: the flake doesn't evaluate" >&2 && exit 1; }
+  jq -c .ci fleet.json
+  ;;
 "eval --raw .#fleet.repository") jq -j .repository fleet.json ;;
 "eval --raw .#nixosConfigurations."*".kernel.version")
   if grep -qw linuxPackages_7_3 hosts/a.nix; then echo 7.3.5; else echo 7.1.12; fi
@@ -908,6 +911,13 @@ if has updater; then
   run auto-failed updater 0 fleet-deploy-auto
   deployed auto-failed updater two alpha bravo
 
+  case_ "fleet-deploy-auto: a tip that doesn't evaluate, whose check failed, doesn't hold back an older commit that passed"
+  seed_deploy auto-broken "" 'if .commit == "four" then .evalFails = true else . end' && no_runs
+  ran auto-broken four failed && ran auto-broken three passed
+  run auto-broken updater 0 fleet-deploy-auto
+  deployed auto-broken updater three alpha bravo
+  expect_no_out "doesn't evaluate"
+
   case_ "fleet-deploy-auto: a tip whose check passed goes to every target, even when the first fails; then the run fails"
   seed_deploy auto-partial && no_runs
   ran auto-partial four passed
@@ -939,18 +949,18 @@ if has updater; then
   ran auto-elsewhere four passed
   run auto-elsewhere updater 1 fleet-deploy-auto
   expect_out 'fleet.nix says repository = "example/fleet-b", but this is example/fleet-a'
-  deployed_nothing auto-elsewhere updater && expect_none auto-elsewhere updater '^gh '
+  deployed_nothing auto-elsewhere updater
   seed_deploy auto-elsewhere-then "" 'if .commit == "three" then .repository = "example/fleet-b" else . end' && no_runs
   ran auto-elsewhere-then four pending && ran auto-elsewhere-then three passed
   run auto-elsewhere-then updater 1 fleet-deploy-auto
   expect_out 'fleet.nix says repository = "example/fleet-b"' && deployed_nothing auto-elsewhere-then updater
 
-  case_ "fleet-deploy-auto: no installed host in an auto environment is nothing to deploy, without asking GitHub"
+  case_ "fleet-deploy-auto: no installed host in an auto environment at the commit that passed is nothing to deploy"
   seed_deploy auto-empty "" '.ci.autoTargets = []' && no_runs
+  ran auto-empty four passed
   run auto-empty updater 0 fleet-deploy-auto
-  expect_out 'No installed host in an auto environment: nothing to deploy'
-  deployed_nothing auto-empty updater && expect_none auto-empty updater '^gh '
-  [ ! -e "$STUB/read-tokens" ] || fail_case "asked the pusher for a read token"
+  expect_out "$(at auto-empty four) has no installed host in an auto environment: nothing to deploy"
+  deployed_nothing auto-empty updater
 fi
 
 if has gha && [ -z "${JOBS_RECORD:-}" ]; then

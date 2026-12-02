@@ -409,7 +409,9 @@ let
           KUBECONFIG = "/run/secrets/promoter-kubeconfig";
         };
         description = ''
-          Secrets for the command, by name: each a file on the host, such as a sops secret's path, never a Nix path or a store path (evaluation fails for either). systemd loads each with LoadCredential into the run's own credentials directory, which only the repository's user in this unit can read; no task can read the files themselves, nor the keys.
+          Secrets for the command, by name: each a file on the host, such as a sops secret's path, never a Nix path or a store path (evaluation fails for either). systemd loads each with LoadCredential into the run's credentials directory, which the repository's user can read; no task can read the files themselves, nor the keys.
+
+          A repository is the boundary a credential is kept within, not a task: every task of a repository runs as its user, so while this task runs, the repository's other tasks can read its credentials directory too. Another repository's tasks can't. That is the boundary that holds anyway: every task of a repository runs code its own flake.lock picks, so whoever controls that repository could have this task itself read the credential. Give a task a secret only if the repository it runs for may have it.
 
           The command finds each at the path in <name>_FILE: ROLLOUT_DISCORD_WEBHOOK above as $ROLLOUT_DISCORD_WEBHOOK_FILE, which is $CREDENTIALS_DIRECTORY/ROLLOUT_DISCORD_WEBHOOK. A name is an environment variable's (letters, digits and _). A program that takes a secret's path in a variable of its own gets it from environment with systemd's %d, the credentials directory: `environment.KUBECONFIG = "%d/KUBECONFIG"` for kubectl.
         '';
@@ -680,9 +682,11 @@ in
             LoadCredential = lib.mkIf (t.credentials != { }) (
               lib.mapAttrsToList (cred: path: "${cred}:${toString path}") t.credentials
             );
-            # The keys are the pusher's alone, and a task's credentials reach
-            # it only through its own credentials directory, whatever their
-            # files' modes.
+            # The keys are the pusher's alone, and credentials reach a task
+            # only through a credentials directory, whatever their files'
+            # modes: its own, or one of its repository's other tasks' while
+            # that runs (the credentials option says why that's the
+            # boundary).
             InaccessiblePaths = map (p: "-${p}") secretFiles;
             ProtectProc = "invisible";
             MemoryMax = t.memoryMax;

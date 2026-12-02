@@ -8,15 +8,17 @@
 # out, and runs host-deploy for each of that commit's autoTargets (`nix eval
 # .#ci`: every installed host of an enabled "auto" environment), as GitHub
 # Actions would have when that commit's check passed. A tip whose check is
-# still running or failed doesn't hold an older passed commit back, and a
-# branch that has the commit already stays as it is (host-deploy).
+# still running or failed doesn't hold an older passed commit back, even one
+# that doesn't evaluate: only the commit that deploys is evaluated. A branch
+# that has the commit already stays as it is (host-deploy).
 #
 # Every target is tried, and the run fails if any failed. Before anything
-# deploys, it fails when fleet.nix names another repository than GH_REPO
-# (every host's comin pulls the one fleet.nix names), and when GitHub's
-# answer about a commit's runs can't be had or doesn't parse: it never
-# deploys because something couldn't be checked. No installed host in an
-# auto environment, or no passed commit in the window, is nothing to do.
+# deploys, it fails when the commit's fleet.nix names another repository
+# than GH_REPO (every host's comin pulls the one fleet.nix names), and when
+# GitHub's answer about a commit's runs can't be had or doesn't parse: it
+# never deploys because something couldn't be checked. No installed host in
+# an auto environment at the commit, or no passed commit in the window, is
+# nothing to do.
 #
 # It holds no write credential and pushes nothing itself. Under the updater
 # (UPDATER_TASK) gh reads with the pusher's read token and host-deploy moves
@@ -35,7 +37,7 @@ fail() {
 }
 
 # plan: the checkout's autoTargets, as JSON in targets, once its fleet.nix
-# names this repository.
+# names this repository. Only ever at the commit that deploys.
 plan() {
   local ci repo
   ci=$(nix eval --json .#ci) || fail "the fleet doesn't evaluate at $(git rev-parse --short HEAD)"
@@ -45,12 +47,6 @@ plan() {
   fi
   targets=$(jq -ce '.autoTargets | arrays' <<<"$ci") || fail ".#ci has no list of autoTargets"
 }
-
-plan
-if [ "$targets" = "[]" ]; then
-  echo "No installed host in an auto environment: nothing to deploy."
-  exit 0
-fi
 
 default=${UPDATER_DEFAULT_BRANCH:-master}
 tip=$(git rev-parse --verify -q "refs/remotes/origin/$default^{commit}") || fail "the checkout has no origin/$default"
@@ -79,13 +75,11 @@ fi
 
 # The commit's own fleet.nix says which hosts take it, as the plan at that
 # commit did in GitHub Actions.
-if [ "$(git rev-parse --verify HEAD)" != "$sha" ]; then
-  git checkout -q --detach "$sha"
-  plan
-  if [ "$targets" = "[]" ]; then
-    echo "$sha has no installed host in an auto environment: nothing to deploy."
-    exit 0
-  fi
+[ "$(git rev-parse --verify HEAD)" = "$sha" ] || git checkout -q --detach "$sha"
+plan
+if [ "$targets" = "[]" ]; then
+  echo "$sha has no installed host in an auto environment: nothing to deploy."
+  exit 0
 fi
 
 echo "Deploying $sha: $(jq -r 'map("\(.host) (\(.branch))") | join(", ")' <<<"$targets")"
