@@ -192,7 +192,17 @@ cat >"$WORK/inventory.json" <<'JSON'
 {"staging-blue-007": {"name": "blue-007", "env": "staging"}}
 JSON
 mkdir -p "$repo/clusters/staging/hosts/blue-007"
-printf '{ ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f"; }\n' >"$repo/clusters/staging/hosts/blue-007/default.nix"
+cat >"$repo/clusters/staging/hosts/blue-007/default.nix" <<'NIX'
+{
+  ethpandaops.network.mac = "0a:1b:2c:3d:4e:5f";
+  ethpandaops.network.ipv6.address = "2001:db8:42:7::2/64";
+  ethpandaops.raid1Disks.disks = [
+    "/dev/disk/by-id/nvme-EXVENDOR_EXMODEL0420-00A00_XSN0TEST4242_1"
+    "/dev/disk/by-id/nvme-eui.0123456789abcdef"
+  ];
+}
+NIX
+echo '{"hardware": {"disk": [{"serial": "FCT8SN42"}, {"serial": "Not Specified"}]}}' >"$repo/clusters/staging/hosts/blue-007/facter.json"
 mkdir -p "$repo/clusters/staging/pools"
 echo '{ }' >"$repo/clusters/staging/pools/server.nix"
 echo '{ }' >"$repo/clusters/staging/pools/gpu-orion.nix"
@@ -214,6 +224,15 @@ case_ "leak-check: a host's name, the fleet's repository, a MAC from clusters/ e
 expect_exit 1 leak "fixes blue-007's boot" && expect_out 'LEAK in lines added'
 expect_exit 1 leak "as example/nixos-blue needs" && expect_out 'nixos-blue'
 expect_exit 1 leak "the card 0a:1b:2c:3d:4e:5f" && expect_out 'LEAK'
+
+case_ "leak-check: a drive's serial, model or EUI from its by-id name, a facter serial, a neighbour in a host's IPv6 /64 each block"
+expect_exit 1 leak "swapped the drive XSN0TEST4242" && expect_out ':XSN0TEST4242'
+expect_exit 1 leak "an EXMODEL0420 that failed" && expect_out ':EXMODEL0420'
+expect_exit 1 leak "eui 0123456789abcdef" && expect_out ':0123456789abcdef'
+expect_exit 1 leak "serial FCT8SN42 in smartctl" && expect_out ':FCT8SN42'
+expect_exit 1 leak "its gateway 2001:db8:42:7::1" && expect_out ':2001:db8:42:7'
+# The documentation prefix itself, another /64 and facter's filler words are clean.
+expect_exit 0 leak "addresses from 2001:db8::/32, such as 2001:db8:42:8::1, where a serial is Not Specified" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
 # A public address, put together so this file holds none.
@@ -248,6 +267,10 @@ expect_exit 1 fleet-leak-check "$pub" "$WORK/body.md" && expect_out "file $WORK/
 case_ "leak-check: what it can't read is no clean result"
 expect_exit 2 env FLEET_LEAK_BASE=origin/nowhere fleet-leak-check "$pub" && expect_no_out '^clean'
 expect_exit 2 fleet-leak-check "$pub" "$WORK/missing.md" && expect_no_out '^clean'
+# A pattern grep can't compile would otherwise match nothing, every time.
+jq '.leakCheck.patterns += ["example/(nixos-"]' "$WORK/fleet.json" >"$WORK/fleet-bad-pattern.json"
+FLEET_FLEET=$WORK/fleet-bad-pattern.json
+expect_exit 2 leak "like example/nixos-otherfleet does" && expect_out 'leakCheck.patterns' && expect_no_out '^clean'
 unset FLEET_FLEET FLEET_INVENTORY
 
 # ---------------------------------------------------------------- fleet new-host

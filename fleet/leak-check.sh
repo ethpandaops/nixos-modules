@@ -3,7 +3,8 @@
 # this fleet's: the lines a branch adds and its commit messages, from base
 # to HEAD, and the files given (a pull request's title and body, a review
 # comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
-# pools), the addresses, MACs and drive serials clusters/ records, public
+# pools), the addresses (IPv6 by their /64), MACs and drives (by-id
+# serials, models and EUIs, facter's serials) clusters/ records, public
 # IPv4 addresses, the endpoints fleet.nix points hosts at, fleet.nix's
 # leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
 # read what it checks: a clean result means it read everything.
@@ -45,6 +46,20 @@ trap 'rm -f "$terms"' EXIT
   git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters || true
   git grep -h -o -I -i -E '\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b' -- clusters || true
   git grep -h -o -I -E '\b[A-Z0-9]{2}[0-9A-Z]{8,18}\b' -- 'clusters/*.nix' 'clusters/**/*.nix' | grep -E '[0-9]' | grep -E '[A-Z]' || true
+  # Each IPv6 address's /64 (its first four groups, or up to its "::"):
+  # another address in a host's /64 points at the host as well.
+  git grep -h -o -I -i -E '\b[23][0-9a-f]{3}(:[0-9a-f]{0,4}){2,7}' -- clusters |
+    awk -F: '{ p = $1; for (i = 2; i <= 4 && $i != ""; i++) p = p ":" $i; print tolower(p) }' || true
+  # Drives by their /dev/disk/by-id names: each part of 8 or more with a
+  # digit in it (serial, model, EUI, WWN). \b doesn't split
+  # MODEL_SERIAL_1, so the pattern above misses these.
+  git grep -h -o -I -E 'by-id/[A-Za-z0-9._:-]+' -- clusters |
+    awk -F'[-_.]' '{ sub(/^by-id\//, ""); for (i = 1; i <= NF; i++) if (length($i) >= 8 && $i ~ /[0-9]/) print $i }' || true
+  # And every serial a nixos-facter report records.
+  find clusters -name facter.json -exec jq -r '.. | .serial? | strings | select(test("^[A-Za-z0-9._-]+$") and test("[0-9]"))' {} + || {
+    echo "couldn't read the serials in clusters/' facter.json reports" >&2
+    exit 2
+  }
   # The endpoints fleet.nix points hosts at.
   jq -r '(.tailnet.loginServer?, .logs.endpoint?) | select(. != null) | sub("^https?://"; "") | sub("[/:].*"; "")' "$FLEET_FLEET"
   jq -r '.leakCheck.terms[]' "$FLEET_FLEET"
@@ -56,6 +71,16 @@ trap 'rm -f "$terms"' EXIT
 
 patterns=$(jq -r '.leakCheck.patterns[]' "$FLEET_FLEET")
 allow=$(jq -r '.leakCheck.allow[]' "$FLEET_FLEET")
+# grep that can't compile one pattern matches none of them, and the scan's
+# `|| true` would hide it: on no input a sound list exits 1, a broken one 2.
+if [ -n "$patterns" ]; then
+  status=0
+  grep -E -f <(printf '%s\n' "$patterns") </dev/null || status=$?
+  [ "$status" = 1 ] || {
+    echo "fleet.nix leakCheck.patterns doesn't compile as extended regular expressions: fix it" >&2
+    exit 2
+  }
+fi
 ipv4='\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
 # An agent's thread trailer or a link to a thread. ([D] keeps this file
 # from matching itself.)
