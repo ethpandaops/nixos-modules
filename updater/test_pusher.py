@@ -99,6 +99,10 @@ class Pusher(unittest.TestCase):
         logging = mock.patch.object(pusher, "log", lambda **record: self.journal.append(json.dumps(record, sort_keys=True)))
         logging.start()
         self.addCleanup(logging.stop)
+        self.real_peer_of = pusher.peer_of
+        peer = mock.patch.object(pusher, "peer_of", lambda sock: pusher.Peer(self.real_peer_of(sock).uid, self.unit))
+        peer.start()
+        self.addCleanup(peer.stop)
 
         # The pusher's socket: each connection served in turn, as systemd
         # would start one pusher per connection.
@@ -106,24 +110,25 @@ class Pusher(unittest.TestCase):
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(self.socket_path)
         self.listener.listen()
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.acceptor = threading.Thread(target=self.accept, daemon=True)
+        self.acceptor.start()
 
     def accept(self):
-        real = pusher.peer_of
-
-        def peer_of(sock):
-            return pusher.Peer(real(sock).uid, self.unit)
-
         while True:
             try:
                 conn, _ = self.listener.accept()
             except OSError:
                 return
-            with conn, mock.patch.object(pusher, "peer_of", peer_of):
+            with conn:
                 self.pusher.serve(conn)
 
     def tearDown(self):
+        # close() alone doesn't wake a thread blocked in accept(), which
+        # could then take a later test's connection on the reused descriptor.
+        self.listener.shutdown(socket.SHUT_RDWR)
         self.listener.close()
+        self.acceptor.join(timeout=30)
+        self.assertFalse(self.acceptor.is_alive(), "the accept thread didn't stop")
         self.server.shutdown()
         self.server.server_close()
         os.environ.clear()
@@ -567,7 +572,7 @@ class Pusher(unittest.TestCase):
     def test_peer_credentials(self):
         a, b = socket.socketpair()
         with a, b:
-            peer = pusher.peer_of(b)
+            peer = self.real_peer_of(b)
             try:
                 os.close(b.getsockopt(socket.SOL_SOCKET, pusher.SO_PEERPIDFD))
                 pinned = True

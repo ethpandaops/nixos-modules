@@ -188,7 +188,9 @@ in
         assert a["rollbacks"] == "0" and a["rollback-breaker"] == "closed", a
         assert a["trial"] == "none" and a["boot-check"] == "none", a
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", a["reported-at"]), a
-        # Unchanged values aren't written again within 10 minutes.
+        # Unchanged values aren't written again within 10 minutes. Run again
+        # in a later second, so a write would change reported-at.
+        machine.wait_until_succeeds(f"[ $(date -u +%s) -gt $(date -u -d {a['reported-at']} +%s) ]")
         machine.succeed("systemctl start nixhost-node-report.service")
         assert annotations()["reported-at"] == a["reported-at"]
 

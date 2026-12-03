@@ -162,7 +162,8 @@ let
           serviceConfig.ExecStart = "${pkgs.systemd}/bin/systemd-inhibit --what=shutdown --mode=block --who=test --why=longjob ${pkgs.coreutils}/bin/sleep infinity";
         };
       };
-      # Checks the git remote, which only appears at 60 s of uptime.
+      # Checks the git remote, which only appears 30 s after the boot check
+      # starts: past the check's 20 s timeout.
       slowremote.configuration =
         { lib, ... }:
         {
@@ -171,8 +172,13 @@ let
             wantedBy = [ "multi-user.target" ];
             path = [ pkgs.git ];
             script = ''
-              until [ "$(cut -d. -f1 /proc/uptime)" -ge 60 ]; do sleep 1; done
               if [ ! -d /var/lib/remote.git ]; then
+                start=0
+                until [ "$start" != 0 ]; do
+                  sleep 1
+                  start=$(systemctl show -p ExecMainStartTimestampMonotonic --value nixhost-boot-check.service)
+                done
+                until [ $(($(cut -d. -f1 /proc/uptime) - start / 1000000)) -ge 30 ]; do sleep 1; done
                 git init -q -b deploy /tmp/remote-work
                 git -C /tmp/remote-work -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m init
                 git clone -q --bare /tmp/remote-work /var/lib/remote.git
@@ -325,9 +331,11 @@ let
           assert metric("nixhost_boot_trial") == "1"
           assert settle() == slowremote
           assert trial()["outcome"] == "confirmed", trial()
-          # 5 s apart: past healthCheck.timeout's 20 s.
-          retries = int(sh("journalctl -b -o cat -u nixhost-boot-check | grep -c 'checks failing: git-remote; retrying'"))
-          assert retries >= 6, retries
+          # Retried past healthCheck.timeout's 20 s.
+          machine.succeed("journalctl -b -o cat -u nixhost-boot-check | grep -q 'checks failing: git-remote; retrying'")
+          started = int(sh("systemctl show -p ExecMainStartTimestampMonotonic --value nixhost-boot-check"))
+          ended = int(sh("systemctl show -p ExecMainExitTimestampMonotonic --value nixhost-boot-check"))
+          assert ended - started > 25_000_000, (started, ended)
 
       with subtest("a system that comes up but fails its boot check reboots into the confirmed one, through logind"):
           unhealthy = deploy("unhealthy")
@@ -730,6 +738,11 @@ diskoLib.testLib.makeDiskoTest {
         return sh(f"awk -v s={shlex.quote(series + ' ')} 'index($0, s) == 1 {{ print $NF; exit }}' /var/lib/node-exporter/*.prom")
 
     def notices(title):
+        # journald takes logger's lines in after logger exits; once it has a
+        # mark logged now, it has every notice logged before.
+        mark = f"journal-mark-{time.monotonic_ns()}"
+        machine.succeed(f"logger -t nixhost-notify {mark}")
+        machine.wait_until_succeeds(f"journalctl -t nixhost-notify -o cat | grep -qx {mark}")
         return int(sh(f"journalctl -t nixhost-notify -o cat | grep -cF '{title}: ' || true"))
 
     def esp_members():

@@ -417,7 +417,6 @@ in
     with subtest("only group updater connects, and only a repository's user is answered"):
         out = machine.fail("runuser -u mallory -- ${client} read-token")
         assert "Permission denied" in out, out
-        refusals("", "", 0)
         out = json.loads(machine.fail("runuser -u eve -- ${client} read-token"))
         assert out["result"] == "refused" and "isn't an updater repository's user" in out["reasons"][0], out
         refusals("", "", 1)

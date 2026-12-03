@@ -12,6 +12,23 @@
 }:
 let
   revision = "0123456789abcdef0123456789abcdef01234567";
+  # While /run/slow is there, marks that it started and waits up to 30 s for
+  # the other's mark: both pass only if they run at once.
+  meet = me: other: ''
+    if [ -e /run/slow ]; then
+      touch /run/slow-${me}
+      for _ in $(seq 30); do
+        if [ -e /run/slow-${other} ]; then
+          echo "met ${other}"
+          exit 0
+        fi
+        sleep 1
+      done
+      echo "${other} didn't start alongside"
+      exit 1
+    fi
+    echo finished
+  '';
 in
 {
   name = "checks";
@@ -92,14 +109,13 @@ in
           timeout = 40;
           http = "http://127.0.0.1:8080/ready";
         };
-        # Each takes 20 s while /run/slow is there.
         slow-a = {
           kind = "readiness";
-          script = "if [ -e /run/slow ]; then sleep 20; fi; echo finished";
+          script = meet "a" "b";
         };
         slow-b = {
           kind = "readiness";
-          script = "if [ -e /run/slow ]; then sleep 20; fi; echo finished";
+          script = meet "b" "a";
         };
       };
 
@@ -194,15 +210,12 @@ in
           machine.succeed("systemctl start nixhost-test-unit.service", "rm /run/fail-file")
           assert periodic()["health"] == "ok"
 
-      with subtest("the checks run at once: two that take 20 s each finish together"):
+      with subtest("the checks run at once: two that each wait for the other both pass"):
           machine.succeed("touch /run/slow")
-          started = time.monotonic()
-          machine.succeed("systemctl start nixhost-checks.service")
-          took = time.monotonic() - started
-          print(f"two 20 s checks took {took:.1f} s")
-          assert 20 <= took < 32, took
-          assert status()["checks"]["slow-a"]["message"] == "finished"
-          machine.succeed("rm /run/slow")
+          checks = periodic()["checks"]
+          assert checks["slow-a"]["ok"] and checks["slow-a"]["message"] == "met b", checks
+          assert checks["slow-b"]["ok"] and checks["slow-b"]["message"] == "met a", checks
+          machine.succeed("rm /run/slow /run/slow-a /run/slow-b")
 
       with subtest("an outside check failing alone isn't a local failure: the deployed system gets a second try"):
           other = sh(f"readlink -f {good}/specialisation/other")

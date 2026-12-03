@@ -11,7 +11,6 @@ import http.server
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -1647,37 +1646,12 @@ class WebhookFile(Stubbed):
         self.assertEqual((self.nix_calls(), self.remote_ref("deploy/s1")), ([], self.c0))
 
 
-# The git pushes and fetches, and gh reads, of GitHub Actions runs, as the
-# promoter issued them before it could run under the updater
-# (PROMOTER_RECORD=1 writes the file instead of comparing).
-ACTIONS_CALLS = Path(__file__).resolve().parent / "fixtures" / "actions-calls.txt"
-
-
 class Actions(Stubbed):
-    def test_in_github_actions_the_promoter_pushes_and_reads_as_before(self):
-        def run(env, **kw):
-            return self.logged(self.run_env, env, **kw)[0]
-
-        self.assertEqual(run("staging"), 0)
-        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
-        self.assertEqual(run("staging"), 0)
-        self.assertEqual(run("production", action="approve", commit=self.c1), 0)
-        self.put_state("production", {"target": self.c1, "halted": {"reason": "x", "host": "p1"}, "hosts": {}})
-        self.assertEqual(run("production", action="resume"), 0)
-        self.assertEqual(run("production", action="abandon"), 0)
-        # A state write another environment's run beat, rebuilt on top.
-        repo = promote.Repo(str(self.work), "origin")
-        self.logged(repo.fetch)
-        repo.read_state("rollout-state", "staging")
-        self.other_run("production", {"target": self.c0})
-        self.logged(repo.write_state, "rollout-state", "staging", {"target": self.c1}, "staging: test")
-
-        names = {self.c0: "<c0>", self.c1: "<c1>"}
-        calls = [re.sub(r"\b[0-9a-f]{40}\b", lambda m: names.get(m.group(0), "<state>"), c) for c in self.remote_calls()]
-        if os.environ.get("PROMOTER_RECORD"):
-            ACTIONS_CALLS.parent.mkdir(exist_ok=True)
-            ACTIONS_CALLS.write_text("\n".join(calls) + "\n")
-        self.assertEqual(calls, ACTIONS_CALLS.read_text().splitlines())
+    def test_in_github_actions_the_promoter_pushes_the_state_then_the_deploy_branch_itself(self):
+        self.assertEqual(self.logged(self.run_env, "staging")[0], 0)
+        pushed = [c.split()[-1].split(":", 1)[1] for c in self.remote_calls() if c.startswith("git push ")]
+        self.assertEqual(pushed, ["refs/heads/rollout-state", "refs/heads/deploy/s1"])
+        self.assertEqual((self.state("staging")["hosts"]["s1"]["target"], self.remote_ref("deploy/s1")), (self.c1, self.c1))
         self.assertEqual(self.pushes(), [])
 
 

@@ -83,5 +83,10 @@ diskoLib.testLib.makeDiskoTest {
         machine.succeed(f"grep -q 'nixhost.trial={good.split('/')[-1]}' /proc/cmdline")
         trial = json.loads(sh("cat /var/lib/nixhost-boot/trial.json"))
         assert trial["system"] == good and trial["confirmed"] == base and trial["outcome"] == "confirmed", trial
+        # Heard once, over both boots. journald takes logger's lines in after
+        # logger exits; once it has this mark, it has every notice before it.
+        machine.succeed("logger -t nixhost-notify journal-mark-after-trial")
+        machine.wait_until_succeeds("journalctl -t nixhost-notify -o cat | grep -qx journal-mark-after-trial")
+        assert sh("journalctl -t nixhost-notify -o cat | grep -cF 'No hardware watchdog: '") == "1"
   '';
 }
