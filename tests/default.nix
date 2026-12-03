@@ -221,6 +221,59 @@ in
       touch $out
     '';
 
+  # static-network's resolvers preset becomes the host's DNS servers, a host's
+  # own networking.nameservers win over it, and with neither the module still
+  # refuses the host.
+  static-network-resolvers =
+    let
+      host =
+        extra:
+        (nixpkgs.lib.nixosSystem {
+          modules = [
+            self.nixosModules.static-network
+            {
+              nixpkgs.hostPlatform = "x86_64-linux";
+              system.stateVersion = lib.trivial.release;
+              ethpandaops.network = {
+                mac = "02:00:00:00:00:01";
+                ipv4 = {
+                  address = "192.0.2.10";
+                  gateway = "192.0.2.1";
+                };
+              };
+            }
+            extra
+          ];
+        }).config;
+      refused = c: lib.any (a: !a.assertion && lib.hasInfix "no DNS servers" a.message) c.assertions;
+      preset = host { ethpandaops.network.resolvers = "hetzner"; };
+      own = host {
+        ethpandaops.network.resolvers = "hetzner";
+        networking.nameservers = [ "192.0.2.53" ];
+      };
+      none = host { };
+      problems =
+        lib.optional (
+          preset.networking.nameservers != [
+            "185.12.64.1"
+            "185.12.64.2"
+            "2a01:4ff:ff00::add:1"
+            "2a01:4ff:ff00::add:2"
+          ]
+          || refused preset
+        ) "the hetzner preset isn't Hetzner's four resolvers"
+        ++ lib.optional (
+          own.networking.nameservers != [ "192.0.2.53" ]
+        ) "the preset overrode a host's own nameservers"
+        ++ lib.optional (!refused none) "a host with no DNS servers was accepted";
+    in
+    pkgs.runCommand "static-network-resolvers" { } (
+      if problems == [ ] then
+        "touch $out"
+      else
+        "echo ${lib.escapeShellArg (lib.concatStringsSep "; " problems)}; exit 1"
+    );
+
   # raid1-disks refuses a kernel that can't assemble arrays made by a newer one.
   raid1-rejects-old-kernel =
     let
