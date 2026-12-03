@@ -266,6 +266,9 @@ expect_exit 1 leak "its last 32 bits dotted, 2001:db8:42:7:0:0:192.0.2.1" && exp
 expect_exit 1 leak "one zero hextet as ::, 2001:db8:42:7:1:2:3::" && expect_out ':2001:db8:42:7:1:2:3::'
 expect_exit 1 leak "the host recorded that way, at 2001:db8:43:9::5" && expect_out ':2001:db8:43:9::5'
 expect_exit 1 leak "or 2001:db8:42:7::1: a colon after it" && expect_out ':2001:db8:42:7::1:'
+expect_exit 1 leak "addr:2001:db8:42:7::1, a colon before it" && expect_out ':2001:db8:42:7::1'
+expect_exit 1 leak "2001:db8:42:7:::, a colon after a trailing ::" && expect_out ':2001:db8:42:7:::'
+expect_exit 1 leak "on 2001:db8:42:7:0:0:0:1:443, all eight hextets and a port" && expect_out ':2001:db8:42:7:0:0:0:1:443'
 expect_exit 0 leak "but 2001:db8:1::5, 2001:db8:42:8::1, 2001:db8:42:8:0:0:192.0.2.1 and ::1 are other networks" && expect_out '^clean'
 
 case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent trailer each block"
