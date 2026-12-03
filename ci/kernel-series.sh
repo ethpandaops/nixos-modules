@@ -17,6 +17,12 @@
 #
 # UPDATER_NOW (epoch seconds) is the clock the 3 weeks are measured at, so a
 # run can be replayed at its inputs.
+#
+# A channel whose whole history is under 3 weeks old (GitHub lists all its
+# releases, and none is that old) has no series to judge yet: the run says
+# when its first release qualifies and passes, leaving any open proposal as
+# it is. A full page of releases with none that old, or an answer GitHub
+# didn't give, fails.
 build="" branch=master mode=push auto_merge=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -77,12 +83,39 @@ ref=$(jq -r .nodes.nixpkgs.original.ref flake.lock)
 current=$(kernel "${hosts[0]}")
 pinned=$(series "$current")
 cutoff=$(utc +%Y-%m-%dT%H:%M:%SZ "-$min_days days")
-read -r then_rev then_date < <(gh api "repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&activity_type=push&actor=nixos-channel-bot&per_page=100" \
-  --jq "[.[] | select(.timestamp <= \"$cutoff\")][0] // empty | \"\(.after) \(.timestamp)\"") || true
-# On an HTTP error gh prints the error body, whose first word isn't a commit.
-if ! [[ ${then_rev:-} =~ ^[0-9a-f]{40}$ ]]; then
-  echo "::error::no $ref release $min_days days old among the channel's last 100, or GitHub didn't answer"
+# The channel's releases, newest first, one "<commit> <time>" per line.
+# gh's exit status first: on an HTTP error it prints the error body.
+per_page=100
+if ! releases=$(gh api "repos/NixOS/nixpkgs/activity?ref=refs/heads/$ref&activity_type=push&actor=nixos-channel-bot&per_page=$per_page" \
+  --jq '.[] | "\(.after) \(.timestamp)"'); then
+  echo "::error::couldn't read $ref's releases from GitHub"
   exit 1
+fi
+if [ -z "$releases" ] || grep -qvE '^[0-9a-f]{40} [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' <<<"$releases"; then
+  echo "::error::GitHub's answer isn't a list of $ref's releases: none, or one without a commit and a time"
+  exit 1
+fi
+then_rev="" then_date=""
+while read -r rev released; do
+  if [[ ! $released > $cutoff ]]; then
+    then_rev=$rev then_date=$released
+    break
+  fi
+done <<<"$releases"
+if [ -z "$then_rev" ]; then
+  count=$(grep -c . <<<"$releases")
+  first=$(tail -n 1 <<<"$releases" | cut -d' ' -f2)
+  # A full page may have older releases past it, so it proves nothing.
+  if [ "$count" -ge "$per_page" ]; then
+    echo "::error::all $count $ref releases GitHub listed are under $min_days days old, the oldest from $first; older ones it didn't list may qualify"
+    exit 1
+  fi
+  # Fewer is the channel's whole history: a channel this young has no
+  # series to judge until its first release is old enough. An open proposal
+  # stays as it is, as nothing here says it's wrong.
+  qualifies=$(date -u -d "@$(($(date -u -d "$first" +%s) + min_days * 86400))" +%Y-%m-%dT%H:%M:%SZ)
+  echo "::notice::$ref's whole history is under $min_days days old: GitHub lists all $count of its releases, the first from $first, so none can qualify before $qualifies. Nothing to do until then."
+  exit 0
 fi
 # A kernel list that can't be read is no list: read through `< <(...)` it
 # was an empty one, "nothing to move to", which closed an open proposal.
