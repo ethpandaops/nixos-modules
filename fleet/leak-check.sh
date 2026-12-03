@@ -5,7 +5,8 @@
 # comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
 # pools), the addresses (IPv6 by their /64), MACs and drives (by-id
 # serials, models and EUIs, facter's serials) clusters/ records, public
-# IPv4 addresses, the endpoints fleet.nix points hosts at, fleet.nix's
+# IPv4 addresses but the few providers publish for everyone, the
+# endpoints fleet.nix points hosts at, fleet.nix's
 # leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
 # read what it checks: a clean result means it read everything.
 #
@@ -35,6 +36,16 @@ git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
 }
 
 fleet_load
+# Addresses a provider publishes in its own documentation for all its
+# customers, which a module may name (static-network's resolvers): never a
+# fleet's own, so never a hit, nor a term derived from clusters/. Exact
+# addresses, each with its source: an IPv6 one clusters/ lists still gives
+# its /64, so its neighbours block. One joins this list as a reviewed
+# change of its own, never to let a single run through.
+# Each is written out whole, so this line names only published addresses.
+#   Hetzner's recursive name servers, IPv4 and IPv6:
+#   https://docs.hetzner.com/robot/dedicated-server/general-information/recursive-name-servers
+published='^(185\.12\.64\.1|185\.12\.64\.2|2a01:4ff:ff00::add:1|2a01:4ff:ff00::add:2)$'
 
 # An IPv6 address, as written in a file or a text, its last 32 bits in
 # hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). It
@@ -47,11 +58,14 @@ ipv6='[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,8}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
 # host's /64 matches however an address in it is written, and only that
 # /64. A prefix shorter than /64 is a network, not an address, and is skipped.
+# With PUBLISHED set, a hit whose address, in its canonical spelling
+# (RFC 5952), matches that pattern isn't printed, however it was written.
 net64() {
   awk -v nets="${1:-}" '
     # n64 <hit>: the /64 of the hit, or, when the hit is no global unicast
     # address, of what it is without its first part, its last or both: a
-    # word or a port a colon joins to an address, or a colon after it.
+    # word or a port a colon joins to an address, or a colon after it. It
+    # sets canon to that address in its canonical spelling.
     function n64(a,   p, b, out) {
       p = 128
       if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
@@ -65,12 +79,14 @@ net64() {
       sub(/^[^:]*:/, "", b)
       return addr64(b)
     }
-    function addr64(a,   l, r, nl, nr, L, R, G, i, k, g, out) {
-      # A dotted IPv4 tail is the last two hextets; only the first four count.
+    function addr64(a,   l, r, nl, nr, L, R, G, H, O, i, k, g, out, rs, run, best, bl) {
+      # A dotted IPv4 tail is the last two hextets.
       if (index(a, ".")) {
         i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
         if (!i) return ""
-        a = substr(a, 1, i) "0:0"
+        split(substr(a, i + 1), O, ".")
+        for (k = 1; k <= 4; k++) if (O[k] + 0 > 255) return ""
+        a = substr(a, 1, i) sprintf("%x:%x", O[1] * 256 + O[2], O[3] * 256 + O[4])
       }
       if (index(a, "::")) {
         l = substr(a, 1, index(a, "::") - 1); r = substr(a, index(a, "::") + 2)
@@ -84,13 +100,26 @@ net64() {
       for (i = 1; i <= nr; i++) G[++k] = R[i]
       for (i = 1; i <= 8; i++) if (G[i] !~ /^[0-9a-f]+$/ || length(G[i]) > 4) return ""
       if (length(G[1]) != 4 || G[1] !~ /^[23]/) return ""
-      out = ""
-      for (i = 1; i <= 4; i++) { g = G[i]; sub(/^0+/, "", g); out = out (i > 1 ? ":" : "") (g == "" ? "0" : g) }
+      for (i = 1; i <= 8; i++) { g = G[i]; sub(/^0+/, "", g); H[i] = g == "" ? "0" : g }
+      out = H[1] ":" H[2] ":" H[3] ":" H[4]
+      # The longest run of two or more zero hextets, the first of equals, is "::".
+      run = 0; bl = 0
+      for (i = 1; i <= 8; i++)
+        if (H[i] == "0") { if (!run++) rs = i; if (run > bl) { bl = run; best = rs } } else run = 0
+      canon = ""
+      if (bl >= 2) {
+        for (i = 1; i < best; i++) canon = canon (i > 1 ? ":" : "") H[i]
+        canon = canon "::"
+        for (i = best + bl; i <= 8; i++) canon = canon H[i] (i < 8 ? ":" : "")
+      } else for (i = 1; i <= 8; i++) canon = canon (i > 1 ? ":" : "") H[i]
       return out
     }
     BEGIN { if (nets != "") while ((getline n < nets) > 0) mine[n] = 1 }
     nets == "" { n = n64($0); if (n != "") print n; next }
-    { n = n64(substr($0, index($0, ":") + 1)); if (n != "" && n in mine) print }'
+    {
+      n = n64(substr($0, index($0, ":") + 1))
+      if (n != "" && n in mine && (ENVIRON["PUBLISHED"] == "" || canon !~ ENVIRON["PUBLISHED"])) print
+    }'
 }
 
 terms=$(mktemp)
@@ -102,7 +131,7 @@ trap 'rm -f "$terms" "$nets"' EXIT
   jq -r 'keys[], .[].name' "$FLEET_INVENTORY"
   find clusters -path '*/pools/*.nix' -printf '%f\n' | sed 's/\.nix$//'
   # What clusters/ records about the hardware and network.
-  git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters || true
+  git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters | grep -v -E "$published" || true
   git grep -h -o -I -i -E '\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b' -- clusters || true
   git grep -h -o -I -E '\b[A-Z0-9]{2}[0-9A-Z]{8,18}\b' -- 'clusters/*.nix' 'clusters/**/*.nix' | grep -E '[0-9]' | grep -E '[A-Z]' || true
   # Drives by their /dev/disk/by-id names: each part of 8 or more with a
@@ -175,8 +204,8 @@ scan() {
       if [ -n "$patterns" ]; then
         grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
       fi
-      grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok awk -F: '$2 !~ ENVIRON["IP_OK"]' || true
-      grep -n -o -i -E "$ipv6" <<<"$text" | net64 "$nets" || true
+      grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok PUBLISHED=$published awk -F: '$2 !~ ENVIRON["IP_OK"] && $2 !~ ENVIRON["PUBLISHED"]' || true
+      grep -n -o -i -E "$ipv6" <<<"$text" | PUBLISHED=$published net64 "$nets" || true
       grep -n -o -i -E "$agent" <<<"$text" || true
     } | sort -t: -k1,1n -u
   )
