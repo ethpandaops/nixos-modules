@@ -117,8 +117,10 @@ checkout.
    Then set `"installed": true` in its `host.json` in a pull request: from
    then on the deploy workflow (or `fleet deploy`) moves its branch and the
    daily jobs build it.
-8. **Check it all.** `fleet doctor --live`: the repository, the secrets
-   (decrypted with your key, never printed; none a placeholder), GitHub (private, no forking,
+8. **Check it all.** `fleet doctor --live`, from master's tip (it fails
+   in a checkout behind it, whose own pin would run older checks): the
+   repository, the secrets (decrypted with your key, never printed; none a
+   placeholder), GitHub (private, no forking,
    `CI_WEBHOOK`, a deploy key per host, deploy branches), each webhook's
    name, the external checks, and each installed host (it runs its branch's
    tip, its health checks pass).
@@ -206,6 +208,7 @@ to fail:
 | A readiness check reported ready with an empty view of its cluster | a large JSON value in an exported variable made every later `exec` fail with "Argument list too long", and nothing failed the check | lib.sh unexports the dev shell's variables; big JSON goes through files; a pass needs evidence |
 | A promoter took any commit as one whose check passed | on an HTTP error `gh api` prints the error body to stdout, which was read as an answer | `gh_json` reads output only after `gh` exits 0 and it parses |
 | An evaluation script passed when the flake didn't evaluate | the host list was read with `2>/dev/null`, and an empty list ran zero iterations | `fleet eval-hosts` fails when it can't list the hosts or finds none |
+| `fleet doctor` in a checkout a day behind master failed checks master's version passes, and would pass what only master's version checks | it ran the checks its own flake.lock pins, against its own fleet.nix | every doctor run first fails unless the checkout has origin's master tip, with `git pull` as the fix |
 
 The rules:
 
