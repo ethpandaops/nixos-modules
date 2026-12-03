@@ -3,7 +3,8 @@
 # this fleet's: the lines a branch adds and its commit messages, from base
 # to HEAD, and the files given (a pull request's title and body, a review
 # comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
-# pools), the addresses, MACs and drive serials clusters/ records, public
+# pools), the addresses (IPv6 by their /64), MACs and drives (by-id
+# serials, models and EUIs, facter's serials) clusters/ records, public
 # IPv4 addresses, the endpoints fleet.nix points hosts at, fleet.nix's
 # leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
 # read what it checks: a clean result means it read everything.
@@ -34,8 +35,67 @@ git -C "$checkout" rev-parse --verify -q "$base" >/dev/null || {
 }
 
 fleet_load
+
+# An IPv6 address, as written in a file or a text, its last 32 bits in
+# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). It
+# starts at a hextet, as a global address does, and takes one group more
+# than an address has, so a word, a port or a colon joined to it by a
+# colon comes along whole, for net64 to set aside.
+ipv6='[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,8}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
+# net64 [nets file]: reads IPv6 addresses one a line and prints each global
+# unicast one's /64 spelled out (2001:db8:0:0), or, given a file of those,
+# reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
+# host's /64 matches however an address in it is written, and only that
+# /64. A prefix shorter than /64 is a network, not an address, and is skipped.
+net64() {
+  awk -v nets="${1:-}" '
+    # n64 <hit>: the /64 of the hit, or, when the hit is no global unicast
+    # address, of what it is without its first part, its last or both: a
+    # word or a port a colon joins to an address, or a colon after it.
+    function n64(a,   p, b, out) {
+      p = 128
+      if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
+      if (p < 64) return ""
+      a = tolower(a)
+      if ((out = addr64(a)) != "") return out
+      b = a; sub(/^[^:]*:/, "", b)
+      if ((out = addr64(b)) != "") return out
+      b = a; sub(/:[^:]*$/, "", b)
+      if ((out = addr64(b)) != "") return out
+      sub(/^[^:]*:/, "", b)
+      return addr64(b)
+    }
+    function addr64(a,   l, r, nl, nr, L, R, G, i, k, g, out) {
+      # A dotted IPv4 tail is the last two hextets; only the first four count.
+      if (index(a, ".")) {
+        i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
+        if (!i) return ""
+        a = substr(a, 1, i) "0:0"
+      }
+      if (index(a, "::")) {
+        l = substr(a, 1, index(a, "::") - 1); r = substr(a, index(a, "::") + 2)
+        if (index(r, "::")) return ""
+      } else { l = a; r = "" }
+      nl = l == "" ? 0 : split(l, L, ":"); nr = r == "" ? 0 : split(r, R, ":")
+      if (index(a, "::") ? nl + nr > 7 : nl != 8) return ""
+      k = 0
+      for (i = 1; i <= nl; i++) G[++k] = L[i]
+      for (i = 1; i <= 8 - nl - nr; i++) G[++k] = "0"
+      for (i = 1; i <= nr; i++) G[++k] = R[i]
+      for (i = 1; i <= 8; i++) if (G[i] !~ /^[0-9a-f]+$/ || length(G[i]) > 4) return ""
+      if (length(G[1]) != 4 || G[1] !~ /^[23]/) return ""
+      out = ""
+      for (i = 1; i <= 4; i++) { g = G[i]; sub(/^0+/, "", g); out = out (i > 1 ? ":" : "") (g == "" ? "0" : g) }
+      return out
+    }
+    BEGIN { if (nets != "") while ((getline n < nets) > 0) mine[n] = 1 }
+    nets == "" { n = n64($0); if (n != "") print n; next }
+    { n = n64(substr($0, index($0, ":") + 1)); if (n != "" && n in mine) print }'
+}
+
 terms=$(mktemp)
-trap 'rm -f "$terms"' EXIT
+nets=$(mktemp)
+trap 'rm -f "$terms" "$nets"' EXIT
 {
   jq -r '.name, .repository, .repoName' "$FLEET_FLEET"
   # Hosts by directory and configuration name, and pools.
@@ -45,6 +105,16 @@ trap 'rm -f "$terms"' EXIT
   git grep -h -o -I -E '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' -- clusters || true
   git grep -h -o -I -i -E '\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b' -- clusters || true
   git grep -h -o -I -E '\b[A-Z0-9]{2}[0-9A-Z]{8,18}\b' -- 'clusters/*.nix' 'clusters/**/*.nix' | grep -E '[0-9]' | grep -E '[A-Z]' || true
+  # Drives by their /dev/disk/by-id names: each part of 8 or more with a
+  # digit in it (serial, model, EUI, WWN). \b doesn't split
+  # MODEL_SERIAL_1, so the pattern above misses these.
+  git grep -h -o -I -E 'by-id/[A-Za-z0-9._:-]+' -- clusters |
+    awk -F'[-_.]' '{ sub(/^by-id\//, ""); for (i = 1; i <= NF; i++) if (length($i) >= 8 && $i ~ /[0-9]/) print $i }' || true
+  # And every serial a nixos-facter report records.
+  find clusters -name facter.json -exec jq -r '.. | .serial? | strings | select(test("^[A-Za-z0-9._-]+$") and test("[0-9]"))' {} + || {
+    echo "couldn't read the serials in clusters/' facter.json reports" >&2
+    exit 2
+  }
   # The endpoints fleet.nix points hosts at.
   jq -r '(.tailnet.loginServer?, .logs.endpoint?) | select(. != null) | sub("^https?://"; "") | sub("[/:].*"; "")' "$FLEET_FLEET"
   jq -r '.leakCheck.terms[]' "$FLEET_FLEET"
@@ -53,9 +123,22 @@ trap 'rm -f "$terms"' EXIT
   echo "no terms to look for: the fleet's names couldn't be read" >&2
   exit 2
 }
+# The /64 of each IPv6 address clusters/ records: another address in a
+# host's /64 points at the host as well.
+{ git grep -h -o -I -i -E "$ipv6" -- clusters || true; } | net64 | sort -u >"$nets"
 
 patterns=$(jq -r '.leakCheck.patterns[]' "$FLEET_FLEET")
 allow=$(jq -r '.leakCheck.allow[]' "$FLEET_FLEET")
+# grep that can't compile one pattern matches none of them, and the scan's
+# `|| true` would hide it: on no input a sound list exits 1, a broken one 2.
+if [ -n "$patterns" ]; then
+  status=0
+  grep -E -f <(printf '%s\n' "$patterns") </dev/null || status=$?
+  [ "$status" = 1 ] || {
+    echo "fleet.nix leakCheck.patterns doesn't compile as extended regular expressions: fix it" >&2
+    exit 2
+  }
+fi
 ipv4='\b([0-9]{1,3}\.){3}[0-9]{1,3}\b'
 # An agent's thread trailer or a link to a thread. ([D] keeps this file
 # from matching itself.)
@@ -93,6 +176,7 @@ scan() {
         grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
       fi
       grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok awk -F: '$2 !~ ENVIRON["IP_OK"]' || true
+      grep -n -o -i -E "$ipv6" <<<"$text" | net64 "$nets" || true
       grep -n -o -i -E "$agent" <<<"$text" || true
     } | sort -t: -k1,1n -u
   )
@@ -111,6 +195,6 @@ for f in "$@"; do
   scan "file $f" <"$f"
 done
 if [ "$fail" = 0 ]; then
-  echo "clean: $(grep -v '^+++ ' <<<"$added" | grep -c '^+' || true) added lines, $(git -C "$checkout" rev-list --count "$base..HEAD") commit messages${*:+, $*}; $(wc -l <"$terms") terms"
+  echo "clean: $(grep -v '^+++ ' <<<"$added" | grep -c '^+' || true) added lines, $(git -C "$checkout" rev-list --count "$base..HEAD") commit messages${*:+, $*}; $(wc -l <"$terms") terms, $(wc -l <"$nets") IPv6 /64s"
 fi
 exit "$fail"
