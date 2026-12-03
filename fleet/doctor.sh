@@ -14,6 +14,10 @@
 #   fleet doctor --only repo,github only those sections: a pass is PARTIAL and
 #                                   exits 3, never 0
 #
+# Every run first checks that the checkout has origin's master tip: one
+# behind it would run the checks its own flake.lock pins against an older
+# fleet.nix, and fails with `git pull` as the fix.
+#
 # Exit: 0 every check of a full run passed; 1 a check failed or couldn't
 # read; 3 a partial run passed. --live needs SSH to the hosts as
 # FLEET_SSH_USER (your GitHub login, in lower case, by default) with sudo.
@@ -104,6 +108,43 @@ built_check() {
   grep -v -e '^warning' -e '^copying' -e '^building' -e '^this derivation' -e '^  /nix/store' <<<"$out" | tail -n 15
   return 1
 }
+
+# checkout_current: the checkout has master's tip, so this run's checks and
+# the fleet.nix they read are master's. One behind it runs the doctor its
+# own flake.lock pins, which can pass what master's fails, so it fails, in
+# every section's run. Commits of its own on top (a branch that's about to
+# be a pull request) are said, not refused; uncommitted changes aren't
+# looked at.
+checkout_current() {
+  local tip behind ahead branch
+  git fetch -q origin +refs/heads/master:refs/remotes/origin/master || {
+    echo "couldn't fetch origin's master, so whether this checkout is current is unknown"
+    return 2
+  }
+  tip=$(git rev-parse --short=12 origin/master) &&
+    behind=$(git rev-list --count HEAD..origin/master) &&
+    ahead=$(git rev-list --count origin/master..HEAD) || return 2
+  if [ "$behind" != 0 ]; then
+    echo "the checkout lacks $behind of master's commits (HEAD $(git rev-parse --short=12 HEAD), master's tip $tip): this run's checks and fleet.nix are older than master's"
+    branch=$(git symbolic-ref -q --short HEAD || true)
+    if [ "$ahead" != 0 ]; then
+      echo "fix: git pull --rebase origin master, then run it again"
+    elif [ "$branch" = master ]; then
+      echo "fix: git pull --ff-only, then run it again"
+    else
+      echo "fix: git switch master && git pull --ff-only, then run it again"
+    fi
+    return 1
+  fi
+  if [ "$ahead" = 0 ]; then
+    echo "at master's tip $tip"
+  else
+    echo "master's tip $tip, with $ahead commit$([ "$ahead" = 1 ] || echo s) of its own on top"
+    echo "note: those aren't on master, so no host runs them yet"
+  fi
+}
+
+check current "the checkout has master's tip, so these are master's checks" checkout_current
 
 some_installed() {
   [ "${#installed[@]}" -gt 0 ] || {

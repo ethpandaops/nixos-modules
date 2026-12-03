@@ -83,6 +83,44 @@ expect_out '^PASS  ci-webhook' && expect_out 'CI_WEBHOOK is set' && expect_no_ou
 rm "$STUB/secrets.json"
 expect_exit 1 fleet-doctor --only github && expect_out "^FAIL  example ci-webhook  .*\(couldn't read it\)"
 
+case_ "current: a checkout at master's tip passes, in any section's run, and says the tip"
+fleet external
+secrets
+expect_exit 3 fleet-doctor --only github
+expect_out "^PASS  current  .*" && expect_out "at master's tip $(git rev-parse --short=12 HEAD)"
+
+case_ "current: a checkout behind master fails a run that otherwise passes, with git pull as the fix"
+git clone -q "$WORK/origin.git" "$WORK/other"
+git -C "$WORK/other" commit -q --allow-empty -m two
+git -C "$WORK/other" push -q origin master
+expect_exit 1 fleet-doctor --only github
+expect_out '^FAIL  example current' && expect_out "lacks 1 of master's commits" && expect_out 'fix: git pull --ff-only'
+expect_no_out 'PARTIAL PASS'
+[ "$(result current)" = "fail unread=false" ] || fail_case "result: $(result current)"
+git pull -q --ff-only origin master
+expect_exit 3 fleet-doctor --only github && expect_out '^PASS  current'
+
+case_ "current: on another branch behind master, the fix switches to master first"
+git switch -q -c old HEAD~1
+expect_exit 1 fleet-doctor --only github && expect_out 'fix: git switch master && git pull --ff-only'
+git switch -q master
+
+case_ "current: commits of its own on top of master's tip pass, and are said; behind as well fails"
+git commit -q --allow-empty -m mine
+expect_exit 3 fleet-doctor --only github && expect_out '^PASS  current' && expect_out '1 commit of its own on top'
+git -C "$WORK/other" commit -q --allow-empty -m three
+git -C "$WORK/other" push -q origin master
+expect_exit 1 fleet-doctor --only github && expect_out '^FAIL  example current' && expect_out 'fix: git pull --rebase origin master'
+git reset -q --hard HEAD~1
+git pull -q --ff-only origin master
+
+case_ "current: an origin it can't fetch is unread, not a pass"
+git remote set-url origin "$WORK/nowhere.git"
+expect_exit 1 fleet-doctor --only github && expect_out "^FAIL  example current  .*\(couldn't read it\)"
+expect_no_out '^PASS  current'
+[ "$(result current)" = "fail unread=true" ] || fail_case "result: $(result current)"
+git remote set-url origin "$WORK/origin.git"
+
 case_ "a fleet view without ci.writer stops the doctor instead of guessing"
 jq 'del(.ci)' "$WORK/fleet.json" >"$WORK/x" && mv "$WORK/x" "$WORK/fleet.json"
 expect_exit 1 fleet-doctor --only github && expect_out "couldn't read fleet.nix ci.writer"
