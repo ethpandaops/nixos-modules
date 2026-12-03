@@ -48,9 +48,11 @@ fleet_load
 published='^(185\.12\.64\.1|185\.12\.64\.2|2a01:4ff:ff00::add:1|2a01:4ff:ff00::add:2)$'
 
 # An IPv6 address, as written in a file or a text, its last 32 bits in
-# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). The
-# optional colon is a "::" after seven hextets (2001:db8:0:0:1:2:3::).
-ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}:?((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
+# hextets or as a dotted IPv4 address (2001:db8:0:0:0:0:192.0.2.1). It
+# starts at a hextet, as a global address does, and takes one group more
+# than an address has, so a word, a port or a colon joined to it by a
+# colon comes along whole, for net64 to set aside.
+ipv6='[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,8}((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # net64 [nets file]: reads IPv6 addresses one a line and prints each global
 # unicast one's /64 spelled out (2001:db8:0:0), or, given a file of those,
 # reads "<line>:<address>" hits and prints the ones whose /64 is in it. So a
@@ -60,14 +62,24 @@ ipv6='[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,7}:?((\.[0-9]{1,3}){3})?(/[0-9]{1,3})?'
 # (RFC 5952), matches that pattern isn't printed, however it was written.
 net64() {
   awk -v nets="${1:-}" '
-    # n64 returns the /64 and sets canon to the whole address, canonical.
-    function n64(a,   p, l, r, nl, nr, L, R, G, H, O, i, k, g, out, rs, run, best, bl) {
+    # n64 <hit>: the /64 of the hit, or, when the hit is no global unicast
+    # address, of what it is without its first part, its last or both: a
+    # word or a port a colon joins to an address, or a colon after it. It
+    # sets canon to that address in its canonical spelling.
+    function n64(a,   p, b, out) {
       p = 128
       if (index(a, "/")) { p = substr(a, index(a, "/") + 1) + 0; a = substr(a, 1, index(a, "/") - 1) }
       if (p < 64) return ""
       a = tolower(a)
-      # A colon after an address, as punctuation, is not part of it.
-      if (a ~ /[^:]:$/) a = substr(a, 1, length(a) - 1)
+      if ((out = addr64(a)) != "") return out
+      b = a; sub(/^[^:]*:/, "", b)
+      if ((out = addr64(b)) != "") return out
+      b = a; sub(/:[^:]*$/, "", b)
+      if ((out = addr64(b)) != "") return out
+      sub(/^[^:]*:/, "", b)
+      return addr64(b)
+    }
+    function addr64(a,   l, r, nl, nr, L, R, G, H, O, i, k, g, out, rs, run, best, bl) {
       # A dotted IPv4 tail is the last two hextets.
       if (index(a, ".")) {
         i = match(a, /:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)
