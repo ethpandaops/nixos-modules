@@ -72,7 +72,11 @@ diskoLib.testLib.makeDiskoTest {
         "nixhost-mdadm-event RebuildFinished /dev/md/root",
         "nixhost-mdadm-event SpareActive /dev/md/esp /dev/vdz2",
         "nixhost-mdadm-event MoveSpare /dev/md/esp /dev/md/root",
+        # journald takes logger's lines in after logger exits; once it has
+        # this one, it has any notice logged before.
+        "logger -t nixhost-notify marker-after-silent-events",
     )
+    machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q marker-after-silent-events")
     machine.fail("journalctl -t nixhost-notify | grep -qE 'NewArray|RebuildStarted|Rebuild40|RebuildFinished on /dev/md/root$|SpareActive|MoveSpare'")
     # A member failing for real: mdadm's own monitor finds the ESP degraded
     # and sends it, naming the array by its kernel node (/dev/mdNNN), as a

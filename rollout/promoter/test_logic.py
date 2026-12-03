@@ -449,6 +449,15 @@ class Step(unittest.TestCase):
         a = logic.plan_step(s)
         self.assertEqual((a.kind, a.data["state"]), ("halt", "breaker"))
 
+    def test_a_failing_host_with_its_breaker_closed_waits_within_its_budget(self):
+        nodes = nodes_on(OLD, **{"small-1": {"revision": TARGET, "health": "failed"}})
+        nodes["p-small-1"]["metadata"]["annotations"][logic.ANNOTATION + "rollback-breaker"] = "closed"
+        s = snapshot(
+            hosts={"p-small-1": moved(at=NOW - 60, state="deploy", stateSince=NOW - 60)}, refs={**{h: OLD for h in PROD}, "p-small-1": TARGET}, nodes=nodes
+        )
+        a = logic.plan_step(s)
+        self.assertEqual((a.kind, a.host, a.data["state"]), ("wait", "p-small-1", "deploy"))
+
     def test_halts_on_a_rollback(self):
         nodes = nodes_on(OLD, **{"small-1": dict(rollbacks=1)})
         s = snapshot(hosts={"p-small-1": moved()}, refs={**{h: OLD for h in PROD}, "p-small-1": TARGET}, nodes=nodes)
@@ -510,10 +519,17 @@ class Step(unittest.TestCase):
         self.assertIn("baking", a.reason)
 
     def test_without_group_canaries_every_host_soaks(self):
-        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET, "p-large-1": TARGET}
-        nodes = {**nodes_on(OLD), "p-small-1": node("small-1"), "p-large-1": node("large-1")}
-        hosts = {"p-small-1": moved(at=NOW - 90000, settled=NOW - 80000), "p-large-1": moved(at=NOW - 2000, settled=NOW - 600)}
+        # The last to settle is the group's second host, which with group
+        # canaries wouldn't soak but bake.
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET, "p-large-1": TARGET, "p-large-2": TARGET}
+        nodes = {**nodes_on(OLD), "p-small-1": node("small-1"), "p-large-1": node("large-1"), "p-large-2": node("large-2")}
+        hosts = {
+            "p-small-1": moved(at=NOW - 90000, settled=NOW - 80000),
+            "p-large-1": moved(at=NOW - 4000, settled=NOW - 3000),
+            "p-large-2": moved(at=NOW - 2000, settled=NOW - 600),
+        }
         a = logic.plan_step(snapshot(hosts=hosts, refs=refs, nodes=nodes))
+        self.assertEqual((a.kind, a.host), ("wait", "p-large-2"))
         self.assertIn("soaking", a.reason)
 
     def test_defers_a_host_a_pdb_would_block(self):

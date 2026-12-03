@@ -43,7 +43,7 @@
       tailnet.succeed("grep -qx 'nixhost_test 1' /tmp/metrics")
       # The fleet defaults to the host name.
       tailnet.succeed("grep -qxF 'nixhost_info{configured_environment=\"staging\",configured_fleet=\"monbox\",configured_nixhost=\"monbox\"} 1' /tmp/metrics")
-      public.fail("curl -sf --max-time 5 http://${ip 1}:9100/metrics")
       public.wait_for_open_port(22, "${ip 1}")
+      public.fail("curl -sf --max-time 5 http://${ip 1}:9100/metrics")
     '';
 }

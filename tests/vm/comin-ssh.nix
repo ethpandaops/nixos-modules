@@ -90,6 +90,7 @@ in
 
   testScript = ''
     import re
+    import time
 
     start_all()
     gitserver.wait_for_unit("sshd.service")
@@ -139,6 +140,11 @@ in
         return machine.succeed("cat /var/lib/node-exporter/nixhost_deploy.prom")
 
     def notices():
+        # journald takes logger's lines in after logger exits; once it has a
+        # mark logged now, it has every notice logged before.
+        mark = f"journal-mark-{time.monotonic_ns()}"
+        machine.succeed(f"logger -t nixhost-notify {mark}")
+        machine.wait_until_succeeds(f"journalctl -t nixhost-notify -o cat --no-pager | grep -qx {mark}")
         out = machine.succeed("journalctl -t nixhost-notify -o cat --no-pager")
         return out.count("Deploy tip isn't signed")
 

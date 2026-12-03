@@ -1120,6 +1120,11 @@ in
         comment = "A made-up reason.";
         until = "2020-01-01";
       };
+      # Test-owned entries that stay in force, so a check that one doesn't
+      # cover something can't pass because it expired.
+      live = entry // {
+        until = "2099-12-31";
+      };
       changed = vulnixOf [
         {
           ethpandaops.monitoring.vulnix.triage = {
@@ -1128,10 +1133,18 @@ in
               cve = [ "CVE-2026-5450" ];
               justification = "inline_mitigations_already_exist";
               comment = "A host's own reason.";
-              until = "2027-01-01";
+              until = "2099-12-31";
               issueUrl = "https://example.org/issues/1";
             };
             "example-1.0" = entry;
+            "examplelib-1.2.1" = live // {
+              cve = [ "CVE-2026-0004" ];
+            };
+            # A name whose whole version is "1", as NixOS's dbus-1
+            # configuration directory has.
+            "exampleconf-1" = live // {
+              cve = [ "CVE-2026-0005" ];
+            };
           };
         }
       ];
@@ -1151,12 +1164,13 @@ in
             { ethpandaops.monitoring.vulnix.triage.${key} = entry; }
           ]).assertions;
       # Whether a host whitelist with this section warns that vulnix merges
-      # it with the default perl-5.42.3 entry.
+      # it with the triage's examplelib-1.2.1 entry.
       mergeWarned =
         section:
-        lib.any (lib.hasInfix "\"perl-5.42.3\"")
+        lib.any (lib.hasInfix "\"examplelib-1.2.1\"")
           (configWith [
             {
+              ethpandaops.monitoring.vulnix.triage."examplelib-1.2.1" = live;
               ethpandaops.monitoring.vulnix.whitelist = ''
                 ${section}
                 cve = ["CVE-2026-0002"]
@@ -1179,21 +1193,21 @@ in
     assert keyRejected "example-1.0\\";
     assert keyRejected "example++-1.0";
     assert !keyRejected "glibc-2.42-103";
-    assert mergeWarned "[\"perl-5.42.3\"]";
-    assert !mergeWarned "[\"perl-5.42.4\"]";
+    assert mergeWarned "[\"examplelib-1.2.1\"]";
+    assert !mergeWarned "[\"examplelib-1.2.2\"]";
     pkgs.runCommand "vulnix-triage"
       {
         nativeBuildInputs = [ python ];
         defaults = pkgs.writeText "defaults.toml" (vulnixOf [ ]).triageWhitelist;
         changed = pkgs.writeText "changed.toml" changed.triageWhitelist;
         host = pkgs.writeText "host.toml" ''
-          ["perl-5.42.3"]
+          ["examplelib-1.2.1"]
           cve = ["CVE-2026-0002"]
         '';
       }
       ''
         python3 - <<'EOF'
-        import collections, logging, os, types
+        import collections, datetime, logging, os, types
         from vulnix.whitelist import Whitelist
 
         warnings = []
@@ -1216,29 +1230,29 @@ in
 
         justifications = {"component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
                           "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist"}
+        # The shipped entries' shape only: whether one still covers today
+        # is their until's business, not this check's.
         w = load("defaults")
-        assert sorted(w.entries) == ["brotli-1.2.1", "dbus-1", "gcc-16.2.0", "git-2.56.1", "glibc-2.42-103", "glibc-2.44-57", "jq-1.8.2",
-                                    "libssh2-1.11.1", "perl-5.42.3", "perl-5.42.3-env", "zlib-1.3.2", "zlib-1.4"], list(w.entries)
         for name, rule in w.entries.items():
-            assert rule.until is not None, name
+            assert rule.cve, name
+            assert isinstance(rule.until, datetime.date), (name, rule.until)
             assert rule.comment[0].split(": ", 1)[0] in justifications, (name, rule.comment)
-        assert covers(w, "brotli", "1.2.1", "CVE-2026-111497")
-        assert not covers(w, "brotli", "1.2.2", "CVE-2026-111497"), "an entry covers another version"
-        assert not covers(w, "brotli", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
-        # NixOS's D-Bus configuration directory, whose whole version is "1".
-        assert covers(w, "dbus", "1", "CVE-2022-42010")
-        assert not covers(w, "dbus", "1.12.20", "CVE-2022-42010"), "dbus-1 covers a real dbus"
-
-        merged = load("defaults", "host")
-        assert merged["perl-5.42.3"].cve == {"CVE-2026-8376", "CVE-2026-13221", "CVE-2026-57432", "CVE-2026-0002"}, merged["perl-5.42.3"].cve
-        assert merged["perl-5.42.3"].until == w["perl-5.42.3"].until
 
         c = load("changed")
         assert "zlib-1.3.2" not in c.entries, list(c.entries)
         assert c["glibc-2.42-103"].comment == ["inline_mitigations_already_exist: A host's own reason."], c["glibc-2.42-103"].comment
         assert c["glibc-2.42-103"].issue_url == {"https://example.org/issues/1"}
         assert covers(c, "glibc", "2.42-103", "CVE-2026-5450")
+        assert covers(c, "examplelib", "1.2.1", "CVE-2026-0004")
+        assert not covers(c, "examplelib", "1.2.2", "CVE-2026-0004"), "an entry covers another version"
+        assert not covers(c, "examplelib", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
+        assert covers(c, "exampleconf", "1", "CVE-2026-0005")
+        assert not covers(c, "exampleconf", "1.12.20", "CVE-2026-0005"), "a version-1 entry covers another version"
         assert not covers(c, "example", "1.0", "CVE-2026-0001"), "an entry past its until still applies"
+
+        merged = load("changed", "host")
+        assert merged["examplelib-1.2.1"].cve == {"CVE-2026-0004", "CVE-2026-0002"}, merged["examplelib-1.2.1"].cve
+        assert merged["examplelib-1.2.1"].until == c["examplelib-1.2.1"].until
 
         assert not warnings, warnings
         EOF

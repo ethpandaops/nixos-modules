@@ -275,7 +275,7 @@ in
         assert "Thu 03 Jan 00:00 UTC" in status and "the admins', not a reboot" in status, status
         assert "REBOOT COMING" not in status, status
         machine.succeed("grep -q 'an admin will schedule it' /var/lib/notify-sink.log")
-        machine.succeed("journalctl -t nixhost-notify | grep -q '(admins) .*it needs a supervised reboot'")
+        machine.wait_until_succeeds("journalctl -t nixhost-notify | grep -q '(admins) .*it needs a supervised reboot'")
         # In the window, past the deadline, nobody logged in: it still waits.
         machine.succeed("date -u -s '2030-01-04 03:00:00'")
         assert_still_up("a new kernel series")

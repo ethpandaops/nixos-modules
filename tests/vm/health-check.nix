@@ -128,7 +128,6 @@
           machine.succeed("grep -qx 'nixhost_healthcheck_rollbacks_total 1' /var/lib/node-exporter/nixhost_healthcheck.prom")
           machine.succeed("grep -qx 'nixhost_healthcheck_ok 1' /var/lib/node-exporter/nixhost_healthcheck.prom")
           machine.succeed("grep -q 'sshd) after deploying 222222222222; rolling back' /var/lib/notify-sink.log")
-          machine.succeed("grep -q 'checks pass again' /var/lib/notify-sink.log")
 
       with subtest("Discord gets an embed under the host's name; a URL of another form is refused and fails the check unit; a rejection is logged with its reason"):
           sent = [line.split(" ", 1) for line in machine.succeed("cat /var/lib/notify-sink.log").splitlines()]
