@@ -61,8 +61,11 @@ if os.path.exists(os.environ["FAKE"] + "/gh-fails"):
     print('{"message":"Not Found","status":"404"}')
     print("gh: Not Found (HTTP 404)", file=sys.stderr)
     sys.exit(1)
-m = re.search(r"head_sha=([0-9a-f]+)", " ".join(sys.argv))
-print(1 if m and m.group(1) in json.load(open(os.environ["FAKE"] + "/passed.json")) else 0)
+query = " ".join(sys.argv)
+m = re.search(r"head_sha=([0-9a-f]+)", query)
+# Every commit has a check run; passed.json lists those whose run passed.
+# Without status=success, GitHub counts failed runs too.
+print(1 if "status=success" not in query or (m and m.group(1) in json.load(open(os.environ["FAKE"] + "/passed.json"))) else 0)
 """
 
 STAGING, PROD = ["s1"], ["p1", "p2"]
@@ -428,6 +431,11 @@ class Promote(Fleet):
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
         self.assertEqual(self.state("staging"), {})
 
+    def test_a_commit_whose_check_failed_isnt_rolled(self):
+        self.commit("fails its check", {"README": "fleet 2\n"}, push=True)
+        self.assertEqual(self.run_env("staging")[0], 0)
+        self.assertEqual((self.state("staging")["target"], self.remote_ref("deploy/s1")), (self.c1, self.c1))
+
     def test_without_allowed_signers_an_unsigned_commit_moves(self):
         # A fleet with no allowedSignersFile: write access is the trust line.
         self.plan["allowedSigners"] = None
@@ -516,6 +524,19 @@ class Promote(Fleet):
         self.assertEqual(self.state("staging")["abandoned"], [self.c1])
         _, out = self.run_env("staging", apply=False)
         self.assertIn("nothing to roll", out)
+
+    def test_a_testing_branch_deleted_on_the_remote_no_longer_halts_a_run_in_the_same_checkout(self):
+        remote = ["git", "--git-dir", str(self.remote), "update-ref"]
+        self.sh(*remote, "refs/heads/testing-s1", self.c1)
+        code, out = self.run_env("staging", apply=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("comin testing branches exist: testing-s1", out)
+        # Deleted on the remote, not by a push from this checkout, which
+        # would drop its remote-tracking branch too.
+        self.sh(*remote, "-d", "refs/heads/testing-s1")
+        code, out = self.run_env("staging", apply=False)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("testing branches", out)
 
     def other_run(self, env, state):
         """Another run, in its own clone, writes the environment's state."""
@@ -1085,7 +1106,7 @@ if os.path.exists(fake + "/git-log-on"):
 path = args[1] if args[:1] == ["api"] and len(args) > 1 else ""
 if "/actions/workflows/check.yaml/runs?" in path:
     m = re.search(r"head_sha=([0-9a-f]+)", path)
-    print(1 if m and m.group(1) in json.load(open(fake + "/passed.json")) else 0)
+    print(1 if "status=success" not in path or (m and m.group(1) in json.load(open(fake + "/passed.json"))) else 0)
 elif re.search(r"/actions/workflows/[^/]+/runs\?", path):
     runs = json.load(open(fake + "/runs.json")) if os.path.exists(fake + "/runs.json") else []
     page = int(re.search(r"[?&]page=([0-9]+)", path).group(1))

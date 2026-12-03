@@ -53,6 +53,16 @@ let
     cat ${report}
     exit 2
   '';
+  # A shipped triage entry the host drops and one it keeps, taken from the
+  # shipped triage rather than named here: once a refresh of the triage
+  # dropped or renamed a named one, the check that the host's drop works
+  # would pass with nothing to drop.
+  shipped =
+    builtins.attrNames
+      (import ../../modules/monitoring/vulnix-triage.nix { inherit (pkgs) lib; })
+      .ethpandaops.monitoring.vulnix.triage;
+  dropped = builtins.elemAt shipped 0;
+  kept = builtins.elemAt shipped 1;
 in
 {
   name = "vulnix";
@@ -72,7 +82,7 @@ in
         cve = ["CVE-2026-0005"]
       '';
       triage = {
-        "zlib-1.3.2" = pkgs.lib.mkForce null;
+        ${dropped} = pkgs.lib.mkForce null;
         "example-1.0" = {
           cve = [ "CVE-2026-0006" ];
           justification = "vulnerable_code_not_present";
@@ -121,13 +131,15 @@ in
         triage, whitelist = whitelists
         server.succeed(f"grep -qF '[\"example-1.0\"]' {triage}")
         server.succeed(f"grep -qF 'comment = \"vulnerable_code_not_present: A made-up reason.\"' {triage}")
-        server.fail(f"grep -q zlib-1.3.2 {triage}")
+        server.succeed(f"grep -qF '[\"${kept}\"]' {triage}")
+        server.fail(f"grep -qF '[\"${dropped}\"]' {triage}")
         server.succeed(f"grep -q CVE-2026-0005 {whitelist}")
 
     with subtest("each triage entry's expiry is a metric"):
         out = server.succeed("cat /var/lib/node-exporter/nixhost_vulnix_run.prom")
         assert value(out, 'nixhost_vulnix_triage_until_timestamp_seconds{package="example-1.0"}') == 4102358400, out
-        assert "zlib-1.3.2" not in out, out
+        assert value(out, 'nixhost_vulnix_triage_until_timestamp_seconds{package="${kept}"}') > 0, out
+        assert 'package="${dropped}"' not in out, out
 
     with subtest("a failed scan keeps the last report and says so"):
         success = value(scan(), "nixhost_vulnix_last_success_timestamp_seconds")

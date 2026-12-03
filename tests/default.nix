@@ -1125,12 +1125,19 @@ in
       live = entry // {
         until = "2099-12-31";
       };
+      # The shipped entries a host replaces and drops, taken from the shipped
+      # triage rather than named here: once a refresh of the triage dropped
+      # or renamed a named one, those checks would pass with nothing to
+      # replace or drop.
+      shipped = lib.attrNames (vulnixOf [ ]).triage;
+      replaced = builtins.elemAt shipped 0;
+      dropped = builtins.elemAt shipped 1;
       changed = vulnixOf [
         {
           ethpandaops.monitoring.vulnix.triage = {
-            "zlib-1.3.2" = lib.mkForce null;
-            "glibc-2.42-103" = {
-              cve = [ "CVE-2026-5450" ];
+            ${dropped} = lib.mkForce null;
+            ${replaced} = {
+              cve = [ "CVE-2026-0006" ];
               justification = "inline_mitigations_already_exist";
               comment = "A host's own reason.";
               until = "2099-12-31";
@@ -1179,6 +1186,7 @@ in
           ]).warnings;
       python = pkgs.python3.withPackages (ps: [ (ps.toPythonModule pkgs.vulnix) ]);
     in
+    assert lib.length shipped >= 2;
     assert rejected { until = "2027-13-01"; };
     assert rejected { until = "2027-02-31"; };
     assert rejected { until = "2027-02-29"; };
@@ -1198,6 +1206,7 @@ in
     pkgs.runCommand "vulnix-triage"
       {
         nativeBuildInputs = [ python ];
+        inherit replaced dropped;
         defaults = pkgs.writeText "defaults.toml" (vulnixOf [ ]).triageWhitelist;
         changed = pkgs.writeText "changed.toml" changed.triageWhitelist;
         host = pkgs.writeText "host.toml" ''
@@ -1238,11 +1247,16 @@ in
             assert isinstance(rule.until, datetime.date), (name, rule.until)
             assert rule.comment[0].split(": ", 1)[0] in justifications, (name, rule.comment)
 
+        replaced, dropped = os.environ["replaced"], os.environ["dropped"]
+        assert {replaced, dropped} <= set(w.entries), (replaced, dropped, list(w.entries))
+
         c = load("changed")
-        assert "zlib-1.3.2" not in c.entries, list(c.entries)
-        assert c["glibc-2.42-103"].comment == ["inline_mitigations_already_exist: A host's own reason."], c["glibc-2.42-103"].comment
-        assert c["glibc-2.42-103"].issue_url == {"https://example.org/issues/1"}
-        assert covers(c, "glibc", "2.42-103", "CVE-2026-5450")
+        assert dropped not in c.entries, (dropped, list(c.entries))
+        r = c[replaced]
+        assert r.cve == {"CVE-2026-0006"}, r.cve
+        assert r.comment == ["inline_mitigations_already_exist: A host's own reason."], r.comment
+        assert r.issue_url == {"https://example.org/issues/1"}
+        assert covers(c, r.pname, r.version, "CVE-2026-0006")
         assert covers(c, "examplelib", "1.2.1", "CVE-2026-0004")
         assert not covers(c, "examplelib", "1.2.2", "CVE-2026-0004"), "an entry covers another version"
         assert not covers(c, "examplelib", "1.2.1", "CVE-2026-0003"), "an entry covers another CVE"
