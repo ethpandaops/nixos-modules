@@ -722,6 +722,59 @@ if has updater; then
   git -C "$WORK/kernel/origin.git" show update/kernel-series-7_3:hosts/a.nix | grep -qw linuxPackages_7_3 || fail_case "the branch doesn't move the pin"
 fi
 
+# The channel's releases as GitHub lists them, newest first. TEST_NOW is
+# 2026-12-01T12:00:00Z, so a release qualifies at 2026-11-10T12:00:00Z or
+# before. The other jobs' answer comes back after these cases.
+activity=$(cat "$STUB/api/repos_NixOS_nixpkgs_activity.json")
+seed kernel-young && with_branch kernel-young update/kernel-series-7_3 && checkouts kernel-young
+api repos/NixOS/nixpkgs/activity "[$(bot "$NIXPKGS_NEWEST" 2026-11-30T20:00:00Z), $(bot "$NIXPKGS_NEW" 2026-11-10T12:00:01Z)]"
+young='all 2 of its releases, the first from 2026-11-10T12:00:01Z, so none can qualify before 2026-12-01T12:00:01Z'
+if has gha; then
+  case_ "kernel-series in GitHub Actions, a channel whose whole history is under 3 weeks old: nothing to do yet, and when that ends"
+  run kernel-young gha 0 kernel-series --build a
+  expect_out "$young"
+  expect_none kernel-young gha '^git push|^gh (pr|issue|workflow) '
+fi
+if has updater; then
+  case_ "kernel-series under the updater, a channel whose whole history is under 3 weeks old: nothing to do yet, and its proposal stays"
+  proposal=$(tip kernel-young refs/heads/update/kernel-series-7_3)
+  run kernel-young updater 0 kernel-series --build a
+  expect_out "$young"
+  expect_none kernel-young updater '^updater-'
+  [ "$(tip kernel-young refs/heads/update/kernel-series-7_3)" = "$proposal" ] || fail_case "the open proposal's branch moved or went"
+
+  case_ "kernel-series, a release exactly 3 weeks old qualifies"
+  seed kernel-boundary && checkouts kernel-boundary
+  api repos/NixOS/nixpkgs/activity "[$(bot "$NIXPKGS_NEWEST" 2026-11-30T20:00:00Z), $(bot "$NIXPKGS_NEW" 2026-11-10T12:00:00Z)]"
+  run kernel-boundary updater 0 kernel-series --build a
+  expect_out "21 days old: ${NIXPKGS_NEW:0:12} \(2026-11-10T12:00:00Z\)"
+  expect_part kernel-boundary updater "updater-push $(q --task daily --ref refs/heads/update/kernel-series-7_3 --old "$ZERO")"
+
+  case_ "kernel-series, a full page of releases all under 3 weeks old fails: older ones it didn't list may qualify"
+  page=$(for i in $(seq 1 100); do bot "$(printf '%040x' "$i")" 2026-11-20T00:00:00Z; done | jq -sc .)
+  api repos/NixOS/nixpkgs/activity "$page"
+  run kernel-young updater 1 kernel-series --build a
+  expect_out 'all 100 nixos-26.11 releases GitHub listed are under 21 days old'
+  expect_none kernel-young updater '^updater-'
+
+  case_ "kernel-series, an answer that isn't a list of releases fails: an empty one, or one without commits"
+  api repos/NixOS/nixpkgs/activity '[]'
+  run kernel-young updater 1 kernel-series --build a
+  expect_out "GitHub's answer isn't a list of nixos-26.11's releases"
+  api repos/NixOS/nixpkgs/activity '[{"timestamp": "2026-11-01T00:00:00Z", "actor": {"login": "nixos-channel-bot"}}]'
+  run kernel-young updater 1 kernel-series --build a
+  expect_out "GitHub's answer isn't a list of nixos-26.11's releases"
+  expect_none kernel-young updater '^updater-'
+fi
+rm "$STUB/api/repos_NixOS_nixpkgs_activity.json"
+for mode in $MODES; do
+  case_ "kernel-series in $mode, GitHub not answering: fails, and nothing is proposed or closed"
+  run kernel-young "$mode" 1 kernel-series --build a
+  expect_out "couldn't read nixos-26.11's releases from GitHub"
+  expect_none kernel-young "$mode" '^updater-|^git push|^gh (pr|issue|workflow) '
+done
+printf '%s\n' "$activity" >"$STUB/api/repos_NixOS_nixpkgs_activity.json"
+
 # ---------------------------------------------------------------- nixos-release
 
 release_26_05() {

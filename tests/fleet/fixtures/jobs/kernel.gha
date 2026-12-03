@@ -1,4 +1,4 @@
-gh api repos/NixOS/nixpkgs/activity\?ref=refs/heads/nixos-26.11\&activity_type=push\&actor=nixos-channel-bot\&per_page=100 --jq \[.\[\]\ \|\ select\(.timestamp\ \<=\ \"2026-11-10T12:00:00Z\"\)\]\[0\]\ //\ empty\ \|\ \"\\\(.after\)\ \\\(.timestamp\)\"
+gh api repos/NixOS/nixpkgs/activity\?ref=refs/heads/nixos-26.11\&activity_type=push\&actor=nixos-channel-bot\&per_page=100 --jq .\[\]\ \|\ \"\\\(.after\)\ \\\(.timestamp\)\"
 gh pr list --head kernel-series --base master --state open --json number --jq .\[0\].number\ //\ empty
 gh api repos/example/fleet-a/issues\?state=open\&creator=github-actions%5Bbot%5D\&per_page=100 --jq \[.\[\]\ \|\ select\(.pull_request\ ==\ null\ and\ \(.body\ //\ \"\"\ \|\ contains\(\"\<\!--\ proposal:\ kernel-series\ -\>\ master\ --\>\"\)\)\)\]\[0\].number\ //\ empty
 git grep -lw -e linuxPackages_7_1 -e linux_7_1 -- \*.nix
