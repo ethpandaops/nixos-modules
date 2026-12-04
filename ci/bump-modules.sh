@@ -67,14 +67,25 @@ new_rev=""
 if [ -n "${UPDATER_PIN_MODULES:-}" ]; then
   new_rev=$(pinned UPDATER_PIN_MODULES "$repo" "$default")
 else
+  # A lookup GitHub doesn't answer fails the run: it's no answer, not "no
+  # commit passed".
+  commits=$(gh api "repos/$repo/commits?sha=$default&until=$cutoff&per_page=30" --jq '.[] | "\(.sha) \(.commit.committer.date)"') || {
+    echo "::error::couldn't read $repo's $default commits from GitHub"
+    exit 1
+  }
   while read -r sha committed; do
+    [ -n "$sha" ] || continue
     [[ $committed < "$cutoff" || $committed == "$cutoff" ]] || continue
-    if [ "$(gh api "repos/$repo/commits/$sha/check-runs?check_name=check" \
-      --jq '[.check_runs[] | select(.conclusion == "success")] | length')" -gt 0 ]; then
+    passed=$(gh api "repos/$repo/commits/$sha/check-runs?check_name=check" \
+      --jq '[.check_runs[] | select(.conclusion == "success")] | length') || {
+      echo "::error::couldn't read the check runs of $repo commit ${sha:0:12} from GitHub"
+      exit 1
+    }
+    if [ "$passed" -gt 0 ]; then
       new_rev=$sha
       break
     fi
-  done < <(gh api "repos/$repo/commits?sha=$default&until=$cutoff&per_page=30" --jq '.[] | "\(.sha) \(.commit.committer.date)"')
+  done <<<"$commits"
 fi
 if [ -z "$new_rev" ]; then
   echo "::warning::no commit on $repo $default with a passing check among the last 30 that are $min_age hours old or more"
