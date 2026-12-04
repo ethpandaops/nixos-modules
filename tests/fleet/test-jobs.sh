@@ -172,8 +172,21 @@ case "$*" in
 esac
 EOF
 
-# vulnix reports the case's report, less what a whitelist file names.
+# vulnix updates NVD's feeds first, on every run: it fails as NVD timing
+# out does as many times as $STUB/nvd-failures says. Then, with
+# --from-file /dev/null, it reports nothing; otherwise it reports the case's
+# report, less what a whitelist file names.
 stub_file vulnix <<'EOF'
+failures=$(cat "$STUB/nvd-failures" 2>/dev/null || echo 0)
+if [ "$failures" -gt 0 ]; then
+  echo $((failures - 1)) >"$STUB/nvd-failures"
+  echo "requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='nvd.nist.gov', port=443): Read timed out. (read timeout=10)" >&2
+  exit 1
+fi
+if [[ " $* " == *" --from-file /dev/null "* ]]; then
+  echo '[]'
+  exit 0
+fi
 for a in "$@"; do
   if [[ $a == *.toml ]] && grep -q CVE-2026-0001 "$a"; then
     echo '[]'
@@ -704,6 +717,23 @@ if has updater; then
   expect_line cve-clear updater "updater-propose $(q --task daily --close --head refs/heads/update/vulnix-whitelist-abcdef012345 --base master --comment 'No critical CVE left with evidence to whitelist.')"
   expect_line cve-clear updater "updater-push $(q --task daily --ref refs/heads/update/vulnix-whitelist-abcdef012345 --old "$proposal" --delete)"
   [ -z "$(tip cve-clear refs/heads/update/vulnix-whitelist-abcdef012345)" ] || fail_case "the proposal's branch is still there"
+fi
+
+seed cve-nvd && checkouts cve-nvd
+if has updater; then
+  case_ "cve-scan with NVD timing out twice: tries a third time, and scans"
+  echo 2 >"$STUB/nvd-failures"
+  run cve-nvd updater 0 VULNIX_REPORT="$STUB/vulnix-clear.json" cve-scan --hosts a
+  expect_out "::warning::try 2 of 3 to update vulnix's NVD cache failed: requests.exceptions.ReadTimeout"
+  expect_out 'Critical CVEs left: 0'
+
+  case_ "cve-scan with NVD timing out 3 times: fails, saying so, and scans nothing"
+  echo 3 >"$STUB/nvd-failures"
+  run cve-nvd updater 1 cve-scan --hosts a
+  expect_out "::error::couldn't update vulnix's NVD cache in 3 tries"
+  expect_no_out 'Critical CVEs left'
+  [ "$(cat "$STUB/nvd-failures")" = 0 ] || fail_case "vulnix ran $((3 - $(cat "$STUB/nvd-failures"))) times, not 3"
+  expect_none cve-nvd updater '^updater-(push|propose)'
 fi
 
 # ---------------------------------------------------------------- kernel-series
