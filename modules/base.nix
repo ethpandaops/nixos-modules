@@ -58,9 +58,7 @@
   boot.loader.systemd-boot.configurationLimit = 10;
 
   services.journald.storage = "persistent";
-  services.journald.extraConfig = lib.mkDefault ''
-    SystemMaxUse=2G
-  '';
+  services.journald.settings.Journal.SystemMaxUse = lib.mkDefault "2G";
 
   # srvos enables the firewall; openssh opens 22. Everything else stays closed
   # unless a host opens it, and monitoring opens its ports on tailscale0 only.
