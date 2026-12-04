@@ -638,6 +638,20 @@ if [ -z "${JOBS_RECORD:-}" ]; then
   rm "$STUB/broken.agents"
 fi
 
+# A lookup GitHub doesn't answer is no answer, not "no commit passed".
+seed modules-unread fleet_nix && checkouts modules-unread
+for mode in $MODES; do
+  for lookup in commits/"$MODULES_NEW"/check-runs commits; do
+    case_ "bump-modules in $mode, GitHub not answering for nixos-modules/${lookup##*/}: fails, saying so, and moves nothing"
+    answer=$STUB/api/repos_ethpandaops_nixos-modules_${lookup//\//_}.json
+    mv "$answer" "$WORK/held.json"
+    run modules-unread "$mode" 1 bump-modules --build a
+    mv "$WORK/held.json" "$answer"
+    expect_out "::error::couldn't read"
+    expect_none modules-unread "$mode" '^(nix flake lock|git push|gh workflow|gh pr|updater-push|updater-propose)'
+  done
+done
+
 # ---------------------------------------------------------------- refresh-keys
 
 seed keys-push && checkouts keys-push
