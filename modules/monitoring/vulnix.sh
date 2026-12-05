@@ -4,13 +4,42 @@
 # says whether the latest one worked.
 now=$(date +%s)
 report=$(mktemp)
-trap 'rm -f "$report"' EXIT
+err=$(mktemp)
+trap 'rm -f "$report" "$err"' EXIT
 
-args=(--closure --json --cache-dir "$CACHE_DIRECTORY")
-[ -z "$TRIAGE" ] || args+=(--whitelist "$TRIAGE")
-[ -z "$WHITELIST" ] || args+=(--whitelist "$WHITELIST")
-# 0: nothing found, 2: something found (or an error, which prints no JSON).
-vulnix "${args[@]}" "$(readlink -f /run/current-system)" >"$report" || true
+# update_nvd: bring vulnix's copy of NVD's feeds up to date, trying 3 times,
+# RETRY_SECONDS and then twice that apart: NVD's feed server times out now
+# and then, more often on a cold cache's full download, and vulnix gives up
+# on the first read timeout. vulnix commits an update only once it has every
+# feed, so a failed try leaves the cache as it was. Given no derivations, it
+# only updates and reports nothing ([]); the scan then downloads no feed
+# again, as vulnix skips its update for 2 hours after one.
+update_nvd() {
+  local try
+  for try in 1 2 3; do
+    if vulnix --json --cache-dir "$CACHE_DIRECTORY" --from-file /dev/null >"$report" 2>"$err" &&
+      jq -e 'type == "array"' "$report" >/dev/null 2>&1; then
+      return 0
+    fi
+    cat "$err" >&2
+    if [ "$try" -lt 3 ]; then
+      echo "try $try of 3 to update vulnix's NVD cache failed: $(tail -n 1 "$err")" >&2
+      sleep $((RETRY_SECONDS * try))
+    fi
+  done
+  echo "couldn't update vulnix's NVD cache in 3 tries, so nothing was scanned" >&2
+  return 1
+}
+
+if update_nvd; then
+  args=(--closure --json --cache-dir "$CACHE_DIRECTORY")
+  [ -z "$TRIAGE" ] || args+=(--whitelist "$TRIAGE")
+  [ -z "$WHITELIST" ] || args+=(--whitelist "$WHITELIST")
+  # 0: nothing found, 2: something found (or an error, which prints no JSON).
+  vulnix "${args[@]}" "$(readlink -f /run/current-system)" >"$report" || true
+else
+  : >"$report"
+fi
 
 ok=0
 if jq -e 'type == "array"' "$report" >/dev/null 2>&1; then
@@ -56,6 +85,9 @@ fi
     echo "nixhost_vulnix_triage_until_timestamp_seconds{package=\"$package\"} $(date -u -d "$until" +%s)"
   done
 } | write_metrics nixhost_vulnix_run
-# A failed scan (NVD unreachable, say) shows in nixhost_vulnix_last_run_ok,
-# not as a failed unit.
-[ "$ok" = 1 ] || echo "vulnix produced no report; see its output above" >&2
+# A scan without a report fails the unit, after the metrics say so and the
+# last report's metrics stay: the next run retries.
+if [ "$ok" != 1 ]; then
+  echo "vulnix produced no report; see its output above" >&2
+  exit 1
+fi

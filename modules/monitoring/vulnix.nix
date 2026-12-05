@@ -136,6 +136,7 @@ let
         pkgs.writeText "vulnix-triage-until.json" (builtins.toJSON (lib.mapAttrs (_: e: e.until) triage))
       }
       MAX_SERIES=20
+      RETRY_SECONDS=${toString cfg.updateRetrySeconds}
       ${config.ethpandaops.lib.shell}
       ${builtins.readFile ./vulnix.sh}
     '';
@@ -188,6 +189,11 @@ in
       type = lib.types.str;
       default = "daily";
       description = "When to scan (systemd OnCalendar).";
+    };
+    updateRetrySeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 60;
+      description = "How long the scan waits before its second try to update NVD's feeds when the first fails; the third waits twice that. After three failed tries the scan fails.";
     };
     memoryMax = lib.mkOption {
       type = lib.types.str;
