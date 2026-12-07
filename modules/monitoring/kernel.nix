@@ -14,11 +14,12 @@
 #   bpf.knownLoaders and the executables in bpf.knownExecutables are known
 #   loaders, and so is an executable in bpf.knownChildExecutables when one of
 #   its parents started it; any other load is worth a look.
-# - nixhost_kernel_module_late_loads_total{module}: modules loaded after boot
-#   (once multi-user.target is reached and udev has settled, when the lock
-#   would engage), from the audit rule with key modules (monitoring.logs).
-#   That's what security.lockKernelModules would refuse, so it's the list to
-#   load at boot before turning the lock on (ethpandaops.kernelModules).
+# - nixhost_kernel_module_late_loads_total{module}: module loads that started
+#   after boot (once multi-user.target is reached and udev has settled, when
+#   the lock would engage), from the audit rule with key modules
+#   (monitoring.logs). That's what security.lockKernelModules would refuse,
+#   so it's the list to load at boot before turning the lock on
+#   (ethpandaops.kernelModules).
 # - nixhost_kernel_module_refused_loads_total{module,loader} and
 #   nixhost_kernel_module_refused_load_last_timestamp_seconds: loads the
 #   kernel refused with EPERM, which under the lock is every load after

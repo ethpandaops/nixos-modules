@@ -118,6 +118,13 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   # - Kernel modules loaded after boot (KERN_MODULE records, from the modules
   #   rule), counting from nixhost-module-lock-point (multi-user.target
   #   reached and udev settled): what security.lockKernelModules would refuse.
+  #   A load is placed by when it started, which is when the lock would
+  #   refuse it: the record's own time, stamped as the syscall starts (to the
+  #   millisecond), which journald keeps as _SOURCE_REALTIME_TIMESTAMP. The
+  #   journal gets the record only once the module's init has returned, and
+  #   a driver udev started loading at boot (amdgpu) can return after the
+  #   lock point. The lock point is read to the microsecond, so a load in its
+  #   own second falls on the right side of it.
   # - Kernel module loads refused with EPERM: under security.lockKernelModules
   #   every load after boot, otherwise a loader without CAP_SYS_MODULE. The
   #   kernel refuses before it names the module, so a refusal leaves no
@@ -233,8 +240,8 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     done <"$pending_file"
   fi
   boot_id=$(cat /proc/sys/kernel/random/boot_id)
-  booted_at=$(systemctl show -p ActiveEnterTimestamp --value nixhost-module-lock-point.service)
-  booted_at=$([ -z "$booted_at" ] || date -d "$booted_at" +%s)
+  lock_point=$(systemctl show -p ActiveEnterTimestamp --value --timestamp=us+utc nixhost-module-lock-point.service)
+  lock_point=$([ -z "$lock_point" ] || date -d "$lock_point" +%s%6N)
   if [ -s "$cursor_file" ]; then
     since=(--after-cursor="$(cat "$cursor_file")")
   else
@@ -245,7 +252,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   # One line per audit entry: its cursor, its kind (bpf for a successful
   # bpf-key load, module for a module load, refused for a refused one,
   # proctitle for a command line) and the details.
-  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid audit_id cmdline; do
+  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid audit_id started cmdline; do
     cursor=$entry_cursor
     [ "$at" -le "$newest" ] || newest=$at
     if [ "$kind" = refused ]; then
@@ -261,7 +268,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     fi
     if [ "$kind" = module ]; then
       # Earlier boots' records (the end of the last one) can't be placed.
-      if [ "$entry_boot" = "${boot_id//-/}" ] && [ -n "$booted_at" ] && [ "$at" -gt "$booted_at" ] && [ -n "$module" ]; then
+      if [ "$entry_boot" = "${boot_id//-/}" ] && [ -n "$lock_point" ] && [ "$started" -gt "$lock_point" ] && [ -n "$module" ]; then
         if [ -z "${late[$module]+set}" ] && [ "${#late[@]}" -ge "$MAX_SERIES" ]; then
           module=other
         fi
@@ -321,7 +328,11 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       ._PID // "", ._EXE // "", ._COMM // "", ._AUDIT_LOGINUID // "unset",
       ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | tostring),
       ._BOOT_ID // "", (if $kind == "module" then ._AUDIT_FIELD_NAME // "" else "" end),
-      ._PPID // "", ._AUDIT_ID // "", (if $kind == "proctitle" then ._CMDLINE // "" else "" end)]
+      ._PPID // "", ._AUDIT_ID // "",
+      # When a module load started, in microseconds: the receive time only
+      # for a record without its own.
+      (if $kind == "module" then ._SOURCE_REALTIME_TIMESTAMP // .__REALTIME_TIMESTAMP else "" end),
+      (if $kind == "proctitle" then ._CMDLINE // "" else "" end)]
       | map(str) | .[8] |= unquote | join("\u001f")')
   for entry in "${!counts[@]}"; do
     echo "$entry ${counts[$entry]}"

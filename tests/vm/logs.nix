@@ -74,6 +74,7 @@ in
 
   testScript = ''
     import base64
+    import json
     import re
 
     auth = "Basic " + base64.b64encode(b"nixhost-test:s3cret").decode()
@@ -140,6 +141,31 @@ in
         # Modules loaded at boot aren't late, nor are the drivers udev was
         # still loading when multi-user.target was reached.
         assert re.search(r"^nixhost_kernel_module_late_modules 1$", out, re.M), out
+
+    with subtest("a module load counts by when it started, not when the journal got its record"):
+        # As for a driver udev started loading at boot whose init returns
+        # after the lock point: the load starts, the lock point moves past
+        # it, and only then does the journal get the record.
+        server.succeed(
+            "systemctl kill --signal=SIGSTOP systemd-journald.service",
+            "modprobe ifb",
+            "sleep 1",
+            "systemctl restart nixhost-module-lock-point.service",
+            "sleep 2",
+            "systemctl kill --signal=SIGCONT systemd-journald.service",
+        )
+        lock_point = int(server.succeed(
+            'date -d "$(systemctl show -p ActiveEnterTimestamp --value --timestamp=us+utc nixhost-module-lock-point.service)" +%s%6N'
+        ))
+        lines = server.wait_until_succeeds(
+            "journalctl _TRANSPORT=audit _AUDIT_TYPE_NAME=KERN_MODULE -o json | grep -F ifb", timeout=30
+        )
+        record = next(e for e in map(json.loads, lines.splitlines()) if e.get("_AUDIT_FIELD_NAME", "").strip('"') == "ifb")
+        assert int(record["_SOURCE_REALTIME_TIMESTAMP"]) < lock_point < int(record["__REALTIME_TIMESTAMP"]) - 1000000, record
+        server.succeed("systemctl start nixhost-kernel.service")
+        out = server.succeed("cat /var/lib/node-exporter/nixhost_kernel.prom")
+        assert 'module="ifb"' not in out, out
+        assert 'nixhost_kernel_module_late_loads_total{module="dummy"} 1' in out, out
 
     with subtest("container output stays on the box"):
         server.succeed(
