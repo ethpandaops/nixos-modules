@@ -69,6 +69,7 @@ in
   raid1-disks-bios = raid1Test false 1;
   raid1-disks-uefi = raid1Test true 1;
   raid1-disks-raid0-uefi = raid1Test true 0;
+  mdadm-scrub = vmTest ./vm/mdadm-scrub.nix;
   reboot-trial-bios = trialTest false "core";
   reboot-trial-uefi = trialTest true "core";
   reboot-trial-hangs = trialTest false "hangs";
