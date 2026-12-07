@@ -118,13 +118,73 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   # - Kernel modules loaded after boot (KERN_MODULE records, from the modules
   #   rule), counting from nixhost-module-lock-point (multi-user.target
   #   reached and udev settled): what security.lockKernelModules would refuse.
+  # - Kernel module loads refused with EPERM: under security.lockKernelModules
+  #   every load after boot, otherwise a loader without CAP_SYS_MODULE. The
+  #   kernel refuses before it names the module, so a refusal leaves no
+  #   KERN_MODULE record and prints nothing; it leaves the modules rule's
+  #   SYSCALL record (init_module or finit_module, success=no, exit=-1) and,
+  #   under the same audit ID, a PROCTITLE record with the loader's command
+  #   line. For modprobe and insmod that names what was asked for: for a
+  #   module the kernel requests itself (a socket, link type or iptables
+  #   match it has no code for), the alias its usermode helper modprobe is
+  #   given, such as ipt_recent, which modprobe -R resolves to xt_recent.
+  #   systemd-modules-load's refusals aren't counted: it loads the boot list
+  #   again when a switch changes it, which under the lock waits for a
+  #   reboot that reboot-detect already reports.
   counts_file=$STATE/bpf-loads
   modules_file=$STATE/module-late-loads
+  refused_file=$STATE/module-refused-loads
+  pending_file=$STATE/module-refused-pending
   cursor_file=$STATE/bpf-cursor
   last_unknown_file=$STATE/bpf-last-unknown
   parents_file=$STATE/bpf-parents
   CHILD_WINDOW=600
-  declare -A counts=() known_names=() known_exes=() child_parents=() parent_exes=() parents=() late=()
+  declare -A counts=() known_names=() known_exes=() child_parents=() parent_exes=() parents=() late=() refused=() unmatched=()
+  US=$'\x1f'
+  # requested_module <command line>: the module a modprobe or insmod command
+  # line asks for, an alias resolved as modprobe would; nothing for another
+  # program, whose command line doesn't say.
+  requested_module() {
+    local -a words
+    local word name="" next=""
+    read -r -a words <<<"$1"
+    case "${words[0]##*/}" in
+    modprobe | insmod) ;;
+    *) return 0 ;;
+    esac
+    for word in "${words[@]:1}"; do
+      if [ -n "$next" ]; then
+        name=$word
+        break
+      fi
+      case "$word" in
+      --) next=1 ;;
+      -*) ;;
+      *)
+        name=$word
+        break
+        ;;
+      esac
+    done
+    name=${name##*/}
+    name=${name%%.ko*}
+    [ -n "$name" ] || return 0
+    local resolved
+    resolved=$(modprobe -R "$name" 2>/dev/null || true)
+    resolved=${resolved%%$'\n'*}
+    echo "${resolved:-$name}"
+  }
+  # refuse <module> <loader> <at>: count one refused load. Past MAX_SERIES
+  # module and loader pairs, the rest count as "other".
+  refuse() {
+    local key=${1:-unknown}$US${2:-unknown} count last
+    if [ -z "${refused[$key]+set}" ] && [ "${#refused[@]}" -ge "$MAX_SERIES" ]; then
+      key=other${US}other
+    fi
+    IFS=$US read -r count last <<<"${refused[$key]:-0${US}0}"
+    [ "$3" -le "$last" ] || last=$3
+    refused[$key]=$((count + 1))$US$last
+  }
   while read -r name; do
     known_names[$name]=1
   done < <(jq -r '.knownLoaders[]' "$SETTINGS")
@@ -155,6 +215,20 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       late[$module]=$count
     done <"$modules_file"
   fi
+  # Counts and times go into arithmetic: a line without them is dropped.
+  if [ -r "$refused_file" ]; then
+    while IFS=$US read -r module loader count last; do
+      [[ $count =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] || continue
+      refused["$module$US$loader"]=$count$US$last
+    done <"$refused_file"
+  fi
+  # Refusals whose PROCTITLE record a later run will read (unmatched).
+  if [ -r "$pending_file" ]; then
+    while IFS=$US read -r pending_boot pending_id pending_at pending_comm; do
+      [[ $pending_at =~ ^[0-9]+$ ]] || continue
+      unmatched["$pending_boot $pending_id"]=$pending_at$US$pending_comm
+    done <"$pending_file"
+  fi
   boot_id=$(cat /proc/sys/kernel/random/boot_id)
   booted_at=$(systemctl show -p ActiveEnterTimestamp --value nixhost-module-lock-point.service)
   booted_at=$([ -z "$booted_at" ] || date -d "$booted_at" +%s)
@@ -166,10 +240,22 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   cursor=""
   newest=0
   # One line per audit entry: its cursor, its kind (bpf for a successful
-  # bpf-key load, module for a module load) and the details.
-  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid; do
+  # bpf-key load, module for a module load, refused for a refused one,
+  # proctitle for a command line) and the details.
+  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid audit_id cmdline; do
     cursor=$entry_cursor
     [ "$at" -le "$newest" ] || newest=$at
+    if [ "$kind" = refused ]; then
+      [ "${exe##*/}" = systemd-modules-load ] || unmatched["$entry_boot $audit_id"]=$at$US$comm
+      continue
+    fi
+    if [ "$kind" = proctitle ]; then
+      [ -n "${unmatched["$entry_boot $audit_id"]+set}" ] || continue
+      IFS=$US read -r pending_at pending_comm <<<"${unmatched["$entry_boot $audit_id"]}"
+      unset "unmatched[$entry_boot $audit_id]"
+      refuse "$(requested_module "$cmdline")" "$pending_comm" "$pending_at"
+      continue
+    fi
     if [ "$kind" = module ]; then
       # Earlier boots' records (the end of the last one) can't be placed.
       if [ "$entry_boot" = "${boot_id//-/}" ] && [ -n "$booted_at" ] && [ "$at" -gt "$booted_at" ] && [ -n "$module" ]; then
@@ -219,13 +305,20 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       # would stop every later run at the same entry.
       def str: (if type == "array" then implode elif type == "string" then . else tostring end)
         | gsub("[[:cntrl:]]"; " ");
-      (if (._AUDIT_FIELD_KEY // "" | str | unquote) == "bpf" and ._AUDIT_FIELD_SUCCESS == "yes" then "bpf"
-       elif ._AUDIT_TYPE_NAME == "KERN_MODULE" then "module" else "" end) as $kind
+      (._AUDIT_FIELD_KEY // "" | str | unquote) as $key
+      # A refused load: init_module or finit_module, from the rule with key
+      # modules, returning -1 (EPERM). delete_module, which that rule also
+      # records, is 176 on x86_64 and 106 on aarch64.
+      | (if $key == "bpf" and ._AUDIT_FIELD_SUCCESS == "yes" then "bpf"
+       elif ._AUDIT_TYPE_NAME == "KERN_MODULE" then "module"
+       elif $key == "modules" and ._AUDIT_FIELD_SUCCESS == "no" and ._AUDIT_FIELD_EXIT == "-1"
+         and ((._AUDIT_FIELD_ARCH // "" | str) + " " + (._AUDIT_FIELD_SYSCALL // "" | str) | IN("c000003e 176", "c00000b7 106") | not) then "refused"
+       elif ._AUDIT_TYPE_NAME == "PROCTITLE" then "proctitle" else "" end) as $kind
       | [.__CURSOR, $kind,
       ._PID // "", ._EXE // "", ._COMM // "", ._AUDIT_LOGINUID // "unset",
       ((.__REALTIME_TIMESTAMP | tonumber) / 1000000 | floor | tostring),
       ._BOOT_ID // "", (if $kind == "module" then ._AUDIT_FIELD_NAME // "" else "" end),
-      ._PPID // ""]
+      ._PPID // "", ._AUDIT_ID // "", (if $kind == "proctitle" then ._CMDLINE // "" else "" end)]
       | map(str) | .[8] |= unquote | join("\u001f")')
   for entry in "${!counts[@]}"; do
     echo "$entry ${counts[$entry]}"
@@ -245,6 +338,22 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     echo "$module ${late[$module]}"
   done | sort >"$modules_file.tmp"
   mv -f "$modules_file.tmp" "$modules_file"
+  # A refusal whose PROCTITLE record hasn't come yet waits for the next run;
+  # one that never came within 10 minutes of the newest record read still
+  # counts, for an unknown module.
+  for entry in "${!unmatched[@]}"; do
+    IFS=$US read -r pending_at pending_comm <<<"${unmatched[$entry]}"
+    if [ "$pending_at" -lt $((newest - 600)) ]; then
+      refuse unknown "$pending_comm" "$pending_at"
+    else
+      printf '%s\x1f%s\x1f%s\x1f%s\n' "${entry% *}" "${entry#* }" "$pending_at" "$pending_comm"
+    fi
+  done >"$pending_file.tmp"
+  mv -f "$pending_file.tmp" "$pending_file"
+  for entry in "${!refused[@]}"; do
+    printf '%s\x1f%s\n' "$entry" "${refused[$entry]}"
+  done | sort >"$refused_file.tmp"
+  mv -f "$refused_file.tmp" "$refused_file"
   [ -z "$cursor" ] || echo "$cursor" >"$cursor_file"
   {
     echo "# HELP nixhost_bpf_loads_total BPF programs loaded, by loading program and whether it is a known loader."
@@ -266,6 +375,16 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     while read -r module count; do
       echo "nixhost_kernel_module_late_loads_total{module=\"$(label "$module")\"} $count"
     done <"$modules_file"
+    echo "# HELP nixhost_kernel_module_refused_loads_total Kernel module loads refused with EPERM (under security.lockKernelModules, every load after boot), by the module asked for (unknown when the loader isn't modprobe or insmod) and the program that asked (modprobe for the kernel's own requests), at most $MAX_SERIES series. Add the module to boot.kernelModules (ethpandaops.kernelModules.allowlist); it loads at the next boot."
+    echo "# TYPE nixhost_kernel_module_refused_loads_total counter"
+    while IFS=$US read -r module loader count last; do
+      echo "nixhost_kernel_module_refused_loads_total{module=\"$(label "$module")\",loader=\"$(label "$loader")\"} $count"
+    done <"$refused_file"
+    echo "# HELP nixhost_kernel_module_refused_load_last_timestamp_seconds When each module and loader's last load was refused."
+    echo "# TYPE nixhost_kernel_module_refused_load_last_timestamp_seconds gauge"
+    while IFS=$US read -r module loader count last; do
+      echo "nixhost_kernel_module_refused_load_last_timestamp_seconds{module=\"$(label "$module")\",loader=\"$(label "$loader")\"} $last"
+    done <"$refused_file"
   } >>"$out"
 fi
 

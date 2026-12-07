@@ -12,6 +12,10 @@
 #   2. Add each to allowlist. A change to the list takes effect at the next
 #      boot; reboot-detect counts it as a reboot under the lock.
 #   3. Once nothing new has loaded late for a week or two, set lock.
+#      Under the lock, a load it refuses shows up as
+#      nixhost_kernel_module_refused_loads_total{module,loader}: the kernel
+#      itself says nothing, and the feature stays broken until a reboot
+#      with the module on the list.
 # Hardware drivers need no entry: udev loads them before the lock.
 { config, lib, ... }:
 let

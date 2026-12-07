@@ -19,6 +19,12 @@
 #   would engage), from the audit rule with key modules (monitoring.logs).
 #   That's what security.lockKernelModules would refuse, so it's the list to
 #   load at boot before turning the lock on (ethpandaops.kernelModules).
+# - nixhost_kernel_module_refused_loads_total{module,loader} and
+#   nixhost_kernel_module_refused_load_last_timestamp_seconds: loads the
+#   kernel refused with EPERM, which under the lock is every load after
+#   boot, from the same rule's SYSCALL and PROCTITLE records. A refusal is
+#   otherwise silent: the kernel logs nothing, and the feature that needed
+#   the module stays broken until a reboot with it on the list.
 {
   config,
   lib,
@@ -90,6 +96,8 @@ let
       pkgs.gawk
       pkgs.gnugrep
       pkgs.jq
+      # modprobe -R: the module an alias in a refused load's command line names.
+      pkgs.kmod
       pkgs.systemd
     ]
     ++ lib.optional auditOn config.security.audit.package

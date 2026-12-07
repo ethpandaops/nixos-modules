@@ -88,6 +88,40 @@ in
         server.succeed("grep -q 'audit_backlog_limit=8192' /proc/cmdline")
         server.succeed("auditctl -s | grep -qx 'backlog_limit 8192'")
 
+    with subtest("a load the lock refuses is counted by module and loader; the boot list's retries aren't"):
+        def refused():
+            return {
+                (m.group(1), m.group(2)): float(m.group(3))
+                for m in re.finditer(r'^nixhost_kernel_module_refused_loads_total\{module="([^"]*)",loader="([^"]*)"\} (\S+)$', metrics(), re.M)
+            }
+
+        before = refused()
+        assert not any(loader.startswith("systemd-modules") for _, loader in before), before
+        want = dict(before)
+        for series in [("dummy", "modprobe"), ("ifb", "modprobe")]:
+            want[series] = want.get(series, 0) + 1
+        # The boot list loaded again, as a switch that changes it does: its
+        # refusal is audited, but it's reboot-detect's to report.
+        server.succeed(
+            "mkdir -p /run/modules-load.d && echo macvlan > /run/modules-load.d/refused-test.conf",
+            "systemctl restart systemd-modules-load.service || true",
+        )
+        server.wait_until_succeeds(
+            "journalctl _TRANSPORT=audit _AUDIT_TYPE_NAME=SYSCALL -o json"
+            + " | ${pkgs.jq}/bin/jq -e -s 'any(.[]; (._EXE // \"\" | tostring | endswith(\"/systemd-modules-load\")) and ._AUDIT_FIELD_SUCCESS == \"no\")'",
+            timeout=30,
+        )
+        # A person's modprobe, and a module the kernel asks for itself: a link
+        # type it has no code for makes its usermode helper modprobe ask for
+        # the alias rtnl-link-ifb, which names ifb.
+        server.fail("modprobe dummy")
+        server.fail("ip link add refused0 type ifb")
+        retry(lambda _: refused() == want, timeout_seconds=30)
+        out = metrics()
+        assert re.search(r'^nixhost_kernel_module_refused_load_last_timestamp_seconds\{module="ifb",loader="modprobe"\} \d+$', out, re.M), out
+        # Each run counts only what is new.
+        assert refused() == want, (refused(), want)
+
     with subtest("a firewall without its rules is reported"):
         # What NixOS leaves after a failed reload: the chains, but no jump to them.
         server.succeed("ip6tables -w -D INPUT -j nixos-fw")
