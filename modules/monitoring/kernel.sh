@@ -148,6 +148,9 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     local -a words
     local word name="" next=""
     read -r -a words <<<"$1"
+    # A PROCTITLE without a command line, such as a kernel thread's
+    # proctitle=(null), which journald leaves out of _CMDLINE.
+    [ "${#words[@]}" -gt 0 ] || return 0
     case "${words[0]##*/}" in
     modprobe | insmod) ;;
     *) return 0 ;;
