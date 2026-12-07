@@ -45,6 +45,9 @@
         uuid = attr(name, "uuid")
         return json.loads(server.succeed(f"cat /var/lib/nixhost-mdadm-scrub/{uuid}.json 2>/dev/null || echo '{{}}'"))
 
+    def limits(name):
+        return (attr(name, "sync_speed_min"), attr(name, "sync_speed_max"))
+
     def metric(name, array):
         text = server.succeed("cat /var/lib/node-exporter/nixhost_md_scrub.prom")
         m = re.findall(rf'^{name}{{device="{dev(array)}",level="raid1"(?:,reason="([a-z-]+)")?}} (\S+)$', text, re.M)
@@ -137,6 +140,13 @@
 
     with subtest("both mirrors are checked to the end, one after the other"):
         sent = int(notices(f"RebuildFinished on /dev/{dev('small')}"))
+        # small has limits of its own, as an mdadm.conf SYSFS line sets them;
+        # large has the kernel's.
+        server.succeed(
+            f"echo 7 > /sys/block/{dev('small')}/md/sync_speed_min",
+            f"echo 300000 > /sys/block/{dev('small')}/md/sync_speed_max",
+        )
+        own = ("7 (local)", "300000 (local)")
         scrub_runs()
         scrub_ends(timeout=400)
         for name, found in [("small", by_hand), ("large", 0)]:
@@ -145,7 +155,10 @@
             assert metric("nixhost_md_scrub_mismatch_sectors", name) == ("", str(found))
             assert metric("nixhost_md_scrub_progress_ratio", name) is None
             assert metric("nixhost_md_scrub_skipped", name) is None
-            assert attr(name, "sync_speed_min").endswith("(system)") and attr(name, "sync_speed_max").endswith("(system)")
+            if name == "small":
+                assert limits("small") == own, limits("small")
+            else:
+                assert all(v.endswith(" (system)") for v in limits(name)), limits(name)
             assert attr(name, "sync_min") == "0" and attr(name, "sync_max") == "max"
         assert attr("unused", "array_state") == "read-auto"
         assert attr("half", "sync_action") == "idle"
@@ -180,6 +193,7 @@
         assert attr("small", "sync_speed_min") == "1000 (local)", attr("small", "sync_speed_min")
         server.succeed("systemctl stop nixhost-mdadm-scrub.service")
         scrub_ends()
+        assert limits("small") == own, limits("small")
         s = state("small")
         assert 0 < s["position"] < s["size"] and s["completedAt"] == 1, s
         assert 0 < float(metric("nixhost_md_scrub_progress_ratio", "small")[1]) < 1
@@ -190,6 +204,7 @@
         scrub_ends(timeout=200)
         s = state("small")
         assert s["position"] is None and s["completedAt"] > 1 and s["mismatches"] == by_hand, s
+        assert limits("small") == own, limits("small")
 
     with subtest("mdadm's reminder sends a degraded array again each time it runs"):
         sent = int(notices("DegradedArray on"))

@@ -16,7 +16,9 @@
 #
 # Throttling is md's own, per array, and only while the check runs: it goes
 # as fast as maxSpeed while the disks are otherwise idle and slows to
-# minSpeed (default 50 MiB/s) while anything else uses them. md's own floor
+# minSpeed (default 50 MiB/s) while anything else uses them. Then the
+# array's limits are put back as they were: its own (such as an mdadm.conf
+# SYSFS line's) or the kernel's dev.raid ones. md's own floor
 # (1 MiB/s) would leave a busy host's large mirror unfinished month after
 # month; 50 MiB/s is a small share of an NVMe drive, which a busy host
 # needs, and a host on spinning disks may want less. I/O priorities (ionice

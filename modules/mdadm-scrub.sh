@@ -17,7 +17,7 @@ window=$(jq -er .window "$SETTINGS")
 min_speed=$(jq -er .minSpeed "$SETTINGS")
 max_speed=$(jq -er '.maxSpeed // "system"' "$SETTINGS")
 
-declare -A files=() skipped=() running=() started=() at=()
+declare -A files=() skipped=() running=() started=() at=() limits=()
 
 # arrays: the sysfs directory of each md array with redundancy. The kernel
 # gives sync_action only to levels that have it (not RAID0 or linear).
@@ -51,6 +51,24 @@ put() {
     echo "${1##*/}: can't write $3 to md/$2: ${error##*: }"
     return 1
   fi
+}
+
+# limit <sys> sync_speed_min|sync_speed_max: what to put back after the
+# check: the array's own limit, which md shows as "<KiB/s> (local)" (such as
+# one an mdadm.conf SYSFS line sets at assembly), or "system" for the
+# kernel's dev.raid limit.
+limit() {
+  local value scope
+  read -r value scope <"$1/md/$2"
+  if [ "$scope" = "(local)" ]; then echo "$value"; else echo system; fi
+}
+
+# restore_limits <sys>: the limits the array had before run set its own.
+restore_limits() {
+  local min max
+  read -r min max <<<"${limits[$1]}"
+  put "$1" sync_speed_min "$min" || true
+  put "$1" sync_speed_max "$max" || true
 }
 
 # skip_reason <sys>: why run leaves the array alone, or nothing.
@@ -130,11 +148,10 @@ finish() {
     echo "${sys##*/}: check $2 at sector ${at[$sys]}; the next window resumes it"
   fi
   unset "running[$sys]"
-  # Back to the kernel's own limits, and the start where a check by hand
-  # would expect it (md resets that itself only when a check completes).
+  # Back to the limits it had, and the start where a check by hand would
+  # expect it (md resets that itself only when a check completes).
   if [ -e "$sys/md/sync_action" ]; then
-    put "$sys" sync_speed_min system || true
-    put "$sys" sync_speed_max system || true
+    restore_limits "$sys"
     [ "$(cat "$sys/md/sync_action")" != idle ] || put "$sys" sync_min 0 || true
   fi
 }
@@ -201,6 +218,7 @@ run() {
       pos=0
       set_state "$sys" '.position = 0 | .found = 0'
     fi
+    limits[$sys]="$(limit "$sys" sync_speed_min) $(limit "$sys" sync_speed_max)"
     if put "$sys" sync_speed_min "$min_speed" && put "$sys" sync_speed_max "$max_speed" &&
       put "$sys" sync_max max && put "$sys" sync_min "$pos" && put "$sys" sync_action check; then
       running[$sys]=1
@@ -209,8 +227,7 @@ run() {
     else
       # Most likely a resync that started since skip_reason looked.
       skipped[$sys]=busy
-      put "$sys" sync_speed_min system || true
-      put "$sys" sync_speed_max system || true
+      restore_limits "$sys"
     fi
   done
   metrics
