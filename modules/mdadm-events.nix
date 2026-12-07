@@ -14,6 +14,14 @@
 # RebuildStarted, RebuildNN and a clean RebuildFinished come with every
 # resync, such as a new array's first one after an install; SpareActive and
 # MoveSpare follow a Fail, which was sent. mdadm still logs them all.
+#
+# The monitor sends DegradedArray once, when it first sees the array so, and
+# a Fail once, when a member fails. mdadm's own daily reminder
+# (mdmonitor-oneshot.timer, at 02:00, which NixOS ships but doesn't turn
+# on) sends DegradedArray again for every array still degraded, so one
+# stays in front of the admins until it's fixed.
+#
+# It also brings the scrub (mdadm-scrub.nix, ethpandaops.mdadm.scrub).
 {
   config,
   lib,
@@ -59,7 +67,10 @@ let
   };
 in
 {
-  imports = [ ./notify.nix ];
+  imports = [
+    ./notify.nix
+    ./mdadm-scrub.nix
+  ];
 
   config = {
     # mdadm.conf is also copied into the initrd, so PROGRAM names a stable
@@ -73,5 +84,10 @@ in
       enable = lib.mkDefault true;
       mdadmConf = lib.mkBefore "PROGRAM /run/current-system/sw/bin/nixhost-mdadm-event";
     };
+
+    # mdadm's unit: mdadm --monitor --scan --oneshot. Its ExecStartPre, a
+    # helper for other distributions' settings files, isn't packaged.
+    systemd.timers.mdmonitor-oneshot.wantedBy = [ "timers.target" ];
+    systemd.services.mdmonitor-oneshot.serviceConfig.ExecStartPre = [ "" ];
   };
 }
