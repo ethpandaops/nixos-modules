@@ -164,13 +164,17 @@ in
       default = [
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGkPzuHMvZeH/FTawSYfiPv/4hTBSpy0279V0zXh8xdH nixhost-banlist"
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAgrKryEmCcI6FvMIwiLF53OobqY+HTCgS3CGfhB4Cj3 nixhost-banlist-standby"
+        "REPLACE_NEXT_ACTIVE"
+        "REPLACE_NEXT_STANDBY"
       ];
       description = ''
         The keys the list may be signed with (ssh-keygen -Y sign -n
         nixhost-banlist): the active key and a standby, whose private half
         is kept apart. To rotate: sign with the standby (hosts accept it
         already, and its replay floor is its own), pin a new standby, let
-        every host pick it up, then remove the old key.
+        every host pick it up, then remove the old key. To replace both,
+        pin the new pair next to them, sign with the new active key once
+        every host has it, then remove the old pair.
       '';
     };
     allow = lib.mkOption {
