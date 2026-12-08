@@ -54,7 +54,10 @@
         return m[0] if m else None
 
     def notices(pattern):
-        return server.succeed(f"grep -c '{pattern}' /var/lib/notify-sink.log || true").strip()
+        # The sink's log starts with its first notification. Whether mdadm's
+        # monitor has sent one by now depends on where its poll fell while
+        # the arrays were created.
+        return int(server.succeed(f"cat /var/lib/notify-sink.log 2>/dev/null | grep -c '{pattern}' || true"))
 
     cursor = ""
 
@@ -92,11 +95,13 @@
         "mdadm --create /dev/md/half --run --assume-clean --level=1 --raid-devices=2 /dev/vdd1 missing",
         "mdadm --create /dev/md/unused --run --assume-clean --level=1 --raid-devices=2 /dev/vdd2 /dev/vdd3",
         "udevadm settle",
-        # Never written since it started, as an unused swap mirror stays.
-        "echo read-auto > /sys/block/$(basename $(readlink -f /dev/md/unused))/md/array_state",
         # One 64 KiB block of small's second copy differs from its first.
         "m=$(basename $(readlink -f /dev/md/small)); dd if=/dev/urandom of=/dev/vdc1 bs=64K count=1 oflag=direct conv=notrunc seek=$(( ($(cat /sys/block/$m/md/dev-vdc1/offset) + 2048) / 128 ))",
     )
+    # Never written since it started, as an unused swap mirror stays. md
+    # refuses the switch while anything else has the array open, as mdadm's
+    # monitor and udev do for a moment after it's created.
+    server.wait_until_succeeds(f"echo read-auto > /sys/block/{dev('unused')}/md/array_state")
     server.wait_for_unit("mdmonitor.service")
 
     with subtest("a check by hand counts the differing sectors"):
@@ -139,7 +144,7 @@
         )
 
     with subtest("both mirrors are checked to the end, one after the other"):
-        sent = int(notices(f"RebuildFinished on /dev/{dev('small')}"))
+        sent = notices(f"RebuildFinished on /dev/{dev('small')}")
         # small has limits of its own, as an mdadm.conf SYSFS line sets them;
         # large has the kernel's.
         server.succeed(
@@ -168,7 +173,7 @@
         server.wait_until_succeeds(
             f"test $(grep -c 'RAID check found mismatches.*RebuildFinished on /dev/{dev('small')}' /var/lib/notify-sink.log) -gt {sent}"
         )
-        assert int(notices(f"RebuildFinished on /dev/{dev('large')}")) == 0
+        assert notices(f"RebuildFinished on /dev/{dev('large')}") == 0
 
     with subtest("a mirror checked within the interval isn't due"):
         before = state("small")["completedAt"]
@@ -207,11 +212,11 @@
         assert limits("small") == own, limits("small")
 
     with subtest("mdadm's reminder sends a degraded array again each time it runs"):
-        sent = int(notices("DegradedArray on"))
+        sent = notices("DegradedArray on")
         for n in [1, 2]:
             server.succeed("systemctl start mdmonitor-oneshot.service")
             server.wait_until_succeeds(f"test $(grep -c 'DegradedArray on' /var/lib/notify-sink.log) -eq {sent + n}")
-        assert int(notices(f"RAID array degraded.*DegradedArray on /dev/{dev('half')}")) >= 2
-        assert int(notices(f"DegradedArray on /dev/{dev('small')}")) == 0
+        assert notices(f"RAID array degraded.*DegradedArray on /dev/{dev('half')}") >= 2
+        assert notices(f"DegradedArray on /dev/{dev('small')}") == 0
   '';
 }
