@@ -5,7 +5,12 @@ verifies against the App's public key, is unexpired, and names the App, and
 mints a token for exactly the repositories and permissions asked. With a git
 root it also serves git's smart HTTP for the bare repositories there
 (<root>/<owner>/<name>.git), and takes only such a token: one for that
-repository, with contents write for a push. It keeps pull requests and
+repository, with contents write for a push. Any of its tokens may read any
+of those repositories through GET /repos/<owner>/<name> (its default
+branch) and /repos/<owner>/<name>/compare/<base>...<head>, as any token
+may read a public repository on GitHub; a commit is found wherever the
+repository has it, under refs/pull/ too, as GitHub finds a fork's commit
+under the repository it forked. It keeps pull requests and
 issues in memory (list, open, edit, close, comment, under
 /repos/<owner>/<name>/), for a token with pull_requests or issues: read to
 list, write to change. Every request it answers is a JSON line in the log,
@@ -86,6 +91,9 @@ class Fake:
         # Or refuse to open pull requests (403), as for an App whose
         # installation lacks them.
         self.no_new_pulls = False
+        # Or fail reads of a repository and its comparisons with an HTTP
+        # status.
+        self.reads_fail_with: int | None = None
         # Pull requests and issues by repository ("owner/name"), sharing
         # their numbers as GitHub's do; a pull request has "head" and "base".
         self.items: dict[str, list[dict]] = {}
@@ -152,6 +160,33 @@ class Fake:
         if not any(grant["permissions"].get(p) in need for p in permission):
             return 403
         return None
+
+    def read(self, repository: str, basehead: str | None) -> tuple[int, dict]:
+        """GET /repos/<repository>, or its /compare/<basehead>."""
+        if self.reads_fail_with:
+            return self.reads_fail_with, {"message": "failed by the test"}
+        path = os.path.join(self.git_root or "", f"{repository}.git")
+        if not self.git_root or not os.path.isdir(path):
+            return 404, {"message": "Not Found"}
+
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True)
+
+        if basehead is None:
+            return 200, {"full_name": repository, "default_branch": git("symbolic-ref", "--short", "HEAD").stdout.strip()}
+        base, sep, head = basehead.partition("...")
+        base, head = (git("rev-parse", "--verify", "--quiet", f"{r}^{{commit}}").stdout.strip() for r in (base, head))
+        if not sep or not base or not head:
+            return 404, {"message": "Not Found"}
+        if base == head:
+            status = "identical"
+        elif git("merge-base", "--is-ancestor", head, base).returncode == 0:
+            status = "behind"
+        elif git("merge-base", "--is-ancestor", base, head).returncode == 0:
+            status = "ahead"
+        else:
+            status = "diverged"
+        return 200, {"status": status}
 
     def rest(self, method: str, repository: str, path: str, query: dict, body: dict) -> tuple[int, object]:
         """The pull request and issue endpoints under /repos/<repository>."""
@@ -263,10 +298,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.api()
 
     def api(self):
-        """/repos/<owner>/<name>/{pulls,issues}...: a pull request endpoint
+        """/repos/<owner>/<name> and its compare/, for any token; and
+        /repos/<owner>/<name>/{pulls,issues}...: a pull request endpoint
         needs pull_requests, an issue endpoint issues, and a comment
         either, as on GitHub."""
         path, _, query = self.path.partition("?")
+        m = re.fullmatch(r"/repos/([^/]+/[^/]+)(/compare/(.+))?", path)
+        if m and self.command == "GET":
+            grant = self.fake.tokens.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+            if not grant or grant["expires"] < time.time():
+                status, answer = 401, {"message": "Bad credentials"}
+            else:
+                status, answer = self.fake.read(m.group(1), urllib.parse.unquote(m.group(3)) if m.group(3) else None)
+            self.fake.record(op="compare" if m.group(3) else "GET repository", repository=m.group(1), status=status)
+            return self.reply(status, answer)
         m = re.fullmatch(r"/repos/([^/]+/[^/]+)/((pulls|issues)(/\d+(/comments)?)?)", path)
         if not m:
             return self.reply(404, {"message": "Not Found"})

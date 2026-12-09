@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 READ = {"contents": "read", "metadata": "read", "actions": "read"}
@@ -34,6 +36,12 @@ USER_AGENT = "nixos-modules-updater"
 
 
 LEVELS = {"read": 1, "write": 2, "admin": 3}
+
+# What on_ref asks GitHub about: an owner or repository name, a commit, and a
+# ref with no part that's empty or starts with a dot (so no .. either).
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+REV = re.compile(r"[0-9a-f]{40}")
+REF = re.compile(r"refs/(heads|tags)(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)+")
 
 
 class APIError(RuntimeError):
@@ -118,6 +126,48 @@ def mint(api_url: str, app_id: int, installation_id: int, key_file: str, slug: s
     if repos is not None and [str(r.get("full_name")).lower() if isinstance(r, dict) else None for r in repos] != [slug.lower()]:
         raise RuntimeError(f"installation {installation_id}'s token isn't for {slug} alone")
     return {"token": answer["token"], "expires_at": answer.get("expires_at", "")}
+
+
+def on_ref(api_url: str, token: str, owner: str, repo: str, ref: str | None, rev: str) -> bool:
+    """Whether rev is on the repository's ref, a branch or tag (a ref
+    without refs/ may be either, as in a flake's ref), or with none on its
+    default branch: GitHub compares the ref with rev and finds rev is the
+    ref's commit or behind it. A commit GitHub has only because a fork has
+    it is on no ref of the repository, though GitHub serves it under the
+    repository's name. False when the repository, ref or commit isn't
+    there (404, or 422); raises when GitHub can't say."""
+
+    def get(path: str):
+        try:
+            return api(api_url, token, "GET", f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}{path}")
+        except APIError as e:
+            if e.status in (404, 422):
+                return None
+            raise
+
+    if not NAME.fullmatch(owner) or not NAME.fullmatch(repo) or not REV.fullmatch(rev):
+        return False
+    if ref is None:
+        info = get("")
+        if info is None:
+            return False
+        if not isinstance(info, dict) or not isinstance(info.get("default_branch"), str):
+            raise RuntimeError(f"GitHub's answer about {owner}/{repo} has no default branch")
+        refs = [f"refs/heads/{info['default_branch']}"]
+    elif ref.startswith(("refs/heads/", "refs/tags/")):
+        refs = [ref]
+    else:
+        refs = [] if ref.startswith("refs/") else [f"refs/heads/{ref}", f"refs/tags/{ref}"]
+    for name in refs:
+        if not REF.fullmatch(name):
+            return False
+        compared = get(f"/compare/{urllib.parse.quote(name, safe='/')}...{rev}?per_page=1")
+        if compared is None:
+            continue
+        if not isinstance(compared, dict) or not isinstance(compared.get("status"), str):
+            raise RuntimeError(f"GitHub's comparison of {owner}/{repo}'s {name} with {rev[:12]} has no status")
+        return compared["status"] in ("identical", "behind")
+    return False
 
 
 def api(api_url: str, token: str, method: str, path: str, body: dict | None = None):

@@ -29,9 +29,9 @@ TOPLEVEL = "/nix/store/" + "a" * 32 + "-nixos-system-host-26.11"
 
 
 def lock(rev):
-    """A flake.lock whose one input is at rev."""
+    """A flake.lock whose one input, nixpkgs' default branch, is at rev."""
     source = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
-    nodes = {"nixpkgs": {"locked": {**source, "rev": rev * 40}, "original": source}, "root": {"inputs": {"nixpkgs": "nixpkgs"}}}
+    nodes = {"nixpkgs": {"locked": {**source, "rev": rev}, "original": source}, "root": {"inputs": {"nixpkgs": "nixpkgs"}}}
     return json.dumps({"nodes": nodes, "root": "root", "version": 7}) + "\n"
 
 
@@ -48,14 +48,28 @@ class Pusher(unittest.TestCase):
         (self.dir / "state").mkdir()
         key, pub = keypair(str(self.dir))
         shutil.copy(key, self.dir / "credentials" / "a-key")
-        self.fake = fake_github.Fake(pub, 1234, 5678)
+        self.fake = fake_github.Fake(pub, 1234, 5678, git_root=str(self.dir / "github"))
         self.server = fake_github.serve(self.fake)
+
+        # nixpkgs on the fake GitHub: five commits on its default branch, and
+        # one only a fork has, which GitHub serves as a pull request's head.
+        upstream = self.dir / "github" / "NixOS" / "nixpkgs.git"
+        self.sh("git", "init", "-q", "--bare", "-b", "master", str(upstream))
+        self.sh("git", "init", "-q", "-b", "master", "nixpkgs")
+        self.up = []
+        for i in range(5):
+            self.sh("git", "commit", "-q", "--allow-empty", "-m", f"nixpkgs {i}", cwd=self.dir / "nixpkgs")
+            self.up.append(self.sh("git", "rev-parse", "HEAD", cwd=self.dir / "nixpkgs"))
+        self.sh("git", "push", "-q", str(upstream), "HEAD:refs/heads/master", cwd=self.dir / "nixpkgs")
+        self.sh("git", "commit", "-q", "--allow-empty", "-m", "a fork's", cwd=self.dir / "nixpkgs")
+        self.fork = self.sh("git", "rev-parse", "HEAD", cwd=self.dir / "nixpkgs")
+        self.sh("git", "push", "-q", str(upstream), "HEAD:refs/pull/1/head", cwd=self.dir / "nixpkgs")
 
         self.remote = self.dir / "remote.git"
         self.sh("git", "init", "-q", "--bare", "-b", "master", str(self.remote))
         self.work = self.dir / "work"
         self.sh("git", "clone", "-q", str(self.remote), str(self.work))
-        self.c0 = self.commit({"flake.lock": lock("1"), "README": "fleet\n"})
+        self.c0 = self.commit({"flake.lock": lock(self.up[1]), "README": "fleet\n"})
         self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/master", "HEAD:refs/heads/deploy/a", cwd=self.work)
         self.sh("git", "fetch", "-q", "origin", cwd=self.work)
 
@@ -71,6 +85,7 @@ class Pusher(unittest.TestCase):
                     "remote": str(self.remote),
                     "apply": True,
                     "defaultBranch": "master",
+                    "holdFile": ".hold",
                     "tasks": {
                         "bump": {
                             "unit": UNIT,
@@ -188,7 +203,7 @@ class Pusher(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["result"], "error")
 
     def test_push_fast_forward(self):
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         status, answer = self.push("--ref", "refs/heads/master", "--new", "HEAD")
         self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
         self.assertEqual(answer["updates"], [{"ref": "refs/heads/master", "old": self.c0, "new": new, "delete": False, "proposal": False}])
@@ -208,18 +223,38 @@ class Pusher(unittest.TestCase):
             self.assertNotIn(token, "".join(self.journal))
 
     def test_dry_run(self):
+        """A dry run rehearses the push: the write token is minted, and the
+        same push runs with --dry-run, which moves nothing."""
         self.config["repositories"]["a"]["apply"] = False
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         status, answer = self.push("--ref", "refs/heads/master", "--new", new)
         self.assertEqual((status, answer["result"]), (0, "dry-run"), answer)
+        self.assertEqual(answer["updates"], [{"ref": "refs/heads/master", "old": self.c0, "new": new, "delete": False, "proposal": False}])
         self.assertEqual(self.remote_ref("refs/heads/master"), self.c0)
-        self.assertNotIn({"contents": "write"}, [p for _, p in self.token_requests()])
+        self.assertEqual(self.token_requests()[-1], (["fleet-a"], {"contents": "write"}))
+        self.assertEqual([json.loads(r)["result"] for r in self.journal], ["dry-run"])
+        # A proposal created and deleted in a dry run stays as it was.
+        status, answer = self.push("--ref", "refs/heads/update/x", "--new", new)
+        self.assertEqual((status, answer["result"]), (0, "dry-run"), answer)
+        self.assertIsNone(self.remote_ref("refs/heads/update/x"))
+
+    def test_dry_run_without_a_write_token(self):
+        """An installation that can't write fails the dry run, before the
+        repository applies."""
+        self.config["repositories"]["a"]["apply"] = False
+        self.fake.granted = {"contents": "read", "metadata": "read", "actions": "read"}
+        new = self.commit({"flake.lock": lock(self.up[2])})
+        status, answer = self.push("--ref", "refs/heads/master", "--new", new)
+        self.assertEqual((status, answer["result"]), (1, "error"), answer)
+        self.assertIn("HTTP 422", answer["reasons"][0])
+        self.assertEqual(self.remote_ref("refs/heads/master"), self.c0)
+        self.assertFalse((self.dir / "state" / "refusals.json").exists())
 
     def test_refused_and_counted(self):
         new = self.commit({"README": "changed\n"})
         status, answer = self.push("--ref", "refs/heads/master", "--new", "HEAD")
         self.assertEqual((status, answer["result"]), (1, "refused"), answer)
-        self.assertEqual(answer["reasons"], ["refs/heads/master: changes paths outside the task's paths: README"])
+        self.assertEqual(answer["reasons"], [f"refs/heads/master: {new[:12]} changes paths outside the task's paths: README"])
         self.assertEqual(
             [json.loads(r) for r in self.journal],
             [{"repository": "a", "task": "bump", "ref": "refs/heads/master", "old": self.c0, "new": new, "result": "refused", "reasons": answer["reasons"]}],
@@ -228,8 +263,67 @@ class Pusher(unittest.TestCase):
         self.assertEqual(self.refusals(), {"a": {"bump": 1}})
         self.assertNotIn({"contents": "write"}, [p for _, p in self.token_requests()])
 
+    def as_a_person(self, files):
+        """A commit on master pushed straight to the remote, as a person would."""
+        new = self.commit(files, parent=self.remote_ref("refs/heads/master"))
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/master", cwd=self.work)
+        self.sh("git", "fetch", "-q", "origin", cwd=self.work)
+        return new
+
+    def test_hold(self):
+        """While .hold is on master nothing is pushed, from a run that read
+        the repository before it landed too; counted, with no write token."""
+        held = self.as_a_person({".hold": "a person's hold\n"})
+        new = self.commit({"flake.lock": lock(self.up[2])})
+        hold = f".hold is on master at {held[:12]}: nothing is pushed while it's there"
+        for ref in ("refs/heads/master", "refs/heads/update/x"):
+            status, answer = self.push("--ref", ref, "--new", new)
+            self.assertEqual((status, answer["result"], answer["reasons"]), (1, "refused", [hold]), answer)
+        self.assertEqual((self.remote_ref("refs/heads/master"), self.remote_ref("refs/heads/update/x")), (held, None))
+        self.assertEqual(self.refusals(), {"a": {"bump": 2}})
+        self.assertNotIn({"contents": "write"}, [p for _, p in self.token_requests()])
+        # A dry run holds too.
+        self.config["repositories"]["a"]["apply"] = False
+        self.assertEqual(self.push("--ref", "refs/heads/update/x", "--new", new)[1]["reasons"], [hold])
+        self.config["repositories"]["a"]["apply"] = True
+        # Lifted, the same push goes.
+        self.sh("git", "rm", "-q", ".hold", cwd=self.work)
+        self.sh("git", "commit", "-q", "-m", "lift", cwd=self.work)
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/master", cwd=self.work)
+        self.assertEqual(self.push("--ref", "refs/heads/update/x", "--new", new)[1]["result"], "pushed")
+
+    def test_input_moved_to_a_forks_commit(self):
+        """GitHub serves the fork's commit under nixpkgs' name, but it isn't
+        on nixpkgs' branch: refused and counted, with no write token."""
+        new = self.commit({"flake.lock": lock(self.fork)})
+        status, answer = self.push("--ref", "refs/heads/master", "--new", new)
+        self.assertEqual((status, answer["result"]), (1, "refused"), answer)
+        self.assertEqual(
+            answer["reasons"],
+            [f"refs/heads/master: flake.lock in {new[:12]}: nixpkgs moves to {self.fork[:12]}, which isn't on NixOS/nixpkgs's default branch"],
+        )
+        self.assertEqual(self.remote_ref("refs/heads/master"), self.c0)
+        self.assertEqual(self.refusals(), {"a": {"bump": 1}})
+        self.assertNotIn({"contents": "write"}, [p for _, p in self.token_requests()])
+        # The default branch's commit, asked about with the read token.
+        new = self.commit({"flake.lock": lock(self.up[4])}, parent=self.c0)
+        self.assertEqual(self.push("--ref", "refs/heads/master", "--new", new)[1]["result"], "pushed")
+        asked = [(r["op"], r["repository"], r["status"]) for r in self.fake.requests if r["op"] in ("GET repository", "compare")]
+        self.assertEqual(asked, [("GET repository", "NixOS/nixpkgs", 200), ("compare", "NixOS/nixpkgs", 200)] * 2)
+
+    def test_input_moved_when_github_cant_say(self):
+        """GitHub failing to compare is an error, not a pass and not a
+        refusal: nothing is pushed, and the next run asks again."""
+        self.fake.reads_fail_with = 502
+        new = self.commit({"flake.lock": lock(self.up[2])})
+        status, answer = self.push("--ref", "refs/heads/master", "--new", new)
+        self.assertEqual((status, answer["result"]), (1, "error"), answer)
+        self.assertIn("HTTP 502", answer["reasons"][0])
+        self.assertEqual(self.remote_ref("refs/heads/master"), self.c0)
+        self.assertFalse((self.dir / "state" / "refusals.json").exists())
+
     def test_ref_moved_under_the_request(self):
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         status, answer = self.push("--ref", "refs/heads/master", "--new", new, "--old", "1" * 40)
         self.assertEqual(answer["result"], "refused", answer)
         self.assertIn("moved", answer["reasons"][0])
@@ -238,11 +332,11 @@ class Pusher(unittest.TestCase):
         self.assertFalse((self.dir / "state" / "refusals.json").exists())
 
     def test_proposal_created_force_updated_and_deleted(self):
-        first = self.commit({"flake.lock": lock("3")})
+        first = self.commit({"flake.lock": lock(self.up[3])})
         self.assertEqual(self.push("--ref", "refs/heads/update/x", "--new", first)[1]["result"], "pushed")
         self.assertEqual(self.remote_ref("refs/heads/update/x"), first)
         self.sh("git", "fetch", "-q", "origin", cwd=self.work)
-        second = self.commit({"flake.lock": lock("4")}, parent=self.c0)
+        second = self.commit({"flake.lock": lock(self.up[4])}, parent=self.c0)
         status, answer = self.push("--ref", "refs/heads/update/x", "--new", second)
         self.assertEqual((status, answer["result"]), (0, "pushed"), answer)
         self.assertEqual(answer["updates"][0]["proposal"], True)
@@ -252,7 +346,7 @@ class Pusher(unittest.TestCase):
         self.assertIsNone(self.remote_ref("refs/heads/update/x"))
 
     def test_deploy(self):
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         self.assertEqual(self.push("--ref", "refs/heads/master", "--new", new)[1]["result"], "pushed")
         status, answer = self.push("--ref", "refs/heads/deploy/a", "--new", new)
         self.assertEqual(answer["result"], "refused")
@@ -289,7 +383,7 @@ class Pusher(unittest.TestCase):
         anything is fetched or minted."""
         self.sh("git", "push", "-q", "origin", f"{self.c0}:refs/heads/unclassified", cwd=self.work)
         self.sh("git", "fetch", "-q", "origin", cwd=self.work)
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         status, answer = self.push("--ref", "refs/heads/unclassified", "--new", new)
         self.assertEqual((status, answer["result"]), (1, "refused"), answer)
         self.assertIn("in no class", answer["reasons"][0])
@@ -343,7 +437,7 @@ class Pusher(unittest.TestCase):
             self.assertIn(reason, answer["reasons"], line)
 
     def test_bad_bundle(self):
-        new = self.commit({"flake.lock": lock("2")})
+        new = self.commit({"flake.lock": lock(self.up[2])})
         request = {"op": "push", "task": "bump", "updates": [{"ref": "refs/heads/master", "old": self.c0, "new": new}], "bundle": "aGVsbG8="}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(self.socket_path)
@@ -554,13 +648,20 @@ class Pusher(unittest.TestCase):
         self.assertEqual(self.token_requests(), [])
 
     def test_propose_dry_run(self):
+        """A dry run mints the token it would act with, and does nothing
+        with it."""
         self.config["repositories"]["a"]["apply"] = False
         status, answer = self.propose("--head", "refs/heads/update/x")
         self.assertEqual((status, answer), (0, {"result": "dry-run", "action": "open", "head": "refs/heads/update/x"}))
         status, answer = self.propose("--close", "--head", "refs/heads/update/x", "--comment", "Superseded.")
         self.assertEqual((status, answer["result"]), (0, "dry-run"))
-        self.assertEqual((self.token_requests(), self.items()), ([], []))
+        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write"})] * 2)
+        self.assertEqual(self.items(), [])
         self.assertEqual([json.loads(r)["result"] for r in self.journal], ["dry-run", "dry-run"])
+        # One that can't get it fails.
+        self.fake.fail_with = 403
+        status, answer = self.propose("--head", "refs/heads/update/x")
+        self.assertEqual((status, answer["result"]), (1, "error"), answer)
 
     def test_propose_when_github_fails(self):
         self.fake.fail_with = 500

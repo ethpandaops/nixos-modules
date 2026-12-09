@@ -24,7 +24,9 @@
 #     in two. Likewise it opens, updates and closes the pull request (or
 #     issue) proposing one of the task's proposal branches into the default
 #     branch, with a token for that repository's pull requests and issues.
-#     A repository whose apply is false only says what it would do.
+#     A repository whose apply is false only says what it would do, after
+#     rehearsing each push with a write token and git push --dry-run. While
+#     the hold file is on the default branch, the pusher refuses every push.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
 #     outcome, and the pusher's turns the refusals it counted into
@@ -139,6 +141,7 @@ let
           installationId
           apply
           defaultBranch
+          holdFile
           ;
         user = "updater-${name}";
         remote = remoteOf r;
@@ -449,7 +452,7 @@ let
       apply = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Push what the rules allow. Off, the pusher checks every request and answers what it would push (a dry run).";
+        description = "Push what the rules allow. Off, the pusher checks every request and answers what it would push (a dry run), after rehearsing the push: it mints the write token and runs the same git push with --dry-run, which GitHub answers only for a token that may push, and which moves no ref. So a key or installation that can't write fails the dry run, before this is on. A rehearsal can't see branch protection or rulesets, which GitHub applies only to a real push.";
       };
       defaultBranch = lib.mkOption {
         type = lib.types.strMatching "[A-Za-z0-9._/-]+";
@@ -460,7 +463,7 @@ let
         type = lib.types.nullOr lib.types.str;
         default = null;
         example = ".updater-hold";
-        description = "A path in the repository: while it's on the default branch's tip, no task of the repository runs (the outcome is held).";
+        description = "A path in the repository: while it's on the default branch's tip, no task of the repository runs (the outcome is held), and the pusher refuses every push to the repository, from a run that started before the file landed too.";
       };
       tasks = lib.mkOption {
         type = lib.types.attrsOf (lib.types.submodule taskOptions);

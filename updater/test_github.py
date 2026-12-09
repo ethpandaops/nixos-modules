@@ -110,5 +110,86 @@ class Tokens(unittest.TestCase):
         self.assertEqual(github.wider({"issues": "read"}, github.WRITE), ["issues"])
 
 
+class OnRef(unittest.TestCase):
+    """on_ref against the fake's compare, over a repository with a default
+    branch (main), a release branch behind it, a tag, and a commit only a
+    pull request's head has."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="updater-on-ref-")
+        # No JWT is minted here: a token is put straight in the fake.
+        self.fake = fake_github.Fake(os.devnull, 1234, 5678, git_root=os.path.join(self.dir, "github"))
+        self.server = fake_github.serve(self.fake)
+        self.api = f"http://127.0.0.1:{self.server.server_port}"
+        self.fake.tokens["ghs_test"] = {"repositories": ["example/fleet-a"], "permissions": github.READ, "expires": time.time() + 3600}
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test")
+        env.update(GIT_AUTHOR_EMAIL="t@example.org", GIT_COMMITTER_EMAIL="t@example.org")
+        bare, work = os.path.join(self.dir, "github", "upstream", "pkgs.git"), os.path.join(self.dir, "work")
+
+        def git(*args, cwd=work):
+            return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+        os.makedirs(bare)
+        git("init", "-q", "--bare", "-b", "main", bare, cwd=self.dir)
+        git("init", "-q", "-b", "main", work, cwd=self.dir)
+        self.c = []
+        for i in range(3):
+            git("commit", "-q", "--allow-empty", "-m", str(i))
+            self.c.append(git("rev-parse", "HEAD"))
+        git("tag", "-a", "-m", "v1", "v1", self.c[0])
+        git("commit", "-q", "--allow-empty", "-m", "a fork's")
+        self.fork = git("rev-parse", "HEAD")
+        git("push", "-q", bare, f"{self.c[2]}:refs/heads/main", f"{self.c[1]}:refs/heads/release-1", "refs/tags/v1", f"{self.fork}:refs/pull/7/head")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.dir)
+
+    def on(self, ref, rev, owner="upstream", repo="pkgs"):
+        return github.on_ref(self.api, "ghs_test", owner, repo, ref, rev)
+
+    def test_branch(self):
+        self.assertTrue(self.on("release-1", self.c[1]))
+        self.assertTrue(self.on("release-1", self.c[0]))
+        self.assertTrue(self.on("refs/heads/release-1", self.c[0]))
+        # On main, but ahead of the release branch.
+        self.assertFalse(self.on("release-1", self.c[2]))
+
+    def test_default_branch(self):
+        self.assertTrue(self.on(None, self.c[2]))
+        self.assertEqual([r["op"] for r in self.fake.requests], ["GET repository", "compare"])
+
+    def test_tag(self):
+        """No branch is called v1, so the tag is."""
+        self.assertTrue(self.on("v1", self.c[0]))
+        self.assertTrue(self.on("refs/tags/v1", self.c[0]))
+        self.assertFalse(self.on("v1", self.c[1]))
+
+    def test_a_forks_commit(self):
+        """The fake, as GitHub, finds it under the repository's name, but on
+        none of its branches."""
+        self.assertFalse(self.on(None, self.fork))
+        self.assertFalse(self.on("main", self.fork))
+        self.assertFalse(self.on("refs/pull/7/head", self.fork))
+        self.assertFalse(self.on("pull/7/head", self.fork))
+
+    def test_what_isnt_there(self):
+        self.assertFalse(self.on("nope", self.c[0]))
+        self.assertFalse(self.on("main", "f" * 40))
+        self.assertFalse(self.on(None, self.c[0], repo="missing"))
+        self.assertFalse(self.on("main/../release-1", self.c[0]))
+        self.assertFalse(self.on("main", self.c[0], owner=".."))
+        self.assertFalse(self.on("main", "HEAD"))
+
+    def test_github_cant_say(self):
+        self.fake.reads_fail_with = 502
+        with self.assertRaisesRegex(RuntimeError, "HTTP 502"):
+            self.on("main", self.c[0])
+        self.fake.reads_fail_with = None
+        with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+            github.on_ref(self.api, "ghs_expired", "upstream", "pkgs", "main", self.c[0])
+
+
 if __name__ == "__main__":
     unittest.main()
