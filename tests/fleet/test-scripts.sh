@@ -483,6 +483,26 @@ expect_exit 1 leak "for the gpu-orion pool" && expect_out 'gpu-orion'
 expect_exit 1 leak "a server like blue-007" && expect_out 'blue-007' && expect_no_out ':server'
 expect_exit 1 leak "the server-storage pool" && expect_out ':server-storage'
 
+case_ "leak-check: a repository's name in any case blocks; the public one, in any case, doesn't"
+expect_exit 1 leak "as EXAMPLE/Nixos-OtherFleet needs" && expect_out ':EXAMPLE/Nixos-OtherFleet'
+expect_exit 0 leak "like Example/NixOS-Modules" && expect_out '^clean'
+
+case_ "leak-check: the person's git settings (colour, line numbers, an external diff) hide nothing"
+printf '[color]\n\tui = always\n[grep]\n\tlineNumber = true\n[diff]\n\texternal = true\n' >"$WORK/person.gitconfig"
+export GIT_CONFIG_GLOBAL=$WORK/person.gitconfig
+expect_exit 1 leak "fixes blue-007's boot" && expect_out ':blue-007'
+expect_exit 1 leak "the card 0a:1b:2c:3d:4e:5f" && expect_out ':0a:1b:2c:3d:4e:5f'
+export GIT_CONFIG_GLOBAL=/dev/null
+
+case_ "leak-check: a commit's author or committer, and the branch's name, block"
+GIT_AUTHOR_NAME="root on blue-007" expect_exit 1 leak "generic" && expect_out 'LEAK in commit authors' && expect_out ':blue-007'
+GIT_COMMITTER_EMAIL=ops@login.internal.example.org expect_exit 1 leak "generic" && expect_out ':login.internal.example.org'
+git -C "$pub" checkout -q -b fix-blue-007
+expect_exit 1 leak "generic" && expect_out "LEAK in the branch's name" && expect_out ':blue-007'
+git -C "$pub" checkout -q master
+git -C "$pub" branch -q -D fix-blue-007
+expect_exit 0 leak "generic" && expect_out 'and their authors, branch master'
+
 case_ "leak-check: a pull request body given as a file is checked too"
 echo "Ported from blue-007" >"$WORK/body.md"
 git -C "$pub" reset -q --hard origin/master
@@ -495,6 +515,55 @@ expect_exit 2 fleet-leak-check "$pub" "$WORK/missing.md" && expect_no_out '^clea
 jq '.leakCheck.patterns += ["example/(nixos-"]' "$WORK/fleet.json" >"$WORK/fleet-bad-pattern.json"
 FLEET_FLEET=$WORK/fleet-bad-pattern.json
 expect_exit 2 leak "like example/nixos-otherfleet does" && expect_out 'leakCheck.patterns' && expect_no_out '^clean'
+FLEET_FLEET=$WORK/fleet.json
+
+# ---------------------------------------------------------------- fleet published
+
+# gh answers each API path from a file named after it, and fails as GitHub
+# does without one: a list comes as --slurp gives it, an array of pages.
+stub gh '
+for a in "$@"; do case "$a" in repos/*) path=${a%%\?*} ;; *vnd.github.diff) diff=.diff ;; esac; done
+f=$STUB/gh/${path//\//_}${diff:-}
+[ -e "$f" ] || { echo "{\"message\": \"Not Found\", \"status\": \"404\"}"; exit 1; }
+cat "$f"'
+mkdir -p "$STUB/gh"
+api() { cat >"$STUB/gh/repos_example_public_${1//\//_}"; }
+api issues <<<'[[{"number": 3, "title": "A question", "body": "Seen on blue-007"},
+  {"number": 4, "title": "boot: a generic fix", "body": null, "pull_request": {}}], []]'
+api issues/comments <<<'[[{"id": 11, "issue_url": "https://api.github.com/repos/example/public/issues/4", "body": "Thanks"}]]'
+api pulls/comments <<<'[[{"id": 12, "pull_request_url": "https://api.github.com/repos/example/public/pulls/4", "body": "as on 0a:1b:2c:3d:4e:5f?"}]]'
+api pulls/4 <<<'{"number": 4, "head": {"ref": "fix-boot"}}'
+api pulls/4/commits <<<'[[{"sha": "0123456789abcdef0123", "commit": {"message": "boot: a fix",
+  "author": {"name": "A Person", "email": "person@example.org"}, "committer": {"name": "ops", "email": "ops@login.internal.example.org"}}}]]'
+api pulls/4/reviews <<<'[[{"id": 13, "body": ""}, {"id": 14, "body": "for the gpu-orion pool"}]]'
+printf '%s\n' 'diff --git a/m.nix b/m.nix' '--- a/m.nix' '+++ b/m.nix' '-old' '+as XSN0TEST4242 does' >"$STUB/gh/repos_example_public_pulls_4.diff"
+
+case_ "published: an issue, a pull request (branch, commits, reviews, lines added) and comments; leak-check finds the fleet's in each"
+expect_exit 0 fleet-published example/public "$WORK/published" "2026-12-01"
+expect_out 'since 2026-12-01T00:00:00Z: 2 issues and pull requests \(1 pull requests\), 1 comments, 1 review comments'
+git -C "$pub" reset -q --hard origin/master
+expect_exit 1 fleet-leak-check "$pub" "$WORK"/published/*
+expect_out 'LEAK in file .*/issue-3.txt' && expect_out '^4:blue-007$'
+expect_out 'LEAK in file .*/pull-4.txt' && expect_out ':login.internal.example.org' && expect_out ':gpu-orion' && expect_out ':XSN0TEST4242'
+expect_out 'LEAK in file .*/comments.txt' && expect_out ':0a:1b:2c:3d:4e:5f'
+expect_no_out ':A Person|:fix-boot|:Thanks'
+
+case_ "published: nothing updated is a clean record that says so; what GitHub doesn't answer is no record"
+api issues <<<'[[]]'
+api issues/comments <<<'[]'
+api pulls/comments <<<'[[]]'
+expect_exit 0 fleet-published example/public "$WORK/quiet" && expect_out ': 0 issues and pull requests \(0 pull requests\), 0 comments, 0 review comments'
+expect_exit 0 fleet-leak-check "$pub" "$WORK"/quiet/* && expect_out '^clean'
+api issues <<<'[[{"number": 4, "title": "t", "body": "b", "pull_request": {}}]]'
+rm "$STUB/gh/repos_example_public_pulls_4_reviews"
+expect_exit 2 fleet-published example/public "$WORK/broken" && expect_out 'pulls/4/reviews' && expect_no_out '^published'
+rm "$STUB/gh/repos_example_public_pulls_4.diff"
+api pulls/4/reviews <<<'[[]]'
+expect_exit 2 fleet-published example/public "$WORK/broken" && expect_out "#4's diff"
+api pulls/comments <<<'{"message": "Bad credentials"}'
+expect_exit 2 fleet-published example/public "$WORK/broken" && expect_no_out '^published'
+expect_exit 2 fleet-published example/public "$WORK/broken" "not a date"
+expect_exit 2 fleet-published "example public" "$WORK/broken"
 unset FLEET_FLEET FLEET_INVENTORY
 
 # ---------------------------------------------------------------- fleet new-host

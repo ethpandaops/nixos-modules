@@ -1,17 +1,24 @@
 # fleet leak-check <public checkout> [file...]: checks what's about to go
 # public, such as a pull request to a public repository, for anything of
-# this fleet's: the lines a branch adds and its commit messages, from base
-# to HEAD, and the files given (a pull request's title and body, a review
-# comment). Exits 1 on any of the fleet's names (fleet, repository, hosts,
-# pools), the addresses (IPv6 by their /64), MACs and drives (by-id
-# serials, models and EUIs, facter's serials) clusters/ records, public
-# IPv4 addresses but the few providers publish for everyone, the
-# endpoints fleet.nix points hosts at, fleet.nix's
-# leakCheck terms and patterns, and agent thread trailers and links. Exits 2 when it can't
-# read what it checks: a clean result means it read everything.
+# this fleet's: the lines a branch adds, its commit messages and their
+# authors and committers, from base to HEAD, the branch's name, and the
+# files given (a pull request's title and body, a review comment, or what
+# `fleet published` wrote). Exits 1 on any of the fleet's names (fleet,
+# repository, hosts, pools), the addresses (IPv6 by their /64), MACs and
+# drives (by-id serials, models and EUIs, facter's serials) clusters/
+# records, public IPv4 addresses but the few providers publish for
+# everyone, the endpoints fleet.nix points hosts at, fleet.nix's leakCheck
+# terms and patterns (in any case, as GitHub reads a repository's name),
+# and agent thread trailers and links. Exits 2 when it can't read what it
+# checks: a clean result means it read everything.
 #
 #   FLEET_LEAK_BASE=origin/main fleet leak-check ...   another base (origin/master)
 set -euo pipefail
+# The person's git settings change what git prints (colour codes before a
+# diff's "+", line numbers before a grep match, an external diff instead of
+# git's), and a check reading that finds nothing: git here reads only the
+# repositories' own settings.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 here=$(git rev-parse --show-toplevel 2>/dev/null) || die "run this inside a fleet repository"
 checkout=${1:?usage: fleet leak-check <public checkout> [file...]}
 shift
@@ -202,7 +209,7 @@ scan() {
     {
       grep -n -o -i -F -f "$terms" <<<"$text" | allowed -i || true
       if [ -n "$patterns" ]; then
-        grep -n -o -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed || true
+        grep -n -o -i -E -f <(printf '%s\n' "$patterns") <<<"$text" | allowed -i || true
       fi
       grep -n -o -E "$ipv4" <<<"$text" | IP_OK=$ip_ok PUBLISHED=$published awk -F: '$2 !~ ENVIRON["IP_OK"] && $2 !~ ENVIRON["PUBLISHED"]' || true
       grep -n -o -i -E "$ipv6" <<<"$text" | PUBLISHED=$published net64 "$nets" || true
@@ -216,14 +223,21 @@ scan() {
   fi
 }
 
-added=$(git -C "$checkout" diff "$base...HEAD") || exit 2
+# Settings in the checkout's own .git/config still apply: --no-color and
+# --no-ext-diff override those too.
+added=$(git -C "$checkout" diff --no-color --no-ext-diff --no-textconv "$base...HEAD") || exit 2
 messages=$(git -C "$checkout" log --format=%B "$base..HEAD") || exit 2
+authors=$(git -C "$checkout" log --format='%an <%ae>%n%cn <%ce>' "$base..HEAD") || exit 2
+# A detached HEAD pushes no branch by its name.
+branch=$(git -C "$checkout" symbolic-ref -q --short HEAD) || branch=""
 scan "lines added since $base" < <(grep '^+' <<<"$added" || true)
 scan "commit messages since $base" <<<"$messages"
+scan "commit authors and committers since $base" <<<"$authors"
+[ -z "$branch" ] || scan "the branch's name" <<<"$branch"
 for f in "$@"; do
   scan "file $f" <"$f"
 done
 if [ "$fail" = 0 ]; then
-  echo "clean: $(grep -v '^+++ ' <<<"$added" | grep -c '^+' || true) added lines, $(git -C "$checkout" rev-list --count "$base..HEAD") commit messages${*:+, $*}; $(wc -l <"$terms") terms, $(wc -l <"$nets") IPv6 /64s"
+  echo "clean: $(grep -v '^+++ ' <<<"$added" | grep -c '^+' || true) added lines, $(git -C "$checkout" rev-list --count "$base..HEAD") commit messages and their authors, ${branch:+branch }${branch:-a detached HEAD}${*:+, $*}; $(wc -l <"$terms") terms, $(wc -l <"$nets") IPv6 /64s"
 fi
 exit "$fail"

@@ -30,7 +30,9 @@ revisions of a body or comment.
    the commit messages (`git log origin/master..HEAD`) and the text for
    anything rule 1 lists, and run the check your fleet repository keeps for
    its own names over them (that list can't live here). Anything it finds
-   blocks the push or the post.
+   blocks the push or the post. Each fleet repository also runs its check
+   every day over what this repository published (`fleet published`), to
+   catch what got past.
 6. **If something private gets out anyway,** tell the maintainers first:
    editing or force-pushing it away doesn't remove it. Rotate a secret at
    once, delete the old revision of an edited body or comment from its edit
