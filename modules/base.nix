@@ -17,6 +17,11 @@
       KbdInteractiveAuthentication = false;
       # Only accounts from ethpandaops.users are in this group.
       AllowGroups = [ "ssh-users" ];
+      # Whoever is root on the host can use a forwarded agent while the
+      # session lasts, to open every host its keys open. ProxyJump reaches a
+      # host behind another without it. A root that runs its own sshd can
+      # still accept one, so admins keep ForwardAgent off as well.
+      AllowAgentForwarding = false;
 
       # sshd's own limits per source address (OpenSSH 9.8+; invaliduser
       # needs 10.x). A source is an IPv4 address or an IPv6 /64, which one
