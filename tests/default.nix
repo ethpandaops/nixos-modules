@@ -347,23 +347,30 @@ in
       if keys == expected then "touch $out" else "echo 'fingerprint keys: ${toString keys}'; exit 1"
     );
 
-  # fingerprint.toplevel ignores the configuration revision, which changes
-  # the system itself (nixos-version reports it). Evaluated, not built.
+  # fingerprint.toplevel ignores the configuration revision and the
+  # nixos-modules commit in /etc/nixhost/modules.json, which change the
+  # system itself (nixos-version and the deploy lag metrics report them).
+  # Evaluated, not built.
   fingerprint-revision =
     let
       at =
         rev:
         (server.extendModules {
-          modules = [ { system.configurationRevision = rev; } ];
+          modules = [
+            {
+              system.configurationRevision = rev;
+              environment.etc."nixhost/modules.json".text = lib.mkForce (builtins.toJSON { inherit rev; });
+            }
+          ];
         }).config;
       a = at "1111111111111111111111111111111111111111";
       b = at "2222222222222222222222222222222222222222";
     in
     pkgs.runCommand "fingerprint-revision" { } (
       if a.ethpandaops.fingerprint.toplevel != b.ethpandaops.fingerprint.toplevel then
-        "echo 'fingerprint.toplevel changes with the configuration revision'; exit 1"
+        "echo 'fingerprint.toplevel changes with the configuration revision or the nixos-modules commit'; exit 1"
       else if a.system.build.toplevel.drvPath == b.system.build.toplevel.drvPath then
-        "echo 'the configuration revision does not change the system, so this proves nothing'; exit 1"
+        "echo 'the revisions do not change the system, so this proves nothing'; exit 1"
       else
         "touch $out"
     );
