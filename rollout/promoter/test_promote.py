@@ -460,6 +460,64 @@ class Promote(Fleet):
         _, out = self.run_env("staging", apply=False)
         self.assertIn("staging: advance s1 reboot", out)
 
+    def moved_by_hand(self, hosts):
+        """c2, a commit past c1 whose check passed, on the hosts' branches as
+        a person pushed it, and running on them."""
+        c2 = self.commit("by hand", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2", kernel="k2") for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        for h in hosts:
+            self.git("push", "-q", "origin", f"{c2}:refs/heads/deploy/{h}")
+        self.set_cluster({h: c2 if h in hosts else self.c0 for h in STAGING + PROD})
+        return c2
+
+    def test_a_first_run_on_branches_a_person_pushed_past_the_target_moves_nothing_and_converges(self):
+        # Production was rolled by hand to c2, past c1, the newest commit staging staged.
+        c2 = self.moved_by_hand(PROD)
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1})
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"p1 was moved outside the promoter to {c2[:12]}, past the target {self.c1[:12]} (reboot): already settled", out)
+        self.assertEqual((self.remote_ref("deploy/p1"), self.remote_ref("deploy/p2")), (c2, c2))
+        state = self.state("production")
+        self.assertEqual((state["convergedTarget"], state.get("halted")), (self.c1, None))
+        self.assertEqual({h: (hs["branch"], hs["outside"]) for h, hs in state["hosts"].items()}, {"p1": (c2, True), "p2": (c2, True)})
+
+    def test_a_branch_a_person_pushed_past_a_recorded_move_is_adopted_not_pushed_again(self):
+        self.run_env("staging")
+        self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
+        c2 = self.moved_by_hand(["s1"])
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.remote_ref("deploy/s1"), c2)
+        state = self.state("staging")
+        self.assertEqual((state["hosts"]["s1"]["branch"], state["convergedTarget"]), (c2, self.c1))
+
+    def test_a_host_a_person_moved_to_the_target_is_waited_for_then_staged_with_its_class(self):
+        # Staging's roll from c0 to c1 began; a person pushed s1 to c1 before
+        # the promoter moved it, and s1 still runs c0.
+        self.put_state("staging", {"target": self.c1, "convergedTarget": self.c0, "startedAt": int(time.time()), "baseline": {}, "hosts": {}})
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/s1")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"staging: wait s1 deploy: runs {self.c0[:12]}", out)
+        self.assertEqual(self.state("staging")["convergedTarget"], self.c0)
+        # Once it runs c1 it settles, and c1 is staged as the switch it was
+        # from c0, which production takes without an approval.
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        state = self.state("staging")
+        entry = state["staged"][-1]
+        self.assertEqual((state["convergedTarget"], entry["commit"], entry["class"], entry.get("needsApproval")), (self.c1, self.c1, "switch", None))
+
+    def test_a_later_host_whose_branch_already_has_the_target_doesnt_count_toward_its_class(self):
+        # Production was moved by hand to c2, a reboot past c1.
+        self.moved_by_hand(PROD)
+        entry = self.converge()["staged"][-1]
+        self.assertEqual((entry["class"], entry.get("needsApproval")), ("switch", None))
+
     def test_a_commit_that_does_not_evaluate_halts(self):
         del self.fps[self.c1]["s1"]
         self.write("fingerprints.json", self.fps)
@@ -1024,6 +1082,40 @@ class Urgency(Fleet):
         self.fps[c3] = {h: fp(toplevel="t9") for h in STAGING + PROD}
         self.write("fingerprints.json", self.fps)
         self.assertEqual(self.urgent(c2, c3, restore=self.c1), "")
+
+    def test_a_revert_between_a_pause_and_its_resume_supersedes_the_bad_commit(self):
+        # Staging converged on c1 and is rolling c2, which is bad: a person
+        # pauses the roll, reverts c2, then resumes.
+        now = int(time.time())
+        c2 = self.commit("bad", {"README": "bad\n"})
+        self.commit("pause", {"rollout/hold": "\n"})
+        revert = self.commit("revert\n\nUrgency: revert", {"README": "fleet 1\n"})
+        self.git("rm", "-q", "rollout/hold")
+        self.git("commit", "-q", "-m", "resume")
+        self.git("push", "-q", "origin", "master")
+        resume = self.git("rev-parse", "HEAD")
+        self.write("passed.json", self.git("rev-list", "master").split())
+        self.fps.update({c2: {h: fp(toplevel="t2") for h in STAGING + PROD}, resume: self.fps[self.c1]})
+        self.write("fingerprints.json", self.fps)
+        self.git("push", "-q", "origin", f"{c2}:refs/heads/deploy/s1")
+        self.set_cluster({"s1": c2, "p1": self.c0, "p2": self.c0})
+        hs = {
+            "target": c2,
+            "class": "switch",
+            "intent": True,
+            "advancedAt": now - 600,
+            "counts": 0,
+            "bootId": "boot-1",
+            "state": "deploy",
+            "stateSince": now - 600,
+        }
+        self.put_state("staging", {"target": c2, "convergedTarget": self.c1, "startedAt": now - 600, "baseline": {}, "hosts": {"s1": hs}})
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        state = self.state("staging")
+        self.assertEqual((state["target"], state["lane"], self.remote_ref("deploy/s1")), (resume, ["s1"], resume))
+        # The pause and the resume alone aren't urgent.
+        self.assertEqual(self.urgent(revert, resume, restore=self.c1), "")
 
 
 # The promoter as an updater task, its request reader, and its git pushes in

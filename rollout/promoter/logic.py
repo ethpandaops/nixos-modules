@@ -15,6 +15,9 @@ Words used throughout:
   settled    a moved host is back: Ready, reporting the target from its
              current boot, healthy and ready, nothing pending or held.
   in flight  moved (its branch is at the target) but not settled yet.
+  outside    a host whose branch is at the target, or past it, that this
+             roll didn't move there: a person pushed it. The roll adopts it
+             and watches it as a host it moved, on the commit its branch has.
 """
 
 from __future__ import annotations
@@ -522,8 +525,8 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
 
 @dataclass
 class Action:
-    # need, advance, push, skip, defer, settle, converge, halt, wait, done, or
-    # fail (nothing can be decided: the run moves nothing and fails)
+    # need, advance, push, skip, adopt, defer, settle, converge, halt, wait,
+    # done, or fail (nothing can be decided: the run moves nothing and fails)
     kind: str
     host: str | None = None
     reason: str = ""
@@ -540,6 +543,7 @@ class Snapshot:
     refs: dict[str, str | None]  # host -> deploy branch commit, None before it runs NixOS
     nodes: dict[str, NodeView | None]  # host -> its Node
     cluster: Cluster
+    past: set[str] = field(default_factory=set)  # hosts whose branch is past the target: it has the target and later commits
     held: bool = False  # the hold file on the source branch's head
     testing: list[str] = field(default_factory=list)  # comin testing branches on the remote
     urgent: bool = False  # every commit in this roll's range is urgent, with evidence
@@ -551,11 +555,19 @@ class Snapshot:
     provenance: dict[str, str] = field(default_factory=dict)  # host -> "" when good, else why not
 
 
-def moved(s: Snapshot, host: str) -> dict | None:
+def recorded(s: Snapshot, host: str) -> dict | None:
+    """This roll's record of a host it moved, skipped or adopted, while the
+    host's branch is still where the record put or found it: the target, or
+    for an adopted host the commit a person pushed."""
     hs = s.state.get("hosts", {}).get(host)
-    if hs and hs.get("target") == s.target and hs.get("advancedAt") and not hs.get("skipped"):
+    if hs and hs.get("target") == s.target and hs.get("advancedAt") and s.refs.get(host) == hs.get("branch", s.target):
         return hs
     return None
+
+
+def moved(s: Snapshot, host: str) -> dict | None:
+    hs = recorded(s, host)
+    return hs if hs and not hs.get("skipped") else None
 
 
 def plan_step(s: Snapshot) -> Action:
@@ -572,10 +584,16 @@ def plan_step(s: Snapshot) -> Action:
     if s.testing:
         return Action("halt", None, f"comin testing branches exist: {', '.join(s.testing)}")
 
-    # A move recorded but not pushed: push it again.
+    # A move recorded but not pushed: push it again, once its provenance
+    # holds for where the branch is now. A branch a person pushed past the
+    # target since isn't pushed: the host is adopted below.
     for host in migrated:
         hs = hosts_state.get(host, {})
-        if hs.get("target") == target and hs.get("intent") and s.refs.get(host) != target:
+        if hs.get("target") == target and hs.get("intent") and s.refs.get(host) != target and host not in s.past:
+            if host not in s.provenance:
+                return Action("need", host, "provenance", {"need": "provenance"})
+            if s.provenance[host]:
+                return Action("halt", host, s.provenance[host], {"state": "provenance"})
             return Action("push", host, "recorded move not on its branch yet")
 
     # The cluster's API doesn't answer, as while a single server reboots: a
@@ -585,7 +603,7 @@ def plan_step(s: Snapshot) -> Action:
     if s.unreachable:
         for host in migrated:
             hs = moved(s, host)
-            if hs and s.refs.get(host) == target and not hs.get("settledAt"):
+            if hs and not hs.get("settledAt"):
                 state = hs.get("state") or "deploy"
                 since = hs.get("stateSince") or hs["advancedAt"]
                 if s.now - since >= 60 * budget_minutes(plan, host, state):
@@ -593,12 +611,27 @@ def plan_step(s: Snapshot) -> Action:
                 return Action("wait", host, f"{state}: the cluster API doesn't answer", {"state": state, "stateSince": since})
         return Action("fail", reason="the cluster API doesn't answer and no host is in flight, so nothing moves")
 
-    # Every host moved in this roll stays watched until the environment converges.
+    # A branch at the target or past it that this roll didn't put there: a
+    # person moved the host. It's adopted, so it counts only once it runs its
+    # branch's commit, settled at once when it already does.
+    for host in migrated:
+        if (s.refs.get(host) == target or host in s.past) and not recorded(s, host):
+            branch, node = s.refs[host], plan["hosts"][host]["node"]
+            workloads = sorted(s.cluster.workloads_on(node))
+            why = host_problems(s.nodes.get(host), branch, 0, () if host in s.lane else gated, s.now)
+            why = why or unsettled(node, s.cluster, workloads, s.state.get("baseline", {}).get("unready", []))
+            return Action(
+                "adopt", host, f"its branch is at {branch[:12]}, moved outside the promoter", {"branch": branch, "settled": not why, "workloads": workloads}
+            )
+
+    # Every host moved or adopted in this roll stays watched until the
+    # environment converges, on the commit its branch has.
     in_flight = []
     for host in migrated:
         hs = moved(s, host)
-        if not hs or s.refs.get(host) != target:
+        if not hs:
             continue
+        want = hs.get("branch", target)
         view = s.nodes.get(host)
         if view is not None and view.trusted and view.counts > hs.get("counts", 0):
             return Action("halt", host, "it rolled back or reverted a trial boot after it moved", {"state": hs.get("state", "")})
@@ -609,7 +642,7 @@ def plan_step(s: Snapshot) -> Action:
         if view is not None and view.trusted and view.ann("readiness") == "failed":
             return Action("halt", host, f"readiness failed: {view.ann('readiness-failing')}", {"state": "ready"})
         if hs.get("settledAt"):
-            why = host_problems(view, target, hs["advancedAt"], () if host in s.lane else gated, s.now)
+            why = host_problems(view, want, hs["advancedAt"], () if host in s.lane else gated, s.now)
             if why:
                 since = hs.get("watchSince") or s.now
                 if s.now - since >= 60 * plan["budgets"]["watchGrace"]:
@@ -621,14 +654,15 @@ def plan_step(s: Snapshot) -> Action:
 
     for host in in_flight:
         hs = hosts_state[host]
+        want = hs.get("branch", target)
         view = s.nodes.get(host)
-        why = host_problems(view, target, hs["advancedAt"], () if host in s.lane else gated, s.now)
+        why = host_problems(view, want, hs["advancedAt"], () if host in s.lane else gated, s.now)
         node = plan["hosts"][host]["node"]
         if not why:
             why = unsettled(node, s.cluster, hs.get("workloads", []), s.state.get("baseline", {}).get("unready", []))
         if not why:
-            return Action("settle", host, "back on the target")
-        state = flight_state(view, hs, target)
+            return Action("settle", host, "back on its branch's commit")
+        state = flight_state(view, hs, want)
         since = hs["stateSince"] if hs.get("state") == state else s.now
         if s.now - since >= 60 * budget_minutes(plan, host, state):
             return Action("halt", host, f"past its {state} budget: " + "; ".join(why), {"state": state})
@@ -639,7 +673,7 @@ def plan_step(s: Snapshot) -> Action:
 
     # Soak after the host that settled last, or bake at the end of its group.
     settled = sorted((hs["settledAt"], h) for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("settledAt") and not hs.get("skipped"))
-    pending = [h for h in migrated if s.refs.get(h) != target]
+    pending = [h for h in migrated if s.refs.get(h) != target and h not in s.past]
     if settled and pending:
         at, last = settled[-1]
         cls = hosts_state[last].get("class", "reboot")
@@ -658,8 +692,8 @@ def plan_step(s: Snapshot) -> Action:
         if not migrated:
             return Action("done", reason="no host of this environment runs NixOS yet")
         if s.state.get("convergedTarget") != target:
-            return Action("converge", reason="every host runs the target")
-        return Action("done", reason="every host runs the target")
+            return Action("converge", reason="every host runs the target or a later commit")
+        return Action("done", reason="every host runs the target or a later commit")
 
     # Hosts in a group that some class rolls first must be classified first.
     first_groups = {g for c in plan["classes"] for g in c.get("first", [])}
@@ -690,7 +724,6 @@ def plan_step(s: Snapshot) -> Action:
     view = s.nodes.get(host)
     node = plan["hosts"][host]["node"]
     blockers = []
-    alarm = ""
     if rank(plan, cls) >= rank(plan, "reboot"):
         blockers += pdb_blockers(node, s.cluster)
     if not lane:
@@ -703,9 +736,9 @@ def plan_step(s: Snapshot) -> Action:
         if alarm:
             blockers.append(alarm)
     if blockers:
-        # A canary with alarms waits for them to clear: deferred, it would
+        # A canary waits for whatever blocks it to clear: deferred, it would
         # give its place, and the canary soak, to a host that isn't one.
-        if host in deferred or (alarm and (wave_of(waves, host) or {}).get("name") == "canary"):
+        if host in deferred or (wave_of(waves, host) or {}).get("name") == "canary":
             return Action("wait", host, "; ".join(blockers))
         return Action("defer", host, "; ".join(blockers))
     if not lane:
