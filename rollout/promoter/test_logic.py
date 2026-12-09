@@ -532,21 +532,34 @@ class Step(unittest.TestCase):
         self.assertEqual((a.kind, a.host), ("wait", "p-large-2"))
         self.assertIn("soaking", a.reason)
 
-    def test_defers_a_host_a_pdb_would_block(self):
-        pods = [pod("geth-0", "small-1", labels={"app": "geth"})]
-        s = snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"}, pods=pods, pdbs=[pdb("geth", "mainnet", {"matchLabels": {"app": "geth"}}, 0)])
-        self.assertEqual(logic.plan_step(s).kind, "defer")
+    def test_a_host_after_the_canary_that_a_pdb_or_its_readiness_blocks_is_deferred(self):
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+        hosts = {"p-small-1": moved(at=NOW - 90000, settled=NOW - 80000)}
+        pdbs = [pdb("geth", "mainnet", {"matchLabels": {"app": "geth"}}, 0)]
+        for over in (
+            dict(nodes={**nodes_on(OLD), "p-small-1": node("small-1")}, pods=[pod("geth-0", "large-1", labels={"app": "geth"})], pdbs=pdbs),
+            dict(nodes={**nodes_on(OLD, **{"large-1": dict(readiness="pending")}), "p-small-1": node("small-1")}),
+        ):
+            a = logic.plan_step(snapshot(hosts=hosts, refs=refs, classes={"p-server": "reboot", "p-large-1": "reboot"}, **over))
+            self.assertEqual((a.kind, a.host), ("defer", "p-large-1"))
+
+    def test_a_canary_waits_for_whatever_blocks_it(self):
+        # Deferred, it would give its place, and production's longer soak
+        # after its first canary, to a host that isn't one.
+        geth = pod("geth-0", "small-1", labels={"app": "geth"}, owner=("StatefulSet", "geth"))
+        for why, over in (
+            ("mainnet/geth allows 0, node has 1", dict(pods=[geth], pdbs=[pdb("geth", "mainnet", {"matchLabels": {"app": "geth"}}, 0)])),
+            ("not ready: execution-synced", dict(nodes=nodes_on(OLD, **{"small-1": dict(readiness="pending")}))),
+            ("not ready: mainnet/StatefulSet/geth", dict(pods=[geth], statefulsets=[sts("geth", ready=0)])),
+        ):
+            a = logic.plan_step(snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"}, **over))
+            self.assertEqual((a.kind, a.host), ("wait", "p-small-1"), why)
+            self.assertIn(why, a.reason)
 
     def test_a_switch_ignores_pdbs(self):
         pods = [pod("geth-0", "small-1", labels={"app": "geth"})]
         s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, pods=pods, pdbs=[pdb("geth", "mainnet", {"matchLabels": {"app": "geth"}}, 0)])
         self.assertEqual(logic.plan_step(s).kind, "advance")
-
-    def test_a_host_not_ready_now_is_deferred(self):
-        nodes = nodes_on(OLD, **{"small-1": dict(readiness="pending")})
-        s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, nodes=nodes)
-        a = logic.plan_step(s)
-        self.assertEqual((a.kind, a.host), ("defer", "p-small-1"))
 
     def test_the_server_is_classified_before_anything_else(self):
         s = snapshot(classes={})
@@ -573,6 +586,69 @@ class Step(unittest.TestCase):
     def test_a_recorded_move_that_did_not_push_is_pushed(self):
         s = snapshot(hosts={"p-small-1": moved()})
         self.assertEqual((logic.plan_step(s).kind, logic.plan_step(s).host), ("push", "p-small-1"))
+
+    def adopt_all(self, s):
+        """Records each host plan_step finds moved outside the promoter as
+        promote.py does; returns which were settled, and the next action."""
+        adopted = {}
+        while (a := logic.plan_step(s)).kind == "adopt":
+            settled = adopted[a.host] = a.data["settled"]
+            hs = moved(at=NOW, settled=NOW if settled else None, boot_id="boot-1", intent=False, branch=a.data["branch"], outside=True)
+            s.state["hosts"][a.host] = hs if settled else {**hs, "state": "deploy", "stateSince": NOW}
+        return adopted, a
+
+    def test_a_host_a_person_moved_to_the_target_counts_only_once_it_runs_it(self):
+        # Every branch pushed to the target by hand; large-1 hasn't taken it.
+        # The reports are from before the run, as the reporter writes every 10 minutes.
+        refs = {h: TARGET for h in PROD}
+        nodes = {**{h: node(PLAN["hosts"][h]["node"], reported=NOW - 300) for h in PROD}, "p-large-1": node("large-1", revision=OLD, reported=NOW - 300)}
+        s = snapshot(refs=refs, nodes=nodes)
+        adopted, a = self.adopt_all(s)
+        self.assertEqual(adopted, {h: h != "p-large-1" for h in PROD})
+        # The hosts already settled stay settled on the same reports.
+        self.assertEqual((a.kind, a.host, a.data.get("state")), ("wait", "p-large-1", "deploy"))
+        self.assertIn(f"runs {OLD[:12]}", a.reason)
+        # Once it reports the target, it settles, and only then does the environment converge.
+        s.now = NOW + 60
+        s.nodes["p-large-1"] = logic.NodeView("large-1", node("large-1", reported=s.now))
+        self.assertEqual((logic.plan_step(s).kind, logic.plan_step(s).host), ("settle", "p-large-1"))
+        s.state["hosts"]["p-large-1"]["settledAt"] = s.now
+        self.assertEqual(logic.plan_step(s).kind, "converge")
+
+    def test_a_report_from_before_the_move_counts_only_for_a_host_a_person_moved(self):
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+        nodes = {**nodes_on(OLD), "p-small-1": node("small-1", reported=NOW - 900)}
+        for hs, kind in ((moved(at=NOW - 600, boot_id="boot-1"), "wait"), (moved(at=NOW - 600, boot_id="boot-1", outside=True), "settle")):
+            a = logic.plan_step(snapshot(hosts={"p-small-1": hs}, refs=refs, nodes=nodes))
+            self.assertEqual((a.kind, a.host), (kind, "p-small-1"), hs)
+        self.assertEqual(a.reason, "back on its branch's commit")
+
+    def test_a_branch_a_person_pushed_past_the_target_is_watched_on_its_own_commit(self):
+        # The canary's branch is past the target, the rest behind it.
+        refs = {**{h: OLD for h in PROD}, "p-small-1": NEWER}
+        nodes = {**nodes_on(OLD), "p-small-1": node("small-1", revision=NEWER, reported=NOW - 300)}
+        s = snapshot(refs=refs, nodes=nodes, past={"p-small-1"}, classes={"p-server": "reboot", "p-large-1": "reboot"})
+        adopted, a = self.adopt_all(s)
+        self.assertEqual(adopted, {"p-small-1": True})
+        # It isn't moved back, and the next host waits out the first canary's
+        # soak, as a reboot (20 + 240 minutes), from when it was found.
+        self.assertEqual((a.kind, a.host), ("wait", "p-small-1"))
+        self.assertIn("soaking until", a.reason)
+        s.now = NOW + 261 * 60
+        self.assertEqual((logic.plan_step(s).kind, logic.plan_step(s).host), ("advance", "p-large-1"))
+
+    def test_a_recorded_move_whose_branch_a_person_moved_since_is_not_pushed_again(self):
+        # Pushed past the target, before or after the host settled: adopted on its branch's commit.
+        for hs in (moved(), moved(settled=NOW - 300)):
+            s = snapshot(hosts={"p-small-1": hs}, refs={**{h: OLD for h in PROD}, "p-small-1": NEWER}, past={"p-small-1"})
+            a = logic.plan_step(s)
+            self.assertEqual((a.kind, a.host, a.data["branch"]), ("adopt", "p-small-1", NEWER))
+        # Anywhere the target isn't a fast-forward of: a halt, not a push git refuses.
+        s = snapshot(hosts={"p-small-1": moved()}, refs={**{h: OLD for h in PROD}, "p-small-1": NEWER}, provenance={})
+        self.assertEqual(logic.plan_step(s).data, {"need": "provenance"})
+        s.provenance["p-small-1"] = f"{TARGET[:12]} isn't a fast-forward of {NEWER[:12]}"
+        a = logic.plan_step(s)
+        self.assertEqual((a.kind, a.host, a.data), ("halt", "p-small-1", {"state": "provenance"}))
 
     def test_an_unreachable_cluster_api_holds_the_host_in_flight_to_the_budget_of_its_last_state(self):
         refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
@@ -621,7 +697,9 @@ class Step(unittest.TestCase):
             pods=pods,
             pdbs=[pdb("g", "mainnet", {"matchLabels": {"app": "geth"}}, 0)],
         )
-        self.assertEqual(logic.plan_step(s).kind, "defer")
+        a = logic.plan_step(s)
+        self.assertEqual((a.kind, a.host), ("wait", "p-small-1"))
+        self.assertIn("mainnet/g allows 0", a.reason)
 
     def test_a_regression_waits_then_halts(self):
         s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, statefulsets=[sts("geth", ready=0)])

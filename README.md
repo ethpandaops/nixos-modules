@@ -306,13 +306,23 @@ log where it isn't a GitHub Actions run.
   the cluster is worse than when the roll started, and, with `alarms`, the
   host's own recent report lists none of the alarms of the kinds listed
   (below). The host tells the promoter about itself on its Node; nothing
-  outside the cluster is asked.
+  outside the cluster is asked. A canary one of these blocks waits for it;
+  any other host is deferred behind the rest of the roll.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot
   confirmed, and still none of those alarms; then a canary soaks for its
   change class. Every moved host stays watched until the environment
   converges.
+- **Hosts a person moved:** a host whose deploy branch is at the target, or
+  past it, that the roll didn't move there is adopted: watched from then on
+  as a host the promoter moved, on the commit its branch has, with the class
+  of the change from the commit the environment last converged on (a reboot
+  when there's none), and settled at once when it already runs that commit.
+  The environment converges only once every such host has settled, the
+  promoter never pushes a branch back, and a later environment's host whose
+  branch already has a commit doesn't count toward the class it's staged
+  with.
 - **What stops it:** among others, a rollback or trial revert, a host past its
   time budget in a state (deploy, kured's lock, drain, boot, readiness), a
   failed readiness check, a health check failing with the rollback breaker
@@ -338,7 +348,8 @@ log where it isn't a GitHub Actions run.
   `approveEvery`. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
-  roll.
+  roll; commits that only add or remove `rollout/hold` don't count, so a
+  revert made while the roll is paused still preempts it.
 
 ### The promoter as an updater task
 
@@ -453,8 +464,9 @@ what makes a move unsafe and a deploy can't fix, such as
 `[ "smart" "raid-degraded" "disk-full" ]`: drift, a failed unit or logs down
 are often what the next commit fixes, and the gate would hold that commit.
 Leave those to alerting. With any kind listed, a report that's missing,
-more than 15 minutes old or dated in the future blocks too. A canary with
-alarms waits; other hosts are deferred behind the rest of the roll.
+more than 15 minutes old or dated in the future blocks too. A canary waits,
+as it does for anything that blocks it; other hosts are deferred behind the
+rest of the roll.
 
 Turn it on in two steps: bump nixos-modules with `alarms` empty and let
 every environment converge, then list the kinds. Listed earlier, every host

@@ -440,7 +440,9 @@ def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str
     """'' unless every commit in start..end carries an Urgency: trailer backed
     by evidence; then 'security' or 'revert'. A revert counts only when every
     host's fingerprint at `end` equals its fingerprint at `restore`, the
-    commit the environment last converged on."""
+    commit the environment last converged on. A commit that changes only the
+    hold file, which pauses or resumes a roll and changes no host, counts for
+    neither."""
     if not start or not repo.ancestor(start, end):
         return ""
     commits = repo.commits(start, end)
@@ -448,6 +450,8 @@ def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str
         return ""
     kinds = set()
     for c in commits:
+        if repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", f"{c}^", c).split() == [plan["holdFile"]]:
+            continue
         urgency = [u.lower() for u in trailers(repo, c).get("urgency", [])]
         if urgency == ["security"] and security_only(repo, c, plan["vulnixWhitelist"]):
             kinds.add("security")
@@ -465,7 +469,7 @@ def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str
         except RuntimeError:
             return ""
         return "revert"
-    return "security"
+    return "security" if kinds else ""
 
 
 class Unreachable(RuntimeError):
@@ -814,6 +818,23 @@ class Promoter:
         snap.mixed[host] = logic.mixed(self.plan, snap.classes[host], old, new)
         return None
 
+    def change_class(self, host: str, start: str | None, end: str) -> str:
+        """The class of a host's change from one commit to another, best
+        effort: an unknown start, or one the host doesn't evaluate at, counts
+        as a reboot (logic.classify), and an end it doesn't evaluate at as the
+        most disruptive class (its own environment halts on it)."""
+        if not start:
+            return logic.classify(self.plan, None, {})
+        try:
+            new = self.fingerprint(end, host)
+        except RuntimeError:
+            return logic.class_names(self.plan)[-1]
+        try:
+            old = self.fingerprint(start, host)
+        except RuntimeError:
+            old = None
+        return logic.classify(self.plan, old, new)
+
     def fingerprint(self, rev: str, host: str) -> dict:
         """One host's fingerprint at a commit, evaluated with the rest of the
         environment's hosts, --eval-batch at a time; alone if that fails, to
@@ -851,22 +872,10 @@ class Promoter:
             return
         classes = []
         for h in (h for h, info in self.plan["hosts"].items() if info["env"] in later):
+            # A later host whose branch already has the target never moves to it.
             ref = self.repo.ref(self.plan["hosts"][h]["deployBranch"])
-            if not ref:
-                continue
-            # Best effort: a later host the target doesn't evaluate for counts
-            # as the most disruptive class (its own environment halts on it),
-            # and one whose start doesn't evaluate as a reboot.
-            try:
-                new = self.fingerprint(target, h)
-            except RuntimeError:
-                classes.append(logic.class_names(self.plan)[-1])
-                continue
-            try:
-                old = self.fingerprint(ref, h)
-            except RuntimeError:
-                old = None
-            classes.append(logic.classify(self.plan, old, new))
+            if ref and not self.repo.ancestor(target, ref):
+                classes.append(self.change_class(h, ref, target))
         theirs = logic.worst(self.plan, classes)
         entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, theirs]), "urgent": snap.urgent}
         if logic.rank(self.plan, theirs) > logic.rank(self.plan, mine):
@@ -896,11 +905,13 @@ class Promoter:
     def roll_fields(self, target: str, cls: str) -> list[tuple[str, str]]:
         """The converged roll's commit, hosts and duration."""
         mine = [hs for hs in self.state["hosts"].values() if hs.get("target") == target]
-        moved = sum(1 for hs in mine if not hs.get("skipped"))
+        moved = sum(1 for hs in mine if not hs.get("skipped") and not hs.get("outside"))
+        unchanged = sum(1 for hs in mine if hs.get("skipped"))
+        outside = len(mine) - moved - unchanged
         took = self.now - self.state["startedAt"] if self.state.get("startedAt") else None
         return [
             ("Target", self.commit(target)),
-            ("Hosts", f"{moved} moved, {len(mine) - moved} unchanged"),
+            ("Hosts", f"{moved} moved, {unchanged} unchanged" + (f", {outside} moved outside the promoter" if outside else "")),
             ("Class", cls),
             ("Took", duration(took) if took is not None else ""),
         ]
@@ -1013,6 +1024,7 @@ class Promoter:
             refs=refs,
             nodes=self.nodes,
             cluster=self.cluster,
+            past={h for h, ref in refs.items() if ref and ref != target and self.repo.ancestor(target, ref)},
             held=self.repo.file(self.repo.ref(self.source), self.plan["holdFile"]) is not None,
             testing=self.repo.branches(logic.TESTING_BRANCHES),
             urgent=bool(start and start != target and urgent_range(self.repo, self.plan, self.fps, self.env, start, target, start)),
@@ -1085,10 +1097,35 @@ class Promoter:
                 if first and "alarms:" in action.reason:
                     self.say(f"{action.host} deferred", "warning", sentence(action.reason), [("Host", action.host), ("Target", self.commit(target))])
                 continue
+            if action.kind == "adopt":
+                # Moved outside the promoter: watched from now as a host it
+                # moved, on its branch's commit, with the class of the change
+                # from what the environment last converged on.
+                view = self.nodes.get(action.host)
+                trusted = bool(view and view.trusted)
+                branch = action.data["branch"]
+                hs.clear()
+                hs.update(
+                    {
+                        "target": target,
+                        "branch": branch,
+                        "outside": True,
+                        "class": self.change_class(action.host, self.state.get("convergedTarget"), branch),
+                        "advancedAt": self.now,
+                        "counts": view.counts if trusted else None,
+                        "bootId": view.boot_id if view else None,
+                        "workloads": action.data["workloads"],
+                    }
+                )
+                hs.update({"settledAt": self.now} if action.data["settled"] else {"state": "deploy", "stateSince": self.now})
+                past = f", past the target {target[:12]}" if branch != target else ""
+                done = "already settled" if action.data["settled"] else "watched until it settles"
+                self.log(f"{action.host} was moved outside the promoter to {branch[:12]}{past} ({hs['class']}): {done}")
+                continue
             if action.kind == "settle":
                 hs["settledAt"] = self.now
                 hs.pop("state", None)
-                self.log(f"{action.host} settled on {target[:12]}, {duration(self.now - hs['advancedAt'])} after it moved")
+                self.log(f"{action.host} settled on {hs.get('branch', target)[:12]}, {duration(self.now - hs['advancedAt'])} after it moved")
                 continue
             if action.kind == "converge":
                 self.converge(target, snap)
