@@ -1304,8 +1304,9 @@ in
           jq
           openssh
           procps
-          # cve-scan reads TOML with it.
+          # cve-scan reads TOML with it, and fleet doctor is written in it.
           python3
+          ruff
           sops
           ssh-to-age
           util-linux
@@ -1314,6 +1315,8 @@ in
       }
       ''
         cd ${self}
+        ruff check --no-cache --line-length 160 --select E4,E7,E9,F fleet/doctor.py
+        ruff format --no-cache --check --line-length 160 fleet/doctor.py
         bash tests/fleet/run.sh
         touch $out
       '';

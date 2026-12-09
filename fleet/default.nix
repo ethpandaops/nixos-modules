@@ -1,6 +1,6 @@
 # The `fleet` command for repositories built with lib.mkFleet: each
 # subcommand is fleet-<name>, which is lib.sh, gate.sh and <name>.sh in that
-# order, with what it runs pinned here. They use the caller's nix and git,
+# order, or doctor.py for `fleet doctor`, with what it runs pinned here. They use the caller's nix and git,
 # so the checkout's credentials and Nix settings apply.
 { pkgs, lib }:
 let
@@ -97,16 +97,23 @@ let
       pkgs.gnupg # gpg, for git verify-commit against a host's GPG keys
       pkgs.openssh # ssh-keygen, for git verify-commit
     ];
-    doctor = command "doctor" (
-      with pkgs;
-      [
-        curl
-        gh
-        gnupg
-        openssh
-        sops
-      ]
-    );
+    # Python, with its own copy of gate.sh's runner.
+    doctor = pkgs.writeShellApplication {
+      name = "fleet-doctor";
+      runtimeInputs =
+        common
+        ++ (with pkgs; [
+          curl
+          gh
+          gnupg
+          openssh
+          python3
+          sops
+        ]);
+      text = ''
+        exec python3 ${./doctor.py} "$@"
+      '';
+    };
     record = command "record" [ ];
     eval-hosts = command "eval-hosts" [ ];
     placeholders = command "placeholders" [ ];

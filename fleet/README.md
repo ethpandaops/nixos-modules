@@ -245,7 +245,9 @@ passing case and each failing input.
 ## The commands
 
 `nix run .#fleet -- help` in a fleet, or `fleet` in its dev shell. Each is
-`lib.sh`, `gate.sh` and its own script, with the tools it runs pinned.
+`lib.sh`, `gate.sh` and its own script, with the tools it runs pinned;
+`fleet doctor` is `doctor.py`, Python's standard library and its own copy
+of the gate runner.
 Exit statuses of those that change something: 0 done, 1 failed part way
 (the output says where), 2 refused before changing anything, 3 waiting on
 something else, 4 needs a person's go.
