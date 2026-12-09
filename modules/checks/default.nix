@@ -3,13 +3,14 @@
 #
 # - health checks decide deploys and boots: the deploy health check retries
 #   them for their timeout and rolls back if one still fails, and
-#   nixhost-boot-check decides a trial boot by them. The deploy module
-#   defines the built-in ones from ethpandaops.deploy.healthCheck (sshd,
-#   default-route, firewall, dns, git-remote, extra); a fleet adds its own,
-#   and may disable or override those. An outside check depends on things
-#   outside the box: when only outside checks fail, the deployed system
-#   gets a second try before a rollback is kept, and on a trial boot they
-#   keep being retried until near the trial's deadline.
+#   nixhost-boot-check runs them after every boot and decides a trial boot
+#   by them. The deploy module defines the built-in ones from
+#   ethpandaops.deploy.healthCheck (sshd, default-route, firewall, dns,
+#   git-remote, extra); a fleet adds its own, and may disable or override
+#   those. An outside check depends on things outside the box: when only
+#   outside checks fail, the deployed system gets a second try before a
+#   rollback is kept, and on a trial boot they keep being retried until
+#   near the trial's deadline.
 # - readiness checks say whether the box is doing its job again after a
 #   deploy or a boot, such as its pods being Ready, for a rollout to wait
 #   for, and halt it when they fail. They never roll anything back. The

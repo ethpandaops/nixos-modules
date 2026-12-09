@@ -1,5 +1,7 @@
 # The post-deploy health check, with its real sshd, route, firewall, DNS and
-# git checks: a healthy deployment becomes the last good system; a deployment
+# git checks: without trials the boot check runs after the boot, and a
+# failing one tells the admins; a healthy deployment becomes the last good
+# system; a deployment
 # that breaks SSH is rolled back to it, which opens the rollback breaker; while
 # it's open a failing deploy stays, until `nixhost-breaker reset`; a deploy
 # across a rollback guard change isn't rolled back, and a passing deploy
@@ -137,6 +139,19 @@
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_unit("sshd.service")
       machine.wait_for_unit("notify-sink.service")
+
+      with subtest("without trials, the boot check runs after the boot; failing, it tells the admins and records no last good system"):
+          # The git remote doesn't exist until after this subtest.
+          machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-boot-check | grep -qx failed", timeout=120)
+          assert machine.succeed("systemctl show -p Result --value nixhost-boot-check").strip() == "exit-code"
+          machine.wait_until_succeeds("grep -q 'Health check failing after boot' /var/lib/notify-sink.log")
+          [embed] = embeds("Health check failing after boot")
+          booted = machine.succeed("readlink -f /run/booted-system").strip().split("/")[-1]
+          assert embed["description"].startswith(f"nixhost-boot-check fails (git-remote) on {booted}. "), embed
+          assert {"name": "Severity", "value": "warning", "inline": True} in embed["fields"], embed
+          machine.succeed("grep -qx 'nixhost_healthcheck_ok 0' /var/lib/node-exporter/nixhost_healthcheck.prom")
+          machine.fail("test -e /var/lib/nixhost-deploy/last-good")
+
       # Every minute nixhost-checks rewrites the status file; only the deploy runs here do.
       machine.succeed("systemctl stop nixhost-checks.timer nixhost-checks.service")
       machine.succeed(
