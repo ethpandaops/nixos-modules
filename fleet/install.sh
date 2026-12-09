@@ -8,10 +8,9 @@
 #                     host answers with its own key, comin runs and its
 #                     health checks pass
 #   --facter          only nixos-facter's hardware report, into the host's
-#                     facter.json, by kexec'ing the target into
-#                     nixos-anywhere's installer (it stays there, in RAM).
-#                     Commit the report; the install then goes on from the
-#                     installer
+#                     facter.json, by kexec'ing the target into the
+#                     installer (it stays there, in RAM). Commit the report;
+#                     the install then goes on from the installer
 #   --reinstall       install over a host that's installed already (its data
 #                     goes unless --keep-disks)
 #   --keep-disks      disko mounts the disks as they are instead of wiping them
@@ -24,6 +23,12 @@
 # target answers. Each check that can't read what it
 # checks fails. Exit statuses as lib.sh's: 4 is waiting for the go, which a
 # person gives with FLEET_CONFIRM.
+#
+# The installer, which nixos-anywhere hands the host's private key, is
+# nixos-images' kexec installer from a pinned commit, built here and
+# uploaded: nixos-anywhere's default is the newest release, which the target
+# downloads unchecked. The gate refuses a target already in another
+# installer.
 set -uo pipefail
 fleet_root
 
@@ -74,6 +79,7 @@ dir=$(host_dir "$host")
 repo=$(jq -er .repository "$FLEET_FLEET")
 files=install-files/$cfg
 key=$files/etc/ssh/ssh_host_ed25519_key
+installer_flake='github:nix-community/nixos-images/ed9810b6974495c29fe70647f48d967f61466dd7?narHash=sha256-WSmefUX5G0reNyshUfVGeeL0JEcfzz7ZH9dGRHiSBuk='
 lock_take "install-$cfg"
 trap lock_release EXIT
 
@@ -315,6 +321,54 @@ target_answers() {
   echo "$out"
 }
 
+# installer_tarball: builds the installer and prints its tarball.
+installer_tarball() {
+  local system out name
+  system=$(jq -er .system "$FLEET_FLEET") || return 2
+  out=$(nix build --no-link --print-out-paths "$installer_flake#packages.$system.kexec-installer-nixos-stable-noninteractive" 2>&1) || {
+    tail -n 5 <<<"$out"
+    return 2
+  }
+  name=${out##*$'\n'}/nixos-kexec-installer-noninteractive-$system.tar.gz
+  [ -f "$name" ] || {
+    echo "the build has no $name"
+    return 2
+  }
+  echo "$name"
+}
+
+installer() {
+  local tarball run want running
+  tarball=$(installer_tarball) || {
+    echo "$tarball"
+    return 2
+  }
+  run=$(tar -xzOf "$tarball" kexec/run) || {
+    echo "couldn't read kexec/run in $tarball"
+    return 2
+  }
+  want=$(grep -o -m1 '/nix/store/[^/ ]*-nixos-system-[^/ ]*' <<<"$run") || {
+    echo "$tarball's kexec/run names no NixOS system"
+    return 2
+  }
+  echo "$tarball boots $want"
+  # shellcheck disable=SC2016 # expands on the target
+  running=$(FLEET_SSH_TIMEOUT=60 ssh_to -o StrictHostKeyChecking=accept-new "$target" \
+    '. /etc/os-release; [ "${VARIANT_ID:-}" != installer ] || readlink /run/current-system || echo unknown') || {
+    echo "$target doesn't answer over SSH"
+    return 2
+  }
+  if [ -z "$running" ]; then
+    echo "$target isn't in an installer: nixos-anywhere boots it into this one"
+  elif [ "$running" = "$want" ]; then
+    echo "$target runs this installer already"
+  else
+    echo "$target runs another installer, $running: nixos-anywhere would use it, and hand it the host's private key"
+    echo "fix: reboot $target into its own system, then run this again"
+    return 1
+  fi
+}
+
 deploy_branch() {
   local branch
   branch=$(field "$host" .deployBranch) || return 2
@@ -335,6 +389,7 @@ check checkout "the checkout is master's tip, clean" at_master
 check host "$cfg may be installed" not_installed
 check evaluates "$cfg's system evaluates" evaluates
 check target "$target answers over SSH" target_answers
+check installer "the installer is built from its pinned commit, and the target runs no other" installer
 if [ "$facter" = 0 ]; then
   check placeholders "no REPLACE marker is left in what configures $cfg" no_placeholders
   check facter "the hardware report the configuration reads is committed" facter_report
@@ -359,11 +414,12 @@ gate_end || {
 sha=$(git rev-parse HEAD)
 # shellcheck disable=SC2016 # expands on the target
 os=$(FLEET_SSH_TIMEOUT=60 ssh_to "$target" '. /etc/os-release; echo "$PRETTY_NAME ${VARIANT_ID:-}"' 2>/dev/null || echo unknown)
-args=(--flake ".#$cfg" --target-host "$target")
+kexec=$(installer_tarball) || die "the installer didn't build: $kexec"
+args=(--flake ".#$cfg" --target-host "$target" --kexec "$kexec")
 
 if [ "$facter" = 1 ]; then
   confirm "$(confirm_token facter "$cfg" "$target")" \
-    "Kexec $target ($os) into nixos-anywhere's installer, in RAM, and write its hardware report to $dir/facter.json. Its disks aren't touched; it stays in the installer until the install or a reset."
+    "Kexec $target ($os) into the installer, in RAM, and write its hardware report to $dir/facter.json. Its disks aren't touched; it stays in the installer until the install or a reset."
   say "nixos-anywhere: kexec and the hardware report"
   nixos-anywhere "${args[@]}" --phases kexec --generate-hardware-config nixos-facter "$dir/facter.json" || exit 1
   record_outcome "hardware report written to $dir/facter.json; the target is in the installer"
