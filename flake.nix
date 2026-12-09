@@ -126,9 +126,17 @@
       lib.mkFleet = import ./lib/fleet { nixos-modules = self; };
 
       # The scripts behind the reusable workflows, for host repos' CI (ci/),
-      # and `fleet`, the command for fleet repositories (fleet/).
-      packages.${system} = import ./ci { inherit pkgs lib; } // {
-        fleet = (import ./fleet { inherit pkgs lib; }).fleet;
+      # and `fleet`, the command for fleet repositories (fleet/), which
+      # also builds for an Apple Silicon Mac.
+      packages = {
+        ${system} = import ./ci { inherit pkgs lib; } // {
+          fleet = (import ./fleet { inherit pkgs lib; }).fleet;
+        };
+        aarch64-darwin.fleet =
+          (import ./fleet {
+            pkgs = nixpkgs.legacyPackages.aarch64-darwin;
+            inherit lib;
+          }).fleet;
       };
 
       formatter.${system} = pkgs.nixfmt-tree;
