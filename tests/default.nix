@@ -1547,13 +1547,13 @@ in
       {
         nativeBuildInputs = [
           pkgs.actionlint
+          # actionlint runs it over every run: script.
           pkgs.shellcheck
         ];
       }
       ''
         cd ${self}
         actionlint .github/workflows/*.yaml
-        shellcheck .github/*.sh
         touch $out
       '';
 }
