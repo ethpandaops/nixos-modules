@@ -81,12 +81,12 @@ A host repo's workflows call the reusable ones here, pinned by commit:
 | `host-check.yaml` | the repo configures exactly the listed hosts, then `nix flake check` |
 | `host-deploy.yaml` | builds a host at a commit whose check passed and fast-forwards the branch comin pulls |
 | `host-update-nixpkgs.yaml` | moves nixpkgs to the newest channel release at least a day old |
-| `host-refresh-keys.yaml` | refreshes `keys/<login>.keys` from GitHub for the people already listed, with a webhook notice |
+| `host-refresh-keys.yaml` | refreshes `keys/<login>.keys` from GitHub for the people already listed: a key gone from GitHub goes at once, a new one waits in a pull request for a person; with a webhook notice |
 | `host-bump-modules.yaml` | moves `nixos-modules` to the newest master commit whose check passed and that is old enough |
 | `host-promote.yaml` | one run of a fleet's staged rollout for one environment (below) |
 | `host-cve-scan.yaml` | scans the hosts' systems with vulnix; takes a channel release at once when it fixes a critical CVE, and proposes whitelisting the critical CVEs that have evidence they don't apply, for a person to check |
 | `host-kernel-series.yaml` | proposes moving the pinned kernel series once a newer one is at x.y.4 and has been in the channel 3 weeks; with `auto-merge`, lands it once its check passed |
-| `host-nixos-release.yaml` | proposes moving to the next NixOS release a month after it's out, for a person to land after reading the release notes |
+| `host-nixos-release.yaml` | proposes moving to the next NixOS release two weeks after it's out, for a person to land after reading the release notes before the old one's support ends |
 | `host-fleet-plan.yaml` | for a `lib.mkFleet` fleet: what each job acts on, from `fleet.nix`, and which hosts check on master deploys; every job that doesn't act says why |
 | `host-fleet-deploy-plan.yaml` | for a `lib.mkFleet` fleet: the hosts of one environment a dispatched deploy may move, only at a commit whose check passed and that the environment before already runs |
 
@@ -127,10 +127,13 @@ whose nodes deploy only commits signed by an allowed key: neither the bot's
 commit nor GitHub's merge button carries one, so a person lands it as their
 own signed commit (the pull request says how). host-deploy only
 fast-forwards a branch to a commit that's already there, so it works either
-way. The jobs that only propose (cve-scan's whitelist, kernel-series,
-nixos-release) push the change to a branch, start its check and open a
-pull request in either mode; with `pr` it says how to land it signed, and
-kernel-series' `auto-merge` needs `push`. Where the repo's Actions settings
+way. With `push`, refresh-keys pushes only the keys gone from GitHub: a key
+new on GitHub logs in as its person once it lands, so it waits for a person
+in a proposal, as below (with `pr`, one pull request holds both). The jobs
+that only propose (cve-scan's whitelist, kernel-series, nixos-release, and
+refresh-keys' new keys) push the change to a branch, start its check and
+open a pull request in either mode; with `pr` it says how to land it signed,
+and kernel-series' `auto-merge` needs `push`. Where the repo's Actions settings
 don't "Allow GitHub Actions to create and approve pull requests", these
 jobs, and `mode: pr`, open an issue instead, with the branch, its check and
 how to land it. Callers grant `issues: write` for that.

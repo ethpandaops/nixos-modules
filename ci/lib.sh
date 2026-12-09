@@ -19,6 +19,14 @@
 # Inputs a run can be replayed at, in either place: UPDATER_NOW (epoch
 # seconds) is the clock (utc), and UPDATER_PIN_NIXPKGS and
 # UPDATER_PIN_MODULES the upstream revision a job would pick (pinned).
+#
+# A command that fails inside $( ) stops the substitution, as it would stop
+# the script: without this, bash runs the rest of it, and a lookup that
+# failed reads as one that found nothing. It doesn't reach a substitution
+# in an if, && or || (errexit is off there), so a function that may run in
+# one, such as land or propose under refresh-keys' if, checks each step
+# itself.
+shopt -s inherit_errexit
 
 # gh: gh, and under the updater gh with a read token for the task's
 # repository (contents, metadata and actions; any token reads public
@@ -144,7 +152,7 @@ placeholders() {
 build_hosts() {
   local host
   for host in "$@"; do
-    nix build -L --no-link ".#nixosConfigurations.$host.config.system.build.toplevel"
+    nix build -L --no-link ".#nixosConfigurations.$host.config.system.build.toplevel" || return 1
   done
 }
 
@@ -171,7 +179,7 @@ land() {
       updater_push "refs/heads/$branch" "$old" "$new"
       return
     fi
-    git push origin "HEAD:refs/heads/$branch"
+    git push origin "HEAD:refs/heads/$branch" || return 1
     gh workflow run check.yaml --ref "$branch"
     ;;
   pr)
@@ -212,10 +220,10 @@ propose() {
     updater_propose "$mode" "$branch" "$message" "$pr_branch"
     return
   fi
-  git push --force origin "HEAD:refs/heads/$pr_branch"
-  gh workflow run check.yaml --ref "$pr_branch"
+  git push --force origin "HEAD:refs/heads/$pr_branch" || return 1
+  gh workflow run check.yaml --ref "$pr_branch" || return 1
   title=$(head -n1 "$message")
-  open=$(proposal "$pr_branch" "$branch")
+  open=$(proposal "$pr_branch" "$branch") || return 1
   body=$(mktemp)
   if [[ $open != issue* ]]; then
     proposal_body "$mode" "$branch" "$message" "$pr_branch" pr >"$body"
@@ -290,7 +298,9 @@ proposal_marker() {
 
 # proposal <pr branch> <branch>: the open pull request from the pr branch into
 # the branch ("pull request #12"), or else the open issue that proposes it
-# ("issue #12"), or nothing.
+# ("issue #12"), or nothing. It fails when GitHub (or the pusher) doesn't
+# answer: an unknown proposal isn't a missing one, which a caller would open
+# again or leave open.
 #
 # Under the updater, the pr branch is named by what it proposes, and the
 # pusher says whether a pull request or issue for it is open (the task has
@@ -312,13 +322,19 @@ proposal() {
     esac
     return
   fi
-  number=$(gh pr list --head "$1" --base "$2" --state open --json number --jq '.[0].number // empty')
+  if ! number=$(gh pr list --head "$1" --base "$2" --state open --json number --jq '.[0].number // empty'); then
+    echo "::error::couldn't read $GH_REPO's open pull requests from $1, so whether one proposes it is unknown" >&2
+    return 1
+  fi
   if [ -n "$number" ]; then
     echo "pull request #$number"
     return
   fi
-  number=$(gh api "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-    --jq "[.[] | select(.pull_request == null and (.body // \"\" | contains(\"$(proposal_marker "$1" "$2")\")))][0].number // empty")
+  if ! number=$(gh api "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+    --jq "[.[] | select(.pull_request == null and (.body // \"\" | contains(\"$(proposal_marker "$1" "$2")\")))][0].number // empty"); then
+    echo "::error::couldn't read $GH_REPO's open issues, so whether one proposes $1 is unknown" >&2
+    return 1
+  fi
   [ -z "$number" ] || echo "issue #$number"
 }
 
@@ -332,7 +348,7 @@ close_proposal() {
     updater_retire "$1" "$2" "$3"
     return
   fi
-  open=$(proposal "$1" "$2")
+  open=$(proposal "$1" "$2") || return 1
   case "$open" in
   "pull request #"*) gh pr close "${open##*#}" --comment "$3" ;;
   "issue #"*) gh issue close "${open##*#}" --comment "$3" ;;

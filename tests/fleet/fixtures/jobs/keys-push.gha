@@ -1,6 +1,14 @@
 git grep -n -e \#\ REPLACE -- \*.nix .sops.yaml
 gh api user/1001 --jq .login
 git add keys
-git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp>/message
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp>/remove-message
 git push origin HEAD:refs/heads/master
 gh workflow run check.yaml --ref master
+git fetch -q origin refs/heads/refresh-keys
+git add keys
+git -c user.name=github-actions\[bot\] -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -q -F <tmp>/message
+git push --force origin HEAD:refs/heads/refresh-keys
+gh workflow run check.yaml --ref refresh-keys
+gh pr list --head refresh-keys --base master --state open --json number --jq .\[0\].number\ //\ empty
+gh api repos/example/fleet-a/issues\?state=open\&creator=github-actions%5Bbot%5D\&per_page=100 --jq \[.\[\]\ \|\ select\(.pull_request\ ==\ null\ and\ \(.body\ //\ \"\"\ \|\ contains\(\"\<\!--\ proposal:\ refresh-keys\ -\>\ master\ --\>\"\)\)\)\]\[0\].number\ //\ empty
+gh pr create --base master --head refresh-keys --title keys:\ add\ the\ keys\ new\ on\ GitHub --body-file <tmp>

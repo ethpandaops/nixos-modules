@@ -72,7 +72,9 @@ done
 exec "$REAL_DATE" "${args[@]}"
 EOF
 
-# gh answers from $STUB/api/<path, / as _>.json through --jq, as gh does.
+# gh answers from $STUB/api/<path, / as _>.json through --jq, as gh does,
+# and pr list from $STUB/pr-list.json; with <that file>.fail there, GitHub
+# fails to answer, as it does in an outage.
 stub_file gh <<'EOF'
 { printf gh; printf ' %q' "$@"; echo; } >>"${JOB_LOG:-/dev/null}"
 [ "${GH_TOKEN:-}" = "${WANT_TOKEN:-}" ] || echo "gh $1 $2 ran without the token it should have" >>"$JOB_PROBLEMS"
@@ -85,6 +87,7 @@ arg() { # <option>: its value among the arguments
 args=("$@")
 filter=$(arg --jq)
 answer() {
+  [ ! -e "$1.fail" ] || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
   [ -e "$1" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
   if [ -n "$filter" ]; then jq -r "$filter" "$1"; else cat "$1"; fi
 }
@@ -654,33 +657,66 @@ done
 
 # ---------------------------------------------------------------- refresh-keys
 
+# keys_at <origin> <ref>: alice's pinned keys at the ref by their comments
+# (alice-old, alice-new), or "missing" when the ref has no keys/alice.keys.
+keys_at() {
+  git -C "$1" cat-file -e "$2:keys/alice.keys" 2>/dev/null || {
+    echo missing
+    return
+  }
+  git -C "$1" show "$2:keys/alice.keys" | awk '{print $3}' | paste -sd ' ' -
+}
+# origin_of <case> <mode>: the origin the mode's run writes to.
+origin_of() { if [ "$2" = gha ]; then echo "$WORK/$1/gha-origin.git"; else echo "$WORK/$1/origin.git"; fi; }
+# proposal_of <case> <mode>: the branch that proposes refresh-keys' additions.
+proposal_of() {
+  if [ "$2" = gha ]; then
+    echo refs/heads/refresh-keys
+  else
+    git -C "$WORK/$1/origin.git" for-each-ref --format='%(refname)' 'refs/heads/update/refresh-keys-*'
+  fi
+}
+pin_both() { cat "$STUB/alice-old.pub" "$STUB/alice-new.pub" >keys/alice.keys; }
+
+# The pin has alice-old and GitHub alice-new: one key gone, one new.
 seed keys-push && checkouts keys-push
 if has gha; then
-  case_ "refresh-keys in GitHub Actions: pushes, dispatches check and posts the notice, as before"
+  case_ "refresh-keys in GitHub Actions: the key gone from GitHub is pushed and check started, and the new one proposed"
   run keys-push gha 0 WEBHOOK="$WEBHOOK" refresh-keys --host a
   check_gha keys-push
-  grep -q 'SSH keys changed' "$STUB/notices" || fail_case "no notice"
+  [ "$(keys_at "$WORK/keys-push/gha-origin.git" master)" = "" ] || fail_case "master's keys/alice.keys isn't empty: $(keys_at "$WORK/keys-push/gha-origin.git" master)"
+  [ "$(keys_at "$WORK/keys-push/gha-origin.git" refresh-keys)" = alice-new ] || fail_case "refresh-keys doesn't add alice-new alone"
+  git -C "$WORK/keys-push/gha-origin.git" merge-base --is-ancestor master refresh-keys || fail_case "refresh-keys isn't on top of master"
+  grep -q 'New SSH keys to check' "$STUB/notices" || fail_case "no notice of a key to check"
 fi
 if has updater; then
-  case_ "refresh-keys under the updater: the pusher moves master, and one read token serves every lookup"
+  case_ "refresh-keys under the updater: the pusher moves master to the removal alone, the addition is a proposal, and one read token serves every lookup"
   start=$(tip keys-push refs/heads/master)
   run keys-push updater 0 WEBHOOK="$WEBHOOK" refresh-keys --host a
-  expect_line keys-push updater "updater-push $(q --task daily --ref refs/heads/master --old "$start" --new "$(git -C "$WORK/keys-push/updater" rev-parse HEAD)")"
+  removal=$(git -C "$WORK/keys-push/updater" rev-parse HEAD~1) addition=$(git -C "$WORK/keys-push/updater" rev-parse HEAD)
+  head=$(proposal_of keys-push updater)
+  expect_line keys-push updater "updater-push $(q --task daily --ref refs/heads/master --old "$start" --new "$removal")"
+  expect_line keys-push updater "updater-push $(q --task daily --ref "$head" --old "$ZERO" --new "$addition")"
+  expect_part keys-push updater "updater-propose $(q --task daily --head "$head" --base master --title 'keys: add the keys new on GitHub')"
+  [ "$(keys_at "$WORK/keys-push/origin.git" master)" = "" ] || fail_case "master's keys/alice.keys isn't empty"
+  [ "$(keys_at "$WORK/keys-push/origin.git" "$head")" = alice-new ] || fail_case "the proposal doesn't add alice-new alone"
   expect_line keys-push updater "gh $(q api user/1001 --jq .login)"
   [ "$(wc -l <"$STUB/read-tokens")" = 1 ] || fail_case "asked the pusher for $(wc -l <"$STUB/read-tokens") read tokens, want 1"
-  grep -q 'deploy once check passes' "$STUB/notices" || fail_case "the notice isn't the one for a push"
+  grep -q 'so removed; it deploys once check passes' "$STUB/notices" || fail_case "the notice doesn't say the removal deploys"
+  grep -q 'so proposed; they deploy once a person who checked them lands it' "$STUB/notices" || fail_case "the notice doesn't say the addition waits"
 
   case_ "refresh-keys under the updater, as a dry run: its notice says nothing was pushed"
   seed keys-dry && checkouts keys-dry
   run keys-dry updater 0 WEBHOOK="$WEBHOOK" UPDATER_APPLY=0 refresh-keys --host a
   grep -q 'a dry run, so nothing was pushed' "$STUB/notices" || fail_case "the notice doesn't say it was a dry run: $(cat "$STUB/notices")"
+  [ "$(tip keys-dry refs/heads/master)" = "$(git -C "$WORK/keys-dry/src" rev-parse master)" ] || fail_case "a dry run moved master"
 
   case_ "refresh-keys under the updater, its webhook a credential: the notice posts to WEBHOOK_FILE's URL, in no command's arguments or environment"
   seed keys-file && checkouts keys-file
   printf '%s\n' "$WEBHOOK" >"$STUB/webhook"
   run keys-file updater 0 WEBHOOK= WEBHOOK_FILE="$STUB/webhook" refresh-keys --host a
   grep -qF "url = \"$WEBHOOK\"" "$STUB/notice-urls" || fail_case "the notice didn't go to the file's URL: $(cat "$STUB/notice-urls" 2>/dev/null)"
-  grep -q 'SSH keys changed' "$STUB/notices" || fail_case "no notice"
+  grep -q 'New SSH keys to check' "$STUB/notices" || fail_case "no notice"
   ! grep -qF "$WEBHOOK" "$WORK/keys-file/updater.log" "$STUB/notices" || fail_case "the webhook is in a command's arguments"
 
   case_ "refresh-keys under the updater, a WEBHOOK_FILE that can't be read: fails before it changes anything"
@@ -689,14 +725,109 @@ if has updater; then
   expect_out "WEBHOOK_FILE names $STUB/no-such-webhook, which can't be read"
   expect_none keys-nofile updater '^(gh|updater-push|nix) '
 
-  case_ "refresh-keys --mode pr under the updater, as a dry run, its proposal's branch there already: its notice says nothing was pushed"
+  case_ "refresh-keys --mode pr under the updater: the removal and the addition in one proposal, and master as it was"
   seed keys-pr-dry && checkouts keys-pr-dry
   run keys-pr-dry updater 0 WEBHOOK="$WEBHOOK" refresh-keys --host a --mode pr
+  expect_none keys-pr-dry updater '^updater-push (.* )?--ref refs/heads/master'
+  [ "$(keys_at "$WORK/keys-pr-dry/origin.git" "$(proposal_of keys-pr-dry updater)")" = alice-new ] || fail_case "the proposal isn't GitHub's keys"
+
+  case_ "refresh-keys --mode pr under the updater, as a dry run, its proposal's branch there already and its pull request closed: its notice says nothing was pushed"
   git -C "$WORK/keys-pr-dry/updater" checkout -q -f --detach refs/remotes/origin/master
+  touch "$STUB/proposal-closed"
   run keys-pr-dry updater 0 WEBHOOK="$WEBHOOK" UPDATER_APPLY=0 refresh-keys --host a --mode pr
+  rm "$STUB/proposal-closed"
   expect_out "update/refresh-keys-[0-9a-f]+ is there already"
   expect_none keys-pr-dry updater '^updater-push'
   grep -q 'a dry run, so nothing was pushed' "$STUB/notices" || fail_case "the notice doesn't say it was a dry run: $(cat "$STUB/notices")"
+fi
+
+# A key gone from GitHub and none new: the removal lands, nothing is
+# proposed, and what proposed an addition before is closed.
+seed keys-removed pin_both && checkouts keys-removed
+with_branch keys-removed update/refresh-keys-abcdef012345 && git -C "$WORK/keys-removed/updater" fetch -q "$WORK/keys-removed/origin.git" '+refs/heads/*:refs/remotes/origin/*'
+echo '[{"number": 7}]' >"$STUB/pr-list.json"
+for mode in $MODES; do
+  case_ "refresh-keys in $mode, a key gone from GitHub and none new: lands the removal, and closes the proposal of an addition"
+  start=$(tip keys-removed refs/heads/master "${mode/updater/}")
+  run keys-removed "$mode" 0 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  [ "$(keys_at "$(origin_of keys-removed "$mode")" master)" = alice-new ] || fail_case "master doesn't keep alice-new alone"
+  [ "$(git -C "$(origin_of keys-removed "$mode")" rev-parse master~1)" = "$start" ] || fail_case "master didn't move by one commit"
+  expect_none keys-removed "$mode" '^(gh pr create|gh pr edit|gh issue (create|edit))|^updater-propose (.* )?--title'
+  if [ "$mode" = gha ]; then
+    expect_line keys-removed gha "gh $(q pr close 7 --comment 'GitHub has no key left to add.')"
+  else
+    expect_line keys-removed updater "updater-propose $(q --task daily --close --head refs/heads/update/refresh-keys-abcdef012345 --base master --comment 'GitHub has no key left to add.')"
+  fi
+  grep -q 'SSH keys changed' "$STUB/notices" || fail_case "no notice"
+done
+
+# The same, with GitHub not answering for alice's account: nothing is known
+# about her keys, so the proposal stays open.
+seed keys-unread && with_branch keys-unread update/refresh-keys-abcdef012345 && checkouts keys-unread
+mv "$STUB/api/user_1001.json" "$WORK/held.json"
+for mode in $MODES; do
+  case_ "refresh-keys in $mode, GitHub not answering for an account: fails, changes nothing, and closes no proposal"
+  start=$(tip keys-unread refs/heads/master "${mode/updater/}")
+  run keys-unread "$mode" 1 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  [ "$(tip keys-unread refs/heads/master "${mode/updater/}")" = "$start" ] || fail_case "master moved"
+  expect_none keys-unread "$mode" '^(git push|gh workflow|gh (pr|issue) close|updater-push)|^updater-propose (.* )?--close'
+  grep -q 'could not look up GitHub account 1001' "$STUB/notices" || fail_case "the notice doesn't say what failed"
+done
+mv "$WORK/held.json" "$STUB/api/user_1001.json"
+echo '[]' >"$STUB/pr-list.json"
+
+# A key new on GitHub and none gone: nothing reaches master.
+cat "$STUB/alice-old.pub" "$STUB/alice-new.pub" >"$STUB/github-alice.keys"
+seed keys-added && checkouts keys-added
+for mode in $MODES; do
+  case_ "refresh-keys in $mode, a key new on GitHub and none gone: master stays as it is, and the key is proposed"
+  start=$(tip keys-added refs/heads/master "${mode/updater/}")
+  run keys-added "$mode" 0 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  [ "$(tip keys-added refs/heads/master "${mode/updater/}")" = "$start" ] || fail_case "master moved"
+  expect_none keys-added "$mode" '^git push origin HEAD:refs/heads/master|^updater-push (.* )?--ref refs/heads/master'
+  [ "$(keys_at "$(origin_of keys-added "$mode")" "$(proposal_of keys-added "$mode")")" = "alice-old alice-new" ] || fail_case "the proposal isn't GitHub's keys"
+  grep -q 'New SSH keys to check' "$STUB/notices" || fail_case "no notice of a key to check"
+
+  case_ "refresh-keys in $mode, the same key new again with its proposal open: pushes nothing and posts nothing"
+  if [ "$mode" = gha ]; then
+    git -C "$WORK/keys-added/gha" checkout -q -f -B master origin/master
+    echo '[{"number": 7}]' >"$STUB/pr-list.json"
+  else
+    git -C "$WORK/keys-added/updater" checkout -q -f --detach refs/remotes/origin/master
+  fi
+  proposal=$(tip keys-added "$(proposal_of keys-added "$mode")" "${mode/updater/}")
+  run keys-added "$mode" 0 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  echo '[]' >"$STUB/pr-list.json"
+  expect_out 'pull request #7 already proposes these keys'
+  expect_none keys-added "$mode" '^(git push|gh workflow|gh pr (create|edit)|gh issue (create|edit)|updater-push)|^updater-propose (.* )?--title'
+  [ "$(tip keys-added "$(proposal_of keys-added "$mode")" "${mode/updater/}")" = "$proposal" ] || fail_case "the proposal's branch moved"
+  [ ! -e "$STUB/notices" ] || fail_case "posted a notice: $(cat "$STUB/notices")"
+done
+cp "$STUB/alice-new.pub" "$STUB/github-alice.keys"
+
+if has gha; then
+  case_ "refresh-keys in GitHub Actions, the removal's push refused: fails, and its notice says it didn't land"
+  seed keys-refused && checkouts keys-refused
+  git -C "$WORK/keys-refused/src" commit -q --allow-empty -m moved
+  git -C "$WORK/keys-refused/src" push -q "$WORK/keys-refused/gha-origin.git" master
+  run keys-refused gha 1 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  expect_none keys-refused gha '^gh workflow run|^git push --force'
+  grep -q "the removal didn't land" "$STUB/notices" || fail_case "the notice doesn't say the removal didn't land: $(cat "$STUB/notices")"
+
+  case_ "refresh-keys in GitHub Actions, GitHub not answering for its pull requests: the removal lands, and the run fails"
+  seed keys-unlisted && with_branch keys-unlisted refresh-keys && checkouts keys-unlisted
+  git -C "$WORK/keys-unlisted/src" switch -q refresh-keys
+  cp "$STUB/alice-new.pub" "$WORK/keys-unlisted/src/keys/alice.keys"
+  git -C "$WORK/keys-unlisted/src" commit -q -am "the addition, proposed already"
+  git -C "$WORK/keys-unlisted/src" push -q -f "$WORK/keys-unlisted/gha-origin.git" refresh-keys
+  git -C "$WORK/keys-unlisted/src" switch -q master
+  touch "$STUB/pr-list.json.fail"
+  run keys-unlisted gha 1 WEBHOOK="$WEBHOOK" refresh-keys --host a
+  rm "$STUB/pr-list.json.fail"
+  expect_out "couldn't read example/fleet-a's open pull requests from refresh-keys"
+  [ "$(keys_at "$WORK/keys-unlisted/gha-origin.git" master)" = "" ] || fail_case "the removal didn't land"
+  expect_none keys-unlisted gha '^git push --force|^gh (pr|issue) (create|edit)'
+  grep -q 'not proposed' "$STUB/notices" || fail_case "the notice doesn't say the addition wasn't proposed: $(cat "$STUB/notices")"
 fi
 
 # ---------------------------------------------------------------- cve-scan
@@ -840,7 +971,50 @@ if has updater; then
   case_ "UPDATER_NOW is nixos-release's clock too: ten days after the release, it waits"
   seed release-now release_26_05 && checkouts release-now
   run release-now updater 0 UPDATER_NOW="$("$REAL_DATE" -u -d 2026-10-11T00:00:00Z +%s)" nixos-release
-  expect_out 'proposing it from 2026-10-31' && expect_none release-now updater '^updater-'
+  expect_out 'proposing it from 2026-10-15' && expect_none release-now updater '^updater-'
+
+  case_ "nixos-release, twenty days after the release: proposes it, inside the month the previous release is still supported"
+  run release-now updater 0 UPDATER_NOW="$("$REAL_DATE" -u -d 2026-10-21T00:00:00Z +%s)" nixos-release
+  expect_part release-now updater "updater-push $(q --task daily --ref refs/heads/update/nixos-release-26.11 --old "$ZERO")"
+fi
+
+# GitHub's answer for the next release's tag: only "no such tag" means it
+# isn't out.
+seed release-newest && with_branch release-newest update/nixos-release-27.05 && with_branch release-newest nixos-release &&
+  checkouts release-newest
+echo '[{"number": 7}]' >"$STUB/pr-list.json"
+for mode in $MODES; do
+  case_ "nixos-release in $mode on the newest release: the next isn't out, and what proposed it is closed"
+  run release-newest "$mode" 0 nixos-release
+  expect_out "NixOS 27.05 isn't out yet"
+  if [ "$mode" = gha ]; then
+    expect_line release-newest gha "gh $(q pr close 7 --comment 'flake.nix follows nixos-26.11, the newest release out 14 days.')"
+  else
+    expect_part release-newest updater "updater-propose $(q --task daily --close --head refs/heads/update/nixos-release-27.05)"
+  fi
+
+  case_ "nixos-release in $mode, GitHub failing to answer for the next release's tag: fails, and closes nothing"
+  seed "release-unread-$mode" && with_branch "release-unread-$mode" update/nixos-release-27.05 && checkouts "release-unread-$mode"
+  touch "$STUB/api/repos_NixOS_nixpkgs_git_ref_tags_27.05.json.fail"
+  run "release-unread-$mode" "$mode" 1 nixos-release
+  rm "$STUB/api/repos_NixOS_nixpkgs_git_ref_tags_27.05.json.fail"
+  expect_out "couldn't look up nixpkgs' 27.05 tag on GitHub" && expect_out 'HTTP 502'
+  expect_no_out "isn't out yet"
+  expect_none "release-unread-$mode" "$mode" '^gh (pr|issue)|^updater-(propose|push)'
+done
+echo '[]' >"$STUB/pr-list.json"
+
+if has gha; then
+  for answer in pr-list issues; do
+    case_ "nixos-release in GitHub Actions, GitHub failing to answer for its open $answer: fails before it pushes or proposes anything"
+    seed "release-$answer" release_26_05 && checkouts "release-$answer"
+    if [ "$answer" = pr-list ]; then fail=$STUB/pr-list.json.fail; else fail=$STUB/api/repos_example_fleet-a_issues.json.fail; fi
+    touch "$fail"
+    run "release-$answer" gha 1 nixos-release
+    rm "$fail"
+    expect_out "::error::couldn't read example/fleet-a's open"
+    expect_none "release-$answer" gha '^git push|^gh (workflow|pr create|pr edit|issue)'
+  done
 fi
 
 api repos/NixOS/nixpkgs/git/tags/"$TAG" '{"tagger": {"date": "2026-11-20T00:00:00Z"}}'

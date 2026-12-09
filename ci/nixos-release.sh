@@ -1,6 +1,6 @@
-# nixos-release [--branch master] [--mode push|pr]: about a month after the
-# next NixOS release is out (nixpkgs has its YY.MM tag), propose moving the
-# repo to it (nixos-26.05 to nixos-26.11, say) on the nixos-release branch
+# nixos-release [--branch master] [--mode push|pr]: two weeks after the next
+# NixOS release is out (nixpkgs has its YY.MM tag), propose moving the repo
+# to it (nixos-26.05 to nixos-26.11, say) on the nixos-release branch
 # with a pull request (or an issue, lib.sh's propose), whose check shows
 # whether every host builds. A person reads the release notes and lands it: a
 # renamed option fails to build, but a service whose behaviour changed builds
@@ -10,8 +10,13 @@
 # release-YY.MM for inputs such as home-manager that follow it) and locks
 # them again; system.stateVersion stays. One release at a time.
 #
-# UPDATER_NOW (epoch seconds) is the clock the month is measured at, so a
-# run can be replayed at its inputs.
+# Two weeks, because a release's security support ends about a month after
+# the next one is out (26.05's on 31 December, four weeks after 26.11's tag):
+# by then the new release has had its first fixes, and two weeks are left to
+# read the notes, land it and reboot before the old one goes unsupported.
+#
+# UPDATER_NOW (epoch seconds) is the clock the two weeks are measured at, so
+# a run can be replayed at its inputs.
 branch=master mode=push
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -29,7 +34,7 @@ while [ "$#" -gt 0 ]; do
     ;;
   esac
 done
-min_days=30
+min_days=14
 
 ref=$(jq -r .nodes.nixpkgs.original.ref flake.lock)
 if ! [[ $ref =~ ^nixos-([0-9]{2})\.(05|11)$ ]]; then
@@ -44,8 +49,17 @@ else
 fi
 # A proposal still open for this release has landed (an issue doesn't close
 # itself on landing the way a pull request does).
-current="flake.nix follows nixos-$release, the newest release out a month"
-if ! object=$(gh api "repos/NixOS/nixpkgs/git/ref/tags/$next" --jq '"\(.object.type) \(.object.sha)"' 2>/dev/null); then
+current="flake.nix follows nixos-$release, the newest release out $min_days days"
+# Only GitHub saying there's no such tag means it isn't out: any other
+# failure (an outage, a rate limit, a token gh can't use) fails the run
+# rather than close a proposal over a lookup that didn't happen.
+error=$(mktemp)
+if ! object=$(gh api "repos/NixOS/nixpkgs/git/ref/tags/$next" --jq '"\(.object.type) \(.object.sha)"' 2>"$error"); then
+  if ! grep -q '(HTTP 404)' "$error"; then
+    cat "$error" >&2
+    echo "::error::couldn't look up nixpkgs' $next tag on GitHub, so whether NixOS $next is out is unknown"
+    exit 1
+  fi
   echo "NixOS $next isn't out yet"
   close_proposal nixos-release "$branch" "$current."
   exit 0
