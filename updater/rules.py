@@ -5,8 +5,14 @@ pusher's mirror of the remote, fetched for the request, with the request's
 bundle unpacked into it) and the task's policy, and returns the reasons it
 refuses the update: an empty list allows it. pusher.py gathers the facts
 these can't (the remote's refs, read with git ls-remote; whether a store path
-is valid on the host) and passes them in, so test_rules.py checks every rule
-against real temporary repositories, without a remote or a Nix store.
+is valid on the host; whether a commit is on an input's upstream branch, as
+GitHub says) and passes them in, so test_rules.py checks every rule against
+real temporary repositories, without a remote, a Nix store or GitHub.
+
+The paths and flake.lock rules hold for every commit an update adds, not
+only for where it ends: a host may deploy any commit on the default branch,
+so a change one commit makes and a later one reverts would otherwise reach
+it unchecked.
 
 A policy is one task's entry of the pusher's configuration:
   refs   the ref patterns the task may update (an exact refs/heads/x, or a
@@ -42,6 +48,11 @@ STORE_PATH = re.compile(r"/nix/store/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+")
 # Every other field says where the input comes from (type, owner, repo, url,
 # path, host, dir and whatever else a fetcher records), and stays.
 BUMP_FIELDS = frozenset(("rev", "narHash", "lastModified", "revCount", "ref"))
+
+# Whether a commit is on a GitHub repository's ref (a branch or tag name, or
+# None for its default branch): upstream(owner, repo, ref, rev). It raises
+# when GitHub can't say, which refuses nothing and allows nothing.
+Upstream = Callable[[str, str, str | None, str], bool]
 
 
 @dataclass(frozen=True)
@@ -97,6 +108,16 @@ class Git:
     def merge_base(self, a: str, b: str) -> str | None:
         out = self.run("merge-base", a, b)
         return out.stdout.strip() if out.returncode == 0 else None
+
+    def commits(self, base: str, new: str) -> list[str]:
+        """The commits new has and base doesn't, oldest first."""
+        out = self.run("rev-list", "--reverse", f"{base}..{new}")
+        if out.returncode != 0:
+            raise RuntimeError(f"git rev-list {base[:12]}..{new[:12]}: {out.stderr.strip()}")
+        return out.stdout.split()
+
+    def has_path(self, rev: str, path: str) -> bool:
+        return self.run("cat-file", "-e", f"{rev}:{path}").returncode == 0
 
     def changed(self, base: str, new: str) -> list[str]:
         """Every path that differs between two commits. Without rename
@@ -195,6 +216,15 @@ def rule_unmoved(update: Update, remote: dict[str, str]) -> list[str]:
     return []
 
 
+def rule_hold(git: Git, default_branch: str, default_tip: str | None, hold_file: str | None) -> list[str]:
+    """Nothing moves while the repository's hold file is on the default
+    branch's tip as the remote has it now: not a run that started before a
+    person put it there, nor code that skips updater-run's own look."""
+    if hold_file and default_tip and git.has_path(default_tip, hold_file):
+        return [f"{hold_file} is on {default_branch} at {default_tip[:12]}: nothing is pushed while it's there"]
+    return []
+
+
 def rule_history(git: Git, update: Update, policy: dict) -> list[str]:
     """3. Outside the proposal prefix a ref only fast-forwards: no creating,
     no deleting, no rewriting."""
@@ -247,19 +277,45 @@ def base_of(git: Git, update: Update, policy: dict, default_tip: str | None) -> 
     return base, []
 
 
-def rule_paths(update: Update, policy: dict, changed: list[str]) -> list[str]:
-    """5. Every changed path is one of the task's paths."""
+def rule_paths(update: Update, policy: dict, commit: str, changed: list[str]) -> list[str]:
+    """5. Every path the commit changes is one of the task's paths."""
     outside = [p for p in changed if not path_matches(p, policy["paths"])]
     if outside:
         shown = ", ".join(outside[:10]) + (f" and {len(outside) - 10} more" if len(outside) > 10 else "")
-        return [f"{update.ref}: changes paths outside the task's paths: {shown}"]
+        return [f"{update.ref}: {commit[:12]} changes paths outside the task's paths: {shown}"]
     return []
 
 
-def lock_problems(old_text: str | None, new_text: str | None, name: str = "flake.lock") -> list[str]:
+def upstream_problems(name: str, node: str, data: dict, upstream: Upstream) -> list[str]:
+    """6. An input that moves, moves to a commit on its own repository's
+    branch (the lock's ref, or the default branch). GitHub serves a commit
+    that any fork of a repository has under the repository's own name, as a
+    pull request's head, so a rev alone says nothing about who wrote it.
+    Only GitHub can say which branches have a commit, so an input of any
+    other kind doesn't move."""
+    locked, original = data.get("locked") or {}, data.get("original") or {}
+    owner, repo, rev = locked.get("owner"), locked.get("repo"), locked.get("rev")
+    ref = original.get("ref", locked.get("ref"))
+    if (
+        locked.get("type") != "github"
+        or locked.get("host", "github.com") != "github.com"
+        or not isinstance(owner, str)
+        or not isinstance(repo, str)
+        or not (ref is None or isinstance(ref, str))
+    ):
+        return [f"{name}: {node} moves, and only a github input's new commit can be checked against its repository"]
+    if not isinstance(rev, str) or not SHA.fullmatch(rev):
+        return [f"{name}: {node}'s rev {rev!r} isn't a full commit id"]
+    if not upstream(owner, repo, ref, rev):
+        return [f"{name}: {node} moves to {rev[:12]}, which isn't on {owner}/{repo}'s {ref or 'default branch'}"]
+    return []
+
+
+def lock_problems(old_text: str | None, new_text: str | None, upstream: Upstream, name: str = "flake.lock") -> list[str]:
     """6. A lock file keeps its nodes, each node's source and root's inputs:
     a bump moves existing inputs within their own source and can't point
-    one elsewhere."""
+    one elsewhere, and each input it moves goes to a commit on its own
+    repository's branch."""
     if old_text is None or new_text is None:
         return [f"{name} is {'added' if old_text is None else 'removed'}"]
     locks = []
@@ -281,11 +337,17 @@ def lock_problems(old_text: str | None, new_text: str | None, name: str = "flake
     if removed:
         problems.append(f"{name}: removes nodes {', '.join(removed)}")
     for node in sorted(set(old["nodes"]) & set(new["nodes"])):
+        elsewhere = []
         for part in ("locked", "original"):
             a, b = old["nodes"][node].get(part) or {}, new["nodes"][node].get(part) or {}
             for field in sorted((set(a) | set(b)) - BUMP_FIELDS):
                 if a.get(field) != b.get(field):
-                    problems.append(f"{name}: {node}.{part}.{field} changes from {a.get(field)!r} to {b.get(field)!r}")
+                    elsewhere.append(f"{name}: {node}.{part}.{field} changes from {a.get(field)!r} to {b.get(field)!r}")
+        problems += elsewhere
+        rev = (new["nodes"][node].get("locked") or {}).get("rev")
+        # Only within its own source: one pointed elsewhere is refused already.
+        if not elsewhere and rev is not None and rev != (old["nodes"][node].get("locked") or {}).get("rev"):
+            problems += upstream_problems(name, node, new["nodes"][node], upstream)
     if old.get("root", "root") != new.get("root", "root"):
         problems.append(f"{name}: the root node changes")
     else:
@@ -295,13 +357,33 @@ def lock_problems(old_text: str | None, new_text: str | None, name: str = "flake
     return problems
 
 
-def rule_locks(git: Git, base: str, new: str, changed: list[str]) -> list[str]:
-    """6. Every flake.lock the change touches, at any depth."""
+def rule_locks(git: Git, update: Update, since: str, commit: str, changed: list[str], upstream: Upstream) -> list[str]:
+    """6. Every flake.lock the commit touches, at any depth."""
     problems = []
     for path in changed:
         if path == "flake.lock" or path.endswith("/flake.lock"):
-            problems += lock_problems(git.show(base, path), git.show(new, path), path)
-    return problems
+            problems += lock_problems(git.show(since, path), git.show(commit, path), upstream, f"{path} in {commit[:12]}")
+    return [f"{update.ref}: {p}" for p in problems]
+
+
+def rule_commits(git: Git, update: Update, policy: dict, base: str, upstream: Upstream) -> list[str]:
+    """5 and 6 for each commit the update adds, oldest first, measured as
+    the update is: from where it meets base. The first commit with a
+    problem is the one reported."""
+    cls = ref_class(update.ref, policy)
+    for commit in git.commits(base, update.new):
+        since = git.merge_base(commit, base)
+        if since is None:
+            return [f"{update.ref}: {commit[:12]} shares no history with {base[:12]}"]
+        changed = git.changed(since, commit)
+        problems = []
+        # A state branch's content is the task's own: no host applies it.
+        if cls in ("default", "proposal"):
+            problems += rule_paths(update, policy, commit, changed)
+        problems += rule_locks(git, update, since, commit, changed, upstream)
+        if problems:
+            return problems
+    return []
 
 
 def check(
@@ -311,11 +393,13 @@ def check(
     update: Update,
     remote: dict[str, str],
     toplevel_valid: Callable[[str], bool],
+    upstream: Upstream,
 ) -> list[str]:
     """Every reason to refuse one update; an empty list allows it.
 
     remote is the remote's refs (ref name to commit) as git ls-remote read
-    them just before; git must have every commit they and the update name."""
+    them just before; git must have every commit they and the update name.
+    upstream raises when GitHub can't answer, and so does this."""
     # The later rules mean nothing for a ref that isn't the task's, or for a
     # request made against a remote that has moved on since.
     problems = rule_ref(git, update, policy) or rule_unmoved(update, remote)
@@ -340,8 +424,4 @@ def check(
     base, problems = base_of(git, update, policy, default_tip)
     if base is None:
         return problems
-    changed = git.changed(base, update.new)
-    # A state branch's content is the task's own: no host applies it.
-    if cls in ("default", "proposal"):
-        problems += rule_paths(update, policy, changed)
-    return problems + rule_locks(git, base, update.new, changed)
+    return rule_commits(git, update, policy, base, upstream)

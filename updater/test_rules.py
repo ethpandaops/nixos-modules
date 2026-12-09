@@ -77,6 +77,9 @@ class Rules(unittest.TestCase):
         self.p0 = self.commit({"flake.lock": text(lock(locked={"rev": "3" * 40}))}, parent=self.c0)
         self.remote = {"refs/heads/master": self.c1, "refs/heads/deploy/a": self.c0, "refs/heads/update/nixpkgs": self.p0}
         self.valid = {TOPLEVEL}
+        # What GitHub would say: these commits are on nixpkgs' nixos-26.11.
+        self.on_upstream = {("NixOS", "nixpkgs", "nixos-26.11", c * 40) for c in "123456789"}
+        self.asked = []
 
     def tearDown(self):
         os.environ.clear()
@@ -101,8 +104,12 @@ class Rules(unittest.TestCase):
         self.sh("git", "commit", "-q", "--allow-empty", "-m", "change")
         return self.sh("git", "rev-parse", "HEAD")
 
+    def upstream(self, owner, repo, ref, rev):
+        self.asked.append((owner, repo, ref, rev))
+        return (owner, repo, ref, rev) in self.on_upstream
+
     def check(self, update, policy=POLICY):
-        return rules.check(self.git, policy, "master", update, self.remote, lambda p: p in self.valid)
+        return rules.check(self.git, policy, "master", update, self.remote, lambda p: p in self.valid, self.upstream)
 
     def refused(self, update, fragment, policy=POLICY):
         problems = self.check(update, policy)
@@ -227,6 +234,73 @@ class Rules(unittest.TestCase):
         sneaky = self.commit({"README": "changed by the task\n"}, parent=rebuilt)
         self.refused(Update("refs/heads/update/nixpkgs", self.p0, sneaky), "README")
 
+    # Every commit an update adds, not only where it ends: a host may
+    # deploy any commit on the default branch.
+
+    def test_a_change_and_its_revert(self):
+        """README changed and changed back, then a bump: the update as a
+        whole changes only flake.lock, but its first commit is a system a
+        deploy branch could move to."""
+        bump = {"flake.lock": text(lock(locked={"rev": "4" * 40}))}
+        changed = self.commit({"README": "changed\n"}, parent=self.c1)
+        self.commit({"README": "fleet\n"})
+        new = self.commit(bump)
+        self.assertEqual(self.git.changed(self.c1, new), ["flake.lock"])
+        reason = f"refs/heads/master: {changed[:12]} changes paths outside the task's paths: README"
+        self.assertEqual(self.check(Update("refs/heads/master", self.c1, new)), [reason])
+        # A proposal's commits reach the default branch with its merge.
+        self.refused(Update("refs/heads/update/sneaky", ZERO, new), f"{changed[:12]} changes paths outside the task's paths: README")
+        # The bump alone, on the default branch as it was, passes.
+        self.allowed(Update("refs/heads/master", self.c1, self.commit(bump, parent=self.c1)))
+
+    def test_a_lock_change_and_its_revert(self):
+        elsewhere = self.commit({"flake.lock": text(lock(locked={"owner": "someone"}))}, parent=self.c1)
+        reverted = self.commit({"flake.lock": text(lock())})
+        through_a_fork = self.commit({"flake.lock": text(lock(locked={"rev": "f" * 40}))})
+        new = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))})
+        self.assertEqual(
+            self.check(Update("refs/heads/master", self.c1, new)),
+            [f"refs/heads/master: flake.lock in {elsewhere[:12]}: nixpkgs.locked.owner changes from 'NixOS' to 'someone'"],
+        )
+        self.remote["refs/heads/state"] = self.c1
+        self.refused(Update("refs/heads/state", self.c1, new), f"flake.lock in {elsewhere[:12]}: nixpkgs.locked.owner changes")
+        # From after the change and its revert, the fork's commit is the first.
+        self.remote["refs/heads/master"] = reverted
+        self.refused(Update("refs/heads/master", reverted, new), f"flake.lock in {through_a_fork[:12]}: nixpkgs moves to ffffffffffff")
+
+    def merge(self, ours, theirs, files=None):
+        """A merge commit of theirs into ours, with files changed in it."""
+        self.sh("git", "checkout", "-q", "--detach", ours)
+        self.sh("git", "merge", "-q", "--no-ff", "--no-commit", theirs)
+        for path, content in (files or {}).items():
+            with open(os.path.join(self.dir, path), "w") as f:
+                f.write(content)
+            self.sh("git", "add", path)
+        self.sh("git", "commit", "-q", "--no-edit")
+        return self.sh("git", "rev-parse", "HEAD")
+
+    def test_proposal_that_merges_the_default_branch(self):
+        """p0 merges the default branch, where a person changed README: each
+        commit is measured from where it meets the default branch, so p0
+        doesn't count as undoing the person's change. A change the merge
+        makes of its own counts."""
+        master = self.commit({"README": "changed by a person\n"}, parent=self.c1)
+        self.remote["refs/heads/master"] = master
+        merged = self.merge(self.p0, master)
+        self.allowed(Update("refs/heads/update/nixpkgs", self.p0, merged))
+        evil = self.merge(self.p0, master, {"README": "changed by the merge\n"})
+        self.refused(Update("refs/heads/update/nixpkgs", self.p0, evil), f"{evil[:12]} changes paths outside the task's paths: README")
+
+    def test_a_merge_into_the_default_branch_that_keeps_an_old_file(self):
+        """A merge that takes an older side's README over the person's
+        newer one changes README from where the update starts."""
+        side = self.commit({"flake.lock": text(lock(locked={"rev": "4" * 40}))}, parent=self.c0)
+        master = self.commit({"README": "fixed by a person\n"}, parent=self.c1)
+        self.remote["refs/heads/master"] = master
+        merged = self.merge(master, side, {"README": "fleet\n"})
+        self.refused(Update("refs/heads/master", master, merged), f"{merged[:12]} changes paths outside the task's paths: README")
+        self.allowed(Update("refs/heads/master", master, self.merge(master, side)))
+
     # State branches: on the list, unmoved, fast-forward only, flake.lock;
     # any paths.
 
@@ -239,7 +313,7 @@ class Rules(unittest.TestCase):
     def test_state_ref_keeps_the_other_rules(self):
         self.remote["refs/heads/state"] = self.c1
         moved = self.commit({"flake.lock": text(lock(locked={"owner": "someone"}))}, parent=self.c1)
-        self.refused(Update("refs/heads/state", self.c1, moved), "flake.lock: nixpkgs.locked.owner changes")
+        self.refused(Update("refs/heads/state", self.c1, moved), f"flake.lock in {moved[:12]}: nixpkgs.locked.owner changes")
         side = self.commit({"state.json": "{}\n"}, parent=self.c0)
         self.refused(Update("refs/heads/state", self.c1, side), "not a fast-forward")
         self.refused(Update("refs/heads/state", self.c0, side), "moved: the remote has")
@@ -284,9 +358,10 @@ class Rules(unittest.TestCase):
         data = lock()
         del data["nodes"]["srvos"]
         data["nodes"]["root"]["inputs"].pop("srvos")
-        problems = self.check(Update("refs/heads/master", self.c1, self.lock_change(data)))
-        self.assertIn("flake.lock: removes nodes srvos", problems)
-        self.assertIn("flake.lock: root's inputs change", problems)
+        new = self.lock_change(data)
+        problems = self.check(Update("refs/heads/master", self.c1, new))
+        self.assertIn(f"refs/heads/master: flake.lock in {new[:12]}: removes nodes srvos", problems)
+        self.assertIn(f"refs/heads/master: flake.lock in {new[:12]}: root's inputs change", problems)
 
     def test_lock_changes_owner(self):
         self.refused(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"owner": "someone"}))), "nixpkgs.locked.owner changes")
@@ -324,9 +399,39 @@ class Rules(unittest.TestCase):
         self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "root's inputs change")
 
     def test_lock_moves_rev_and_narhash(self):
-        data = lock(locked={"rev": "9" * 40, "narHash": "sha256-9", "lastModified": 9}, original={"ref": "nixos-27.05"})
-        data["nodes"]["srvos"]["locked"].update(rev="8" * 40, narHash="sha256-8", revCount=8)
+        self.on_upstream.add(("NixOS", "nixpkgs", "nixos-27.05", "9" * 40))
+        data = lock(locked={"rev": "9" * 40, "narHash": "sha256-9", "lastModified": 9, "revCount": 9}, original={"ref": "nixos-27.05"})
         self.allowed(Update("refs/heads/master", self.c1, self.lock_change(data)))
+        # Asked about the branch the lock now follows.
+        self.assertEqual(self.asked, [("NixOS", "nixpkgs", "nixos-27.05", "9" * 40)])
+
+    def test_lock_moves_to_a_commit_upstream_doesnt_have(self):
+        """A fork's commit, which GitHub serves under nixpkgs' name too."""
+        fork = self.lock_change(lock(locked={"rev": "f" * 40}))
+        reason = f"refs/heads/master: flake.lock in {fork[:12]}: nixpkgs moves to ffffffffffff, which isn't on NixOS/nixpkgs's nixos-26.11"
+        self.assertEqual(self.check(Update("refs/heads/master", self.c1, fork)), [reason])
+        self.refused(Update("refs/heads/update/fork", ZERO, fork), "which isn't on NixOS/nixpkgs's nixos-26.11")
+        self.remote["refs/heads/state"] = self.c1
+        self.refused(Update("refs/heads/state", self.c1, fork), "which isn't on NixOS/nixpkgs's nixos-26.11")
+        self.allowed(Update("refs/heads/master", self.c1, self.lock_change(lock(locked={"rev": "4" * 40}))))
+
+    def test_lock_without_a_ref_follows_the_default_branch(self):
+        data = lock(locked={"rev": "4" * 40})
+        del data["nodes"]["nixpkgs"]["original"]["ref"]
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "which isn't on NixOS/nixpkgs's default branch")
+        self.assertEqual(self.asked, [("NixOS", "nixpkgs", None, "4" * 40)])
+
+    def test_lock_moves_an_input_only_github_could_check(self):
+        """A git input's rev moves: nothing says the commit is upstream's."""
+        data = lock()
+        data["nodes"]["srvos"]["locked"].update(rev="8" * 40, narHash="sha256-8")
+        self.refused(Update("refs/heads/master", self.c1, self.lock_change(data)), "srvos moves, and only a github input's new commit can be checked")
+        # A github input on another host: GitHub's own API can't say.
+        hosted = self.lock_change(lock(locked={"host": "git.example.org"}))
+        self.remote["refs/heads/master"] = hosted
+        moved = self.commit({"flake.lock": text(lock(locked={"host": "git.example.org", "rev": "4" * 40}))}, parent=hosted)
+        self.refused(Update("refs/heads/master", hosted, moved), "nixpkgs moves, and only a github input's new commit can be checked")
+        self.assertEqual(self.asked, [])
 
     def test_lock_in_a_proposal(self):
         """Proposals get the same lock rule, and so does a lock below the root."""
@@ -336,12 +441,27 @@ class Rules(unittest.TestCase):
         sub = self.commit({"sub/flake.lock": text(lock())}, parent=self.c1)
         self.remote["refs/heads/master"] = sub
         moved = self.commit({"sub/flake.lock": text(lock(locked={"owner": "someone"}))}, parent=sub)
-        self.refused(Update("refs/heads/master", sub, moved), "sub/flake.lock: nixpkgs.locked.owner changes", policy)
+        self.refused(Update("refs/heads/master", sub, moved), f"sub/flake.lock in {moved[:12]}: nixpkgs.locked.owner changes", policy)
 
     def test_lock_unreadable(self):
-        self.assertEqual(rules.lock_problems("{", text(lock())), ["flake.lock: the old one isn't JSON"])
-        self.assertEqual(rules.lock_problems(None, text(lock())), ["flake.lock is added"])
-        self.assertEqual(rules.lock_problems(text(lock()), None), ["flake.lock is removed"])
+        self.assertEqual(rules.lock_problems("{", text(lock()), self.upstream), ["flake.lock: the old one isn't JSON"])
+        self.assertEqual(rules.lock_problems(None, text(lock()), self.upstream), ["flake.lock is added"])
+        self.assertEqual(rules.lock_problems(text(lock()), None, self.upstream), ["flake.lock is removed"])
+
+    # The hold.
+
+    def test_hold(self):
+        held = self.commit({".hold": "a person's hold\n"}, parent=self.c1)
+        self.assertEqual(
+            rules.rule_hold(self.git, "master", held, ".hold"),
+            [f".hold is on master at {held[:12]}: nothing is pushed while it's there"],
+        )
+        self.assertEqual(rules.rule_hold(self.git, "master", self.c1, ".hold"), [])
+        self.assertEqual(rules.rule_hold(self.git, "master", held, None), [])
+        self.assertEqual(rules.rule_hold(self.git, "master", None, ".hold"), [])
+        # Lifted: the tip no longer has it, though its history does.
+        lifted = self.commit({".hold": None})
+        self.assertEqual(rules.rule_hold(self.git, "master", lifted, ".hold"), [])
 
     # The rest.
 

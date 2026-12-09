@@ -5,11 +5,20 @@
 # that repository, with contents write for a push. So every fetch and push
 # here goes through the same token checks as on GitHub.
 #
+# The fake also has nixpkgs (/srv/git/NixOS/nixpkgs.git), which the
+# fleets' flake.lock follows: its nixos-26.11 branch, and a commit only a
+# fork has, as a pull request's head, which GitHub serves under nixpkgs'
+# name all the same.
+#
 # Repository a applies; b is a dry run. Shown: a task run from its timer
-# (b's tick, a dry run that pushes nothing) and from systemctl start (a's
-# bump, which moves master through the pusher; a's deploy, which builds a
-# system through the Nix daemon and moves a deploy branch with it); a hold
-# file holds; a push outside the task's paths is refused and counted; a's
+# (b's tick, a dry run that rehearses its push with a write token, which
+# the fake's receive-pack answers, and sends nothing) and from systemctl
+# start (a's bump, which moves master through the pusher; a's deploy, which
+# builds a system through the Nix daemon and moves a deploy branch with
+# it); a hold file holds, and the pusher refuses a push from a run that
+# started before it landed; a push outside the task's paths, an input moved
+# to the fork's commit, and a change its own revert hides are refused and
+# counted; a's
 # user can read neither b nor the key, can't push with its own token, and
 # can't borrow another task's rules; a task reads its own credential from
 # <name>_FILE, but no credential's file, nor b's credential while b's task
@@ -46,18 +55,56 @@ let
       }
     );
 
-  # Moves nixpkgs in flake.lock and asks to push master; fails instead while
+  # move <file>: commits nixpkgs in flake.lock at the commit
+  # /run/updater-test/<file> names.
+  move = ''
+    move() {
+      local rev
+      rev=$(cat "/run/updater-test/$1")
+      jq --arg rev "$rev" '.nodes.nixpkgs.locked.rev = $rev' flake.lock >flake.lock.new
+      mv flake.lock.new flake.lock
+      git commit -qam "flake.lock: move nixpkgs"
+    }
+  '';
+
+  # Moves nixpkgs and asks to push master; fails instead while
   # /run/updater-test/fail exists.
   bump = script "test-bump" ''
     if [ -e /run/updater-test/fail ]; then
       echo "failing, as the test asks" >&2
       exit 1
     fi
-    rev=$(date +%s%N | sha1sum | cut -c1-40)
-    jq --arg rev "$rev" '.nodes.nixpkgs.locked.rev = $rev' flake.lock >flake.lock.new
-    mv flake.lock.new flake.lock
-    git commit -qam "flake.lock: move nixpkgs"
+    ${move}
+    move rev
     updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # Moves nixpkgs to the fork's commit.
+  fork = script "test-fork" ''
+    ${move}
+    move fork-rev
+    updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # A change outside the task's paths, its revert, and a bump: together
+  # they change only flake.lock.
+  smuggle = script "test-smuggle" ''
+    echo "changed by a task" >README
+    git commit -qam "README: outside the task's paths"
+    git revert --no-edit HEAD >/dev/null
+    ${move}
+    move rev
+    updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # Reads the repository, then waits for /run/updater-test/go before it
+  # proposes a bump: a run that started before a hold landed.
+  late = script "test-late" ''
+    touch "$STATE_DIRECTORY/late/started"
+    while [ ! -e /run/updater-test/go ]; do sleep 1; done
+    ${move}
+    move rev
+    updater-push --ref refs/heads/update/late --new HEAD
   '';
 
   # A change outside the task's paths.
@@ -156,6 +203,12 @@ in
         tasks = {
           bump = task bump;
           sneak = task sneak;
+          fork = task fork;
+          smuggle = task smuggle;
+          late = task late // {
+            refs = [ "refs/heads/update/*" ];
+            proposalPrefix = "refs/heads/update/";
+          };
           probe = task probe // {
             credentials.SECRET = "/var/lib/test-secrets/a";
           };
@@ -218,6 +271,7 @@ in
     };
     systemd.tmpfiles.rules = [
       "d /srv/git/example 0755 root root -"
+      "d /srv/git/NixOS 0755 root root -"
       "d /run/updater-test 0755 root root -"
     ];
 
@@ -272,11 +326,22 @@ in
                 machine.succeed(f"echo {content!r} > {w}/{path} && git -C {w} add {path}")
         machine.succeed(f"${git} -C {w} commit -qm {message!r} && git -C {w} push -q origin HEAD:master")
 
+    def nixpkgs(push="refs/heads/nixos-26.11", file="rev", message="next"):
+        """A commit on nixpkgs, pushed to the ref, and named in
+        /run/updater-test/<file> for the tasks to move flake.lock to."""
+        machine.succeed(
+            f"${git} -C /tmp/nixpkgs commit -q --allow-empty -m {message!r}",
+            f"git -C /tmp/nixpkgs push -q /srv/git/NixOS/nixpkgs.git HEAD:{push}",
+        )
+        rev = machine.succeed("git -C /tmp/nixpkgs rev-parse HEAD").strip()
+        machine.succeed(f"echo {rev} > /run/updater-test/{file}")
+        return rev
+
     lock = json.dumps({
         "nodes": {
             "nixpkgs": {
                 "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "1" * 40},
-                "original": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"},
+                "original": {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixos-26.11"},
             },
             "root": {"inputs": {"nixpkgs": "nixpkgs"}},
         },
@@ -290,6 +355,20 @@ in
     machine.wait_for_unit("updater-pusher.socket")
 
     with subtest("the remotes"):
+        # nixpkgs first: b's tick moves flake.lock to its commit once fleet-b
+        # is there.
+        machine.succeed(
+            "git init -q --bare -b master /srv/git/NixOS/nixpkgs.git",
+            "git init -q -b master /tmp/nixpkgs",
+            "${git} -C /tmp/nixpkgs commit -q --allow-empty -m start",
+            "git -C /tmp/nixpkgs push -q /srv/git/NixOS/nixpkgs.git HEAD:refs/heads/master",
+        )
+        # A fork's commit, then nixos-26.11 goes on without it. (Its own
+        # message: an empty commit on the same parent in the same second
+        # would otherwise be the same commit.)
+        fork_rev = nixpkgs(push="refs/pull/1/head", file="fork-rev", message="a fork's")
+        machine.succeed("git -C /tmp/nixpkgs reset -q --hard HEAD~1")
+        assert nixpkgs() != fork_rev
         for repo in ("fleet-a", "fleet-b"):
             w = f"/tmp/init-{repo}"
             machine.succeed(
@@ -310,6 +389,14 @@ in
         assert o["apply"] is False and o["installation_ok"] is True, o
         assert [a["answer"]["result"] for a in o["answers"]] == ["dry-run"], o
         assert tip("fleet-b") == start_b, "a dry run pushed"
+        # It rehearsed the push: a write token for b, which receive-pack
+        # took, and no pack sent.
+        asked = [json.loads(line) for line in machine.succeed("cat /var/log/fake-github.jsonl").splitlines()]
+        assert any(r["op"] == "access_tokens" and r["repositories"] == ["fleet-b"] and r["permissions"] == {"contents": "write"} and r["status"] == 201 for r in asked), asked
+        receive = {(r["method"], r["status"]) for r in asked if r["op"] == "git-receive-pack" and r["repository"] == "example/fleet-b"}
+        assert receive == {("GET", 200)}, receive
+        # And asked GitHub whether nixpkgs' nixos-26.11 has the commit.
+        assert any(r["op"] == "compare" and r["repository"] == "NixOS/nixpkgs" and r["status"] == 200 for r in asked), asked
         out = metrics("updater-b-tick")
         assert value(out, 'updater_outcome{repository="b",task="tick",outcome="dry-run"}') == 1, out
         assert value(out, 'updater_apply{repository="b",task="tick"}') == 0, out
@@ -317,6 +404,7 @@ in
         assert value(out, 'updater_interval_seconds{repository="b",task="tick"}') == 60, out
 
     with subtest("a task pushes through the pusher"):
+        nixpkgs()
         before = tip("fleet-a")
         o = run("a", "bump")
         assert o["outcome"] == "moved", o
@@ -351,6 +439,29 @@ in
         refusals("a", "sneak", 1)
         refusals("b", "tick", 0)
         assert value(metrics("updater-a-sneak"), 'updater_outcome{repository="a",task="sneak",outcome="refused"}') == 1
+
+    with subtest("an input moved to a fork's commit is refused and counted"):
+        before = tip("fleet-a")
+        o = run("a", "fork", ok=False)
+        assert o["outcome"] == "refused", o
+        [reason] = o["answers"][0]["answer"]["reasons"]
+        assert f"nixpkgs moves to {fork_rev[:12]}, which isn't on NixOS/nixpkgs's nixos-26.11" in reason, reason
+        assert tip("fleet-a") == before
+        refusals("a", "fork", 1)
+
+    with subtest("a change its own revert hides is refused at the change"):
+        before = tip("fleet-a")
+        nixpkgs()
+        o = run("a", "smuggle", ok=False)
+        assert o["outcome"] == "refused", o
+        checkout = "git -c safe.directory='*' -C /var/lib/updater-a/smuggle/checkout"
+        # As a whole, the push changes flake.lock alone.
+        assert machine.succeed(f"{checkout} diff --name-only {before} HEAD").split() == ["flake.lock"]
+        changed = machine.succeed(f"{checkout} rev-parse HEAD~2").strip()
+        reasons = o["answers"][0]["answer"]["reasons"]
+        assert reasons == [f"refs/heads/master: {changed[:12]} changes paths outside the task's paths: README"], reasons
+        assert tip("fleet-a") == before
+        refusals("a", "smuggle", 1)
 
     with subtest("a's user reaches neither b nor the key, nor writes past the pusher"):
         machine.fail("runuser -u updater-a -- cat /var/lib/test-app-key/app.pem")
@@ -421,7 +532,10 @@ in
         assert out["result"] == "refused" and "isn't an updater repository's user" in out["reasons"][0], out
         refusals("", "", 1)
 
-    with subtest("a hold file holds"):
+    with subtest("a hold file holds, at the pusher too"):
+        nixpkgs()
+        machine.succeed("systemctl start --no-block updater-a-late.service")
+        machine.wait_until_succeeds("test -e /var/lib/updater-a/late/started", timeout=120)
         as_root_on("fleet-a", {".hold": "holding"}, "hold")
         held_at = tip("fleet-a")
         o = run("a", "bump")
@@ -430,6 +544,16 @@ in
         out = metrics("updater-a-bump")
         assert value(out, 'updater_hold{repository="a",task="bump"}') == 1, out
         assert value(out, 'updater_outcome{repository="a",task="bump",outcome="held"}') == 1, out
+        # late read the repository before the hold landed, so updater-run
+        # let it run; the pusher refuses its push.
+        machine.succeed("touch /run/updater-test/go")
+        machine.wait_until_succeeds("test -e /var/lib/updater-a/late/outcome.json", timeout=120)
+        o = outcome("a", "late")
+        assert o["outcome"] == "refused" and o["hold"] is False, o
+        reasons = o["answers"][0]["answer"]["reasons"]
+        assert reasons == [f".hold is on master at {held_at[:12]}: nothing is pushed while it's there"], reasons
+        machine.fail("git -C /srv/git/example/fleet-a.git rev-parse --verify --quiet refs/heads/update/late")
+        refusals("a", "late", 1)
         as_root_on("fleet-a", {".hold": None}, "unhold")
         assert run("a", "bump")["outcome"] == "moved"
 

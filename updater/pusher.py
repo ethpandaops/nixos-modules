@@ -12,9 +12,14 @@ one JSON answer line:
       actions) and nothing else, and when it expires
   {"op": "push", "task": T, "updates": [{"ref", "old", "new", "toplevel"?,
    "delete"?}], "bundle": <base64 git bundle of the objects the remote lacks>}
-      checks every update against the task's rules (rules.py); when every
-      one passes and the repository applies, pushes them all in one atomic
-      push with a token that can write that repository alone
+      checks every update against the task's rules (rules.py), and refuses
+      them all while the repository's hold file is on the default branch;
+      when every one passes, pushes them all in one atomic push with a token
+      that can write that repository alone. Where the repository doesn't
+      apply, it rehearses that push instead: the same write token, and the
+      same git push with --dry-run, which GitHub answers only for a token
+      that may push but which changes nothing, so a dry run finds a key or
+      installation that can't write before the repository applies
   {"op": "propose", "task": T, "action": "open", "head": R, "base": B,
    "title", "body", "issue_body"}
       opens the pull request from R into B, or updates the open one; where
@@ -28,7 +33,9 @@ one JSON answer line:
       that reads them, and changes nothing, so it answers with apply off.
       Each acts only for a branch R under the task's proposal prefix, and
       a base B that is the repository's default branch, with a token for
-      that repository's pull requests and issues alone.
+      that repository's pull requests and issues alone. Where the
+      repository doesn't apply, open and close mint that token and change
+      nothing.
 
 Who asks decides what they may ask about: the peer's uid (SO_PEERCRED) is
 one repository's decider user, and a push or proposal must come from that
@@ -50,6 +57,7 @@ import base64
 import binascii
 import contextlib
 import fcntl
+import functools
 import json
 import os
 import pwd
@@ -249,7 +257,8 @@ class Pusher:
             if reasons:
                 return self.refused(name, task, updates, reasons)
             try:
-                env = auth_env(self.config["gitUrl"], self.token(name, github.READ)["token"])
+                read = self.token(name, github.READ)["token"]
+                env = auth_env(self.config["gitUrl"], read)
                 remote = ls_remote(repo["remote"], env)
                 default_ref = f"refs/heads/{repo['defaultBranch']}"
                 have = [r for r in dict.fromkeys([default_ref] + [u.ref for u in updates]) if r in remote]
@@ -266,23 +275,30 @@ class Pusher:
             reasons = [r for u in updates for r in rules.rule_unmoved(u, remote)]
             if reasons:
                 return self.refused(name, task, updates, reasons, counted=False)
+            reasons = rules.rule_hold(git, repo["defaultBranch"], remote.get(default_ref), repo.get("holdFile"))
+            if reasons:
+                return self.refused(name, task, updates, reasons)
             if bundle:
                 problem = unbundle(git.path, bundle, self.state)
                 if problem:
                     return self.refused(name, task, updates, [problem])
-            reasons = [r for u in updates for r in rules.check(git, policy, repo["defaultBranch"], u, remote, self.toplevel_valid)]
+            # One question to GitHub per input and commit, however many
+            # commits and lock files ask it.
+            upstream = functools.cache(functools.partial(github.on_ref, self.config["apiUrl"], read))
+            try:
+                reasons = [r for u in updates for r in rules.check(git, policy, repo["defaultBranch"], u, remote, self.toplevel_valid, upstream)]
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                return self.failed(name, task, updates, str(e))
             if reasons:
                 return self.refused(name, task, updates, reasons)
             plan = [{"ref": u.ref, "old": u.old, "new": u.new, "delete": u.delete, "proposal": rules.is_proposal(u.ref, policy)} for u in updates]
-            if not repo["apply"]:
-                for u in updates:
-                    log(repository=name, task=task, ref=u.ref, old=u.old, new=u.new, result="dry-run", reasons=[])
-                return {"result": "dry-run", "updates": plan}
             try:
                 write = self.token(name, github.WRITE)
             except RuntimeError as e:
                 return self.failed(name, task, updates, str(e))
-            cmd = ["git", "-C", git.path, "push", "--atomic", "--porcelain"]
+            # Without apply, the same push with --dry-run: GitHub checks the
+            # token may push and git the leases, and no ref moves.
+            cmd = ["git", "-C", git.path, "push", "--atomic", "--porcelain"] + ([] if repo["apply"] else ["--dry-run"])
             for u in updates:
                 # A proposal may be rewritten or deleted, but only from where
                 # the rules saw it: the lease is the compare-and-swap.
@@ -294,11 +310,13 @@ class Pusher:
                 proc = run(*cmd, env=auth_env(self.config["gitUrl"], write["token"]), check=False)
             except subprocess.TimeoutExpired as e:
                 return self.failed(name, task, updates, str(e))
+            what = "git push" if repo["apply"] else "git push --dry-run"
             if proc.returncode != 0:
-                return self.failed(name, task, updates, f"git push failed ({proc.returncode}): {(proc.stdout + proc.stderr).strip()[-1000:]}")
+                return self.failed(name, task, updates, f"{what} failed ({proc.returncode}): {(proc.stdout + proc.stderr).strip()[-1000:]}")
+            result = "pushed" if repo["apply"] else "dry-run"
             for u in updates:
-                log(repository=name, task=task, ref=u.ref, old=u.old, new=u.new, result="pushed", reasons=[])
-            return {"result": "pushed", "updates": plan}
+                log(repository=name, task=task, ref=u.ref, old=u.old, new=u.new, result=result, reasons=[])
+            return {"result": result, "updates": plan}
 
     def propose(self, name: str, peer: Peer, request: dict) -> dict:
         """Open, update, close or find the pull request (or issue) that
@@ -317,18 +335,23 @@ class Pusher:
             return self.proposal_refused(name, task, head, action, reasons)
         branch = head.removeprefix("refs/heads/")
         # Finding changes nothing, so it looks with the apply off too.
-        if not repo["apply"] and action != "find":
-            log(op="propose", repository=name, task=task, head=head, action=action, result="dry-run", reasons=[])
-            return {"result": "dry-run", "action": action, "head": head}
-        act = {"open": self.open_proposal, "close": self.close_proposal, "find": self.find_proposal}[action]
+        dry = not repo["apply"] and action != "find"
+        act = self.rehearse_proposal if dry else {"open": self.open_proposal, "close": self.close_proposal, "find": self.find_proposal}[action]
         try:
             done = act(name, branch, request)
         except (RuntimeError, KeyError, TypeError, ValueError) as e:
             reason = f"{action} {head}: {e}"
             log(op="propose", repository=name, task=task, head=head, action=action, result="error", reasons=[reason])
             return {"result": "error", "reasons": [reason]}
-        log(op="propose", repository=name, task=task, head=head, result="ok", reasons=[], **done)
-        return {"result": "ok", "head": head, **done}
+        result = "dry-run" if dry else "ok"
+        log(op="propose", repository=name, task=task, head=head, result=result, reasons=[], **done)
+        return {"result": result, "head": head, **done}
+
+    def rehearse_proposal(self, name: str, branch: str, request: dict) -> dict:
+        """A dry run's open or close: the token it would act with, minted
+        to show the installation grants it, and nothing done with it."""
+        self.proposal_api(name)
+        return {"action": request["action"]}
 
     def proposal_api(self, name: str, write: bool = True):
         """A REST caller for the repository, with a token for its pull
