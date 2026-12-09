@@ -1391,10 +1391,12 @@ in
         inherit nixpkgs;
         root = ./fleet/fixtures/example;
       };
+      # Each file records the hash of the reusable workflows it calls.
       files = example.fleetRender {
         rev = "0123456789abcdef0123456789abcdef01234567";
-        hash = "0";
       };
+      calledHash =
+        path: lib.head (builtins.match ".*# nixos-modules-workflows: ([0-9a-f]+)\n.*" files.${path});
       # A fleet whose deploy branches move from outside GitHub Actions gets
       # only the check workflow, which can't push or read a secret.
       external = self.lib.mkFleet {
@@ -1444,6 +1446,7 @@ in
               ];
             }
           && example.ci.autoTargets == [ ]
+          && calledHash ".github/workflows/check.yaml" != calledHash ".github/workflows/cve-scan.yaml"
           && files ? ".github/workflows/deploy.yaml"
           && !(promoterFiles ? ".github/workflows/deploy.yaml")
           && promoterFiles ? ".github/workflows/promote.yaml"
