@@ -381,10 +381,17 @@ def unsettled(node: str, cluster: Cluster, workloads, baseline_unready=()) -> li
     return out
 
 
+def reported_since(hs: dict) -> int:
+    """How recent a moved host's report must be to count: from after the
+    promoter moved it. A host a person moved was moved before the promoter
+    knew, so any trusted report counts, as when the roll adopted it."""
+    return 0 if hs.get("outside") else hs["advancedAt"]
+
+
 def flight_state(view: NodeView | None, hs: dict, target: str) -> str:
     """Where an in-flight host is, for its time budget: deploy, lock, drain,
     boot or ready."""
-    if view is None or not view.trusted or view.reported_at < hs["advancedAt"]:
+    if view is None or not view.trusted or view.reported_at < reported_since(hs):
         return "deploy"
     rebooted = view.boot_id != hs.get("bootId")
     if rebooted and (not view.ready or "pending" in (view.ann("trial"), view.ann("boot-check"))):
@@ -642,7 +649,7 @@ def plan_step(s: Snapshot) -> Action:
         if view is not None and view.trusted and view.ann("readiness") == "failed":
             return Action("halt", host, f"readiness failed: {view.ann('readiness-failing')}", {"state": "ready"})
         if hs.get("settledAt"):
-            why = host_problems(view, want, hs["advancedAt"], () if host in s.lane else gated, s.now)
+            why = host_problems(view, want, reported_since(hs), () if host in s.lane else gated, s.now)
             if why:
                 since = hs.get("watchSince") or s.now
                 if s.now - since >= 60 * plan["budgets"]["watchGrace"]:
@@ -656,7 +663,7 @@ def plan_step(s: Snapshot) -> Action:
         hs = hosts_state[host]
         want = hs.get("branch", target)
         view = s.nodes.get(host)
-        why = host_problems(view, want, hs["advancedAt"], () if host in s.lane else gated, s.now)
+        why = host_problems(view, want, reported_since(hs), () if host in s.lane else gated, s.now)
         node = plan["hosts"][host]["node"]
         if not why:
             why = unsettled(node, s.cluster, hs.get("workloads", []), s.state.get("baseline", {}).get("unready", []))

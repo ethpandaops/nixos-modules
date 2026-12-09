@@ -599,24 +599,34 @@ class Step(unittest.TestCase):
 
     def test_a_host_a_person_moved_to_the_target_counts_only_once_it_runs_it(self):
         # Every branch pushed to the target by hand; large-1 hasn't taken it.
+        # The reports are from before the run, as the reporter writes every 10 minutes.
         refs = {h: TARGET for h in PROD}
-        nodes = {**{h: node(PLAN["hosts"][h]["node"]) for h in PROD}, "p-large-1": node("large-1", revision=OLD)}
+        nodes = {**{h: node(PLAN["hosts"][h]["node"], reported=NOW - 300) for h in PROD}, "p-large-1": node("large-1", revision=OLD, reported=NOW - 300)}
         s = snapshot(refs=refs, nodes=nodes)
         adopted, a = self.adopt_all(s)
         self.assertEqual(adopted, {h: h != "p-large-1" for h in PROD})
+        # The hosts already settled stay settled on the same reports.
         self.assertEqual((a.kind, a.host, a.data.get("state")), ("wait", "p-large-1", "deploy"))
         self.assertIn(f"runs {OLD[:12]}", a.reason)
-        # Once it reports the target since it was found, it settles, and only then does the environment converge.
+        # Once it reports the target, it settles, and only then does the environment converge.
         s.now = NOW + 60
         s.nodes["p-large-1"] = logic.NodeView("large-1", node("large-1", reported=s.now))
         self.assertEqual((logic.plan_step(s).kind, logic.plan_step(s).host), ("settle", "p-large-1"))
         s.state["hosts"]["p-large-1"]["settledAt"] = s.now
         self.assertEqual(logic.plan_step(s).kind, "converge")
 
+    def test_a_report_from_before_the_move_counts_only_for_a_host_a_person_moved(self):
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+        nodes = {**nodes_on(OLD), "p-small-1": node("small-1", reported=NOW - 900)}
+        for hs, kind in ((moved(at=NOW - 600, boot_id="boot-1"), "wait"), (moved(at=NOW - 600, boot_id="boot-1", outside=True), "settle")):
+            a = logic.plan_step(snapshot(hosts={"p-small-1": hs}, refs=refs, nodes=nodes))
+            self.assertEqual((a.kind, a.host), (kind, "p-small-1"), hs)
+        self.assertEqual(a.reason, "back on its branch's commit")
+
     def test_a_branch_a_person_pushed_past_the_target_is_watched_on_its_own_commit(self):
         # The canary's branch is past the target, the rest behind it.
         refs = {**{h: OLD for h in PROD}, "p-small-1": NEWER}
-        nodes = {**nodes_on(OLD), "p-small-1": node("small-1", revision=NEWER)}
+        nodes = {**nodes_on(OLD), "p-small-1": node("small-1", revision=NEWER, reported=NOW - 300)}
         s = snapshot(refs=refs, nodes=nodes, past={"p-small-1"}, classes={"p-server": "reboot", "p-large-1": "reboot"})
         adopted, a = self.adopt_all(s)
         self.assertEqual(adopted, {"p-small-1": True})

@@ -87,7 +87,7 @@ def fp(**over):
     }
 
 
-def node(name, revision, rollbacks=0, readiness="ok"):
+def node(name, revision, rollbacks=0, readiness="ok", age=0):
     ann = {
         "revision": revision,
         "boot-revision": revision,
@@ -100,7 +100,7 @@ def node(name, revision, rollbacks=0, readiness="ok"):
         "kernel": "6.18.4",
         "trial": "none",
         "boot-check": "none",
-        "reported-at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reported-at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age)),
     }
     return {
         "metadata": {"name": name, "annotations": {"nixos.ethpandaops.io/" + k: v for k, v in ann.items()}, "labels": {}},
@@ -462,14 +462,15 @@ class Promote(Fleet):
 
     def moved_by_hand(self, hosts):
         """c2, a commit past c1 whose check passed, on the hosts' branches as
-        a person pushed it, and running on them."""
+        a person pushed it, and running on them, as their reports from 5
+        minutes ago say."""
         c2 = self.commit("by hand", {"README": "fleet 2\n"}, push=True)
         self.write("passed.json", [self.c0, self.c1, c2])
         self.fps[c2] = {h: fp(toplevel="t2", kernel="k2") for h in STAGING + PROD}
         self.write("fingerprints.json", self.fps)
         for h in hosts:
             self.git("push", "-q", "origin", f"{c2}:refs/heads/deploy/{h}")
-        self.set_cluster({h: c2 if h in hosts else self.c0 for h in STAGING + PROD})
+        self.set_cluster({h: c2 if h in hosts else self.c0 for h in STAGING + PROD}, **{h: {"age": 300} for h in STAGING + PROD})
         return c2
 
     def test_a_first_run_on_branches_a_person_pushed_past_the_target_moves_nothing_and_converges(self):
