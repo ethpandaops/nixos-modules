@@ -76,6 +76,7 @@ in
   reboot-trial-boot-md12 = trialTest false "md12";
   reboot-trial-boot-md10 = trialTest false "md10";
   comin-ssh = vmTest ./vm/comin-ssh.nix;
+  initrd-ssh = vmTest ./vm/initrd-ssh.nix;
   banlist = vmTest ./vm/banlist.nix;
   k3s = vmTest ./vm/k3s.nix;
   digitalocean = vmTest ./vm/digitalocean.nix;
