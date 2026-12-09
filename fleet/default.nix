@@ -113,6 +113,7 @@ let
     sops-config = command "sops-config" [ ];
     same-systems = command "same-systems" [ ];
     leak-check = command "leak-check" [ ];
+    published = command "published" [ pkgs.gh ];
     upgrade = command "upgrade" [ ];
     status = command "status" [ pkgs.gh ];
   };

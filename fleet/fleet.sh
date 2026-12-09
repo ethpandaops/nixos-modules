@@ -21,6 +21,8 @@ usage: fleet <command> [args]
   sops-config              .sops.yaml from fleet.nix and host.json
   same-systems <base>      does a change alter any host's system?
   leak-check <checkout>    nothing of this fleet's in what's about to go public
+  published <owner/repo> <dir> [<since>]
+                           what a public repository published on GitHub, for leak-check to read
   upgrade                  the generated workflows and AGENTS.md block, at the locked nixos-modules
   status                   the locked nixos-modules against master, and the generated files
 USAGE
@@ -29,7 +31,7 @@ USAGE
 cmd=${1:-help}
 shift || true
 case "$cmd" in
-init | new-host | secrets | install | deploy | doctor | record | eval-hosts | placeholders | sops-config | same-systems | leak-check | upgrade | status)
+init | new-host | secrets | install | deploy | doctor | record | eval-hosts | placeholders | sops-config | same-systems | leak-check | published | upgrade | status)
   exec "fleet-$cmd" "$@"
   ;;
 help | -h | --help) usage ;;
