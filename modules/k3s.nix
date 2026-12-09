@@ -1,6 +1,7 @@
 # k3s for either role (ethpandaops.k3s), with an etcd guard and snapshots on
-# servers, and the switch inhibitors, rollback guards and checks the deploy
-# module needs. Each cluster sets its own k3s package.
+# servers, the host network settings a CNI needs, and the switch inhibitors,
+# rollback guards and checks the deploy module needs. Each cluster sets its
+# own k3s package.
 {
   config,
   lib,
@@ -118,7 +119,25 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "/run/secrets/k3s-token";
-      description = "k3s --token-file: a path on the node (not a Nix path, which would put the token in the store), required with serverAddr. A server that starts a cluster without one generates it.";
+      description = "k3s --token-file: a path on the node (not a Nix path, which would put the token in the store), required with serverAddr. A server that starts a cluster without one generates it. On an agent, the agent token if the servers set agentTokenFile.";
+    };
+    agentTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/secrets/k3s-agent-token";
+      description = "On a server, k3s --agent-token-file: the token agents join with, which can't join a server. Without it, agents join with the server token, so every agent holds what it takes to join as a server and read the whole cluster. Set it on every server; an agent takes it as its tokenFile.";
+    };
+    cniInterfaces = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [
+        "cni0"
+        "flannel.1"
+      ];
+      example = [
+        "tunl0"
+        "cali+"
+      ];
+      description = "The interfaces pod traffic reaches the node on, which the firewall trusts. The default is k3s's own flannel with its VXLAN backend; with another CNI, list its interfaces.";
     };
     dataDir = lib.mkOption {
       type = lib.types.str;
@@ -191,6 +210,10 @@ in
         message = "ethpandaops.k3s.tokenFile is required with serverAddr: a node can't join without the cluster's token.";
       }
       {
+        assertion = isServer || cfg.agentTokenFile == null;
+        message = "ethpandaops.k3s.agentTokenFile is for servers: an agent joins with the agent token as its tokenFile.";
+      }
+      {
         assertion =
           cfg.dataDir == defaultDataDir
           || (
@@ -218,6 +241,7 @@ in
       nodeTaint = cfg.taints;
       serverAddr = lib.mkIf (cfg.serverAddr != null) cfg.serverAddr;
       tokenFile = cfg.tokenFile;
+      agentTokenFile = cfg.agentTokenFile;
       clusterInit = initsEtcd;
       gracefulNodeShutdown = {
         enable = true;
@@ -226,6 +250,20 @@ in
       };
       extraFlags =
         lib.optional (cfg.dataDir != defaultDataDir) "--data-dir=${cfg.dataDir}" ++ cfg.extraFlags;
+    };
+
+    # networkd removes routes, rules and nexthops it didn't add whenever it
+    # starts or reloads, the CNI's included.
+    systemd.network.config.networkConfig = {
+      ManageForeignRoutes = false;
+      ManageForeignRoutingPolicyRules = false;
+      ManageForeignNextHops = false;
+    };
+    networking.firewall = {
+      trustedInterfaces = cfg.cniInterfaces;
+      # A CNI's paths can be asymmetric (tunnels, hostNetwork pods), which
+      # strict reverse-path filtering drops.
+      checkReversePath = "loose";
     };
 
     systemd.services.k3s = {
