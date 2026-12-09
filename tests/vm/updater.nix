@@ -326,11 +326,11 @@ in
                 machine.succeed(f"echo {content!r} > {w}/{path} && git -C {w} add {path}")
         machine.succeed(f"${git} -C {w} commit -qm {message!r} && git -C {w} push -q origin HEAD:master")
 
-    def nixpkgs(push="refs/heads/nixos-26.11", file="rev"):
+    def nixpkgs(push="refs/heads/nixos-26.11", file="rev", message="next"):
         """A commit on nixpkgs, pushed to the ref, and named in
         /run/updater-test/<file> for the tasks to move flake.lock to."""
         machine.succeed(
-            "${git} -C /tmp/nixpkgs commit -q --allow-empty -m next",
+            f"${git} -C /tmp/nixpkgs commit -q --allow-empty -m {message!r}",
             f"git -C /tmp/nixpkgs push -q /srv/git/NixOS/nixpkgs.git HEAD:{push}",
         )
         rev = machine.succeed("git -C /tmp/nixpkgs rev-parse HEAD").strip()
@@ -363,10 +363,12 @@ in
             "${git} -C /tmp/nixpkgs commit -q --allow-empty -m start",
             "git -C /tmp/nixpkgs push -q /srv/git/NixOS/nixpkgs.git HEAD:refs/heads/master",
         )
-        # A fork's commit, then nixos-26.11 goes on without it.
-        fork_rev = nixpkgs(push="refs/pull/1/head", file="fork-rev")
+        # A fork's commit, then nixos-26.11 goes on without it. (Its own
+        # message: an empty commit on the same parent in the same second
+        # would otherwise be the same commit.)
+        fork_rev = nixpkgs(push="refs/pull/1/head", file="fork-rev", message="a fork's")
         machine.succeed("git -C /tmp/nixpkgs reset -q --hard HEAD~1")
-        nixpkgs()
+        assert nixpkgs() != fork_rev
         for repo in ("fleet-a", "fleet-b"):
             w = f"/tmp/init-{repo}"
             machine.succeed(
