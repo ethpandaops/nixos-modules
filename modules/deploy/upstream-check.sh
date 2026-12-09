@@ -97,13 +97,14 @@ if [ -n "$signed" ]; then
       if [ $((now - noted_at)) -ge 86400 ]; then
         # The commit comin last deployed is what the host runs only while its
         # system is still the current one: a health-check rollback, or a
-        # reboot out of a test deploy, leaves deployed.json behind.
+        # reboot out of a test deploy, leaves deployed.json behind, and a
+        # deploy with boot runs only after the next reboot.
         if [ -z "$deployed" ]; then
           running="what it runs now"
         elif [ "$deployed_system" = "$(readlink -f /run/current-system)" ]; then
           running=${deployed:0:12}
         else
-          running="its current system, which isn't that of ${deployed:0:12}, the commit it last deployed (a rollback or a switch since)"
+          running="its current system, which isn't that of ${deployed:0:12}, the commit it last deployed (which runs from the next boot, or a rollback or a switch came since)"
         fi
         notify_admins warning "Deploy tip isn't signed" \
           "${tip_branch:-the deploy branch} is at ${tip:0:12} (\"$tip_msg\"), which no key this host takes (its allowed signers or GPG keys) signed, so comin won't deploy it: the host keeps running $running. A listed signer deploys it by pushing a commit they signed on top (git commit --allow-empty -S)."

@@ -6,12 +6,15 @@
 # out. If one still fails, try the last system that passed. Keep it only if
 # the checks pass there and the deploy is the cause; if they fail there too,
 # the deploy isn't the cause, so go back to the deployed system. Either way,
-# tell the admins.
+# tell the admins. When comin deployed with boot (the system's switch
+# inhibitors differ, as for a k3s upgrade), the deployed system runs only
+# after a reboot, so nothing is checked or recorded now: nixhost-boot-check
+# checks it after that boot.
 #
 # Some checks (outside: DNS and the git remote) depend on things outside
 # the box. When only they failed, a pass on the older system may just mean
-# an outage ended, so the deployed system gets a second try before the
-# rollback is kept.
+# an outage ended, so the deployed system gets a second try; if it fails
+# again, the rollback is kept only if the older system passes again too.
 #
 # The rollback breaker (breaker.sh) limits that: a kept rollback trips it,
 # and while it's open, or when the last good system's rollback guard differs
@@ -29,17 +32,28 @@
 # Either way it then runs the readiness checks once and records every
 # check's result in /run/nixhost/checks/status.json (write_status).
 #
+# Before it starts on a system, at the start and after each activation, it
+# flushes resolved's caches, so an answer cached earlier can't pass a system
+# whose DNS is broken. The every-minute checks (nixhost-checks) leave the
+# caches alone.
+#
 # Timeouts count uptime, so a clock step during the checks doesn't end them.
 mode=${1:-deploy}
 status=manual
 sha=""
 error=""
+system=""
 if [ "$mode" = deploy ] && [ -r "$RUN_DIR/deployment.json" ]; then
   status=$(jq -r .status "$RUN_DIR/deployment.json")
   sha=$(jq -r .sha "$RUN_DIR/deployment.json")
   error=$(jq -r .error "$RUN_DIR/deployment.json")
+  system=$(jq -r '.system // empty' "$RUN_DIR/deployment.json")
 fi
 current=$(readlink -f /run/current-system)
+if [ "$status" = "done" ] && [ -n "$system" ] && [ "$system" != "$current" ]; then
+  echo "$system was deployed with boot and runs from the next boot, where nixhost-boot-check checks it: nothing to check on $current"
+  exit 0
+fi
 # What was deployed, for the rollback breaker: the commit, or the system.
 deployed=${sha:0:12}
 deployed=${deployed:-${current##*/}}
@@ -57,6 +71,10 @@ uptime_seconds() {
 wait_healthy() {
   local start now name timeout outside outside_until=0
   local -A deadline=()
+  # resolved rereads /etc/hosts at most every 2 s, so let it settle.
+  if resolvectl flush-caches 2>/dev/null; then
+    sleep 3
+  fi
   start=$(uptime_seconds)
   if [ "$mode" = boot ] && [[ " $(</proc/cmdline) " == *" nixhost.trial="* ]]; then
     outside_until=${NIXHOST_OUTSIDE_CHECKS_UNTIL:-0}
@@ -111,6 +129,14 @@ keep_rollback() {
   notify_admins warning "Deploy rolled back" "Rolled back to $last_good; the checks pass again.$boot_note Fix the configuration before the next deploy. Until a deploy passes its health checks, or \`sudo nixhost-breaker reset\`, nothing rolls back by itself."
 }
 
+# back_to_deployed: the checks fail on the last good system too, so the
+# deploy isn't the cause; go back to the deployed system.
+back_to_deployed() {
+  echo "checks fail on $last_good too:$failures; going back to $current"
+  activate "$current"
+  notify_admins critical "Health check failing, not the deploy" "Health check fails on ${sha:0:12} (${deployed_failures# }) and on the previous system (${failures# }), so the deploy isn't the cause; went back to ${sha:0:12}. Check the box and the health check."
+}
+
 wait_healthy || true
 
 now=$(date +%s)
@@ -147,9 +173,7 @@ else
     deployed_local=$local_failures
     activate "$last_good"
     if ! wait_healthy; then
-      echo "checks fail on $last_good too:$failures; going back to $current"
-      activate "$current"
-      notify_admins critical "Health check failing, not the deploy" "Health check fails on ${sha:0:12} (${deployed_failures# }) and on the previous system (${failures# }), so the deploy isn't the cause; went back to ${sha:0:12}. Check the box and the health check."
+      back_to_deployed
     elif [ -n "$deployed_local" ]; then
       ok=1
       keep_rollback
@@ -163,11 +187,14 @@ else
         notify_admins info "Health check recovered" "Health check failed (${deployed_failures# }) after deploying ${sha:0:12}, but passes on it again: something outside the box, not the deploy. Kept ${sha:0:12}."
       else
         echo "checks fail on $current again:$failures; back to $last_good"
+        deployed_failures=$failures
         activate "$last_good"
         if wait_healthy; then
           ok=1
+          keep_rollback
+        else
+          back_to_deployed
         fi
-        keep_rollback
       fi
     fi
   fi
