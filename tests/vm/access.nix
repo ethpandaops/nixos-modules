@@ -80,6 +80,12 @@ in
           client.fail(f"{ssh} dave@server true")
           client.fail(f"{ssh} root@server true")
 
+      with subtest("an agent the client forwards never reaches the server"):
+          agent = "SSH_AUTH_SOCK=/root/agent.sock"
+          client.succeed(f"ssh-agent -a /root/agent.sock && {agent} ssh-add /root/key && {agent} ssh-add -l")
+          out = client.succeed(f"{agent} {ssh} -A alice@server 'echo sock=$SSH_AUTH_SOCK'")
+          assert out.strip() == "sock=", out
+
       with subtest("only public keys are offered, and keys in home directories are ignored"):
           out = client.fail(f"{ssh} -o PubkeyAuthentication=no alice@server true 2>&1")
           assert "Permission denied (publickey)" in out, out
