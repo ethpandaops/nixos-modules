@@ -409,7 +409,9 @@ in
     # once the module lock is in force (nixhost-module-lock-point, from
     # monitoring), so a module the lock refuses shows up as a failing check.
     # It runs once per boot: a switch starts multi-user.target again, which
-    # would otherwise run it again.
+    # would otherwise run it again. Without trials comin may deploy while it
+    # runs: the deploy's check waits for it, and it records a last good
+    # system only for the booted system, while that still runs.
     systemd.services.nixhost-boot-check = lib.mkIf hc.enable {
       description = "Check the box after a boot";
       wantedBy = [ "multi-user.target" ];
