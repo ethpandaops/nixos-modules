@@ -354,16 +354,13 @@ in
             ''
         );
       };
-      # Cached answers from before an activation (resolved's cache, and its
-      # copy of /etc/hosts, reread at most every 2 s) could pass a system
-      # whose DNS is broken, so flush them and let it settle first.
+      # The deploy and boot checks flush resolved's caches before they run
+      # it on a system; the every-minute run reads through them.
       dns = {
         enable = lib.mkDefault (hc.dnsName != null);
         outside = lib.mkDefault true;
         script = lib.mkDefault ''
           name=${lib.escapeShellArg hc.dnsName}
-          resolvectl flush-caches 2>/dev/null || true
-          sleep 3
           if ! timeout 10 getent ahosts "$name" >/dev/null; then
             echo "$name doesn't resolve"
             exit 1
@@ -393,6 +390,8 @@ in
     systemd.services.nixhost-health-check = lib.mkIf hc.enable {
       description = "Check the box after a deployment and roll back if it is broken";
       startLimitIntervalSec = 0;
+      # Not alongside this boot's check, which checks the booted system.
+      after = [ "nixhost-boot-check.service" ];
       # It may switch configurations itself, so a switch must not restart or stop it.
       restartIfChanged = false;
       stopIfChanged = false;

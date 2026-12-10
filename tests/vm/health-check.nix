@@ -5,14 +5,17 @@
 # across a rollback guard change isn't rolled back, and a passing deploy
 # closes the breaker; when the checks fail on both, the deployed system
 # stays; an outage outside the box that ends during the rollback doesn't
-# undo the deploy, but a deploy that breaks DNS is rolled back. The admins
-# hear about each through Discord-style webhooks.
+# undo the deploy, but a deploy that breaks DNS is rolled back. A system
+# comin deploys with boot isn't checked before it runs; comin's next
+# deployment waits for the last one's check and rollback; an outside check
+# that also fails on the older system the second time doesn't roll back.
+# The admins hear about each through Discord-style webhooks.
 { self, lib, ... }:
 {
   name = "health-check";
 
   nodes.machine =
-    { config, ... }:
+    { config, pkgs, ... }:
     {
       imports = [
         self.nixosModules.base
@@ -52,7 +55,38 @@
           url = "http://127.0.0.1:8000/api/webhooks/3/wrong";
         }
       ];
+      # Stands in for DNS or the git remote flapping: while /run/flap names a
+      # system, it fails there, and anywhere else once it has passed before.
+      ethpandaops.checks.upstream = {
+        outside = true;
+        script = ''
+          if [ ! -e /run/flap ]; then
+            exit 0
+          elif [ "$(readlink -f /run/current-system)" = "$(cat /run/flap)" ] || [ -e /run/flap-passed ]; then
+            echo "unreachable"
+            exit 1
+          fi
+          touch /run/flap-passed
+          echo "reachable"
+        '';
+      };
+      # comin's deployer: one deployment after another, each set in comin's
+      # profile (a link to the system, as nix-env --set leaves it) and
+      # activated (with test; the VM's bootloader isn't used), then its
+      # post-deployment command, which it waits for.
+      environment.etc."test-comin".source = pkgs.writeShellScript "test-comin" ''
+        while [ $# -gt 0 ]; do
+          ln -sfn "$1" /nix/var/nix/profiles/system-profiles/comin
+          "$1/bin/switch-to-configuration" test
+          COMIN_STATUS=done COMIN_GIT_SHA="$2" COMIN_GIT_REF=origin/deploy ${config.services.comin.postDeploymentCommand}
+          shift 2
+        done
+      '';
       ethpandaops.rollback.guard.k3s = "1.33";
+      # A switch inhibitor such as the k3s module's: comin deploys a system
+      # whose inhibitors differ with boot instead of switch.
+      system.switch.inhibitors.k3s-version = "1.33.1";
+      specialisation.k3s-patch.configuration.system.switch.inhibitors.k3s-version = lib.mkForce "1.33.2";
       specialisation.guarded.configuration.ethpandaops.rollback.guard.k3s = lib.mkForce "1.34";
       specialisation.broken.configuration.services.openssh.enable = lib.mkForce false;
       specialisation.other.configuration.environment.etc."health-check-test".text = "other";
@@ -68,10 +102,23 @@
       import json
 
       post_deploy = "${nodes.machine.services.comin.postDeploymentCommand}"
+      profile = "/nix/var/nix/profiles/system-profiles/comin"
 
-      def deployed(status, sha):
-          # What comin runs after each deployment; it starts the check without waiting.
-          machine.succeed(f"COMIN_STATUS={status} COMIN_GIT_SHA={sha} COMIN_GIT_REF=origin/deploy {post_deploy}")
+      def deployed(status, sha, wait=True):
+          # What comin runs after it switches to a deployment of the deploy
+          # branch, through its own profile. It waits for the check, rollback
+          # included; wait=False runs it in the background instead.
+          machine.succeed(f"ln -sfn $(readlink -f /run/current-system) {profile}")
+          if wait:
+              machine.succeed(f"COMIN_STATUS={status} COMIN_GIT_SHA={sha} COMIN_GIT_REF=origin/deploy {post_deploy}")
+          else:
+              machine.succeed(f"systemd-run --no-block -E COMIN_STATUS={status} -E COMIN_GIT_SHA={sha} -E COMIN_GIT_REF=origin/deploy {post_deploy}")
+
+      def last_good():
+          return machine.succeed("readlink /var/lib/nixhost-deploy/last-good").strip()
+
+      def metric(name):
+          return machine.succeed(f"awk '$1 == \"{name}\" {{ print $2 }}' /var/lib/node-exporter/nixhost_healthcheck.prom").strip()
 
       def check_finished(result="success"):
           # Polled rather than `systemctl start`, whose bus connection drops
@@ -93,6 +140,7 @@
       # Every minute nixhost-checks rewrites the status file; only the deploy runs here do.
       machine.succeed("systemctl stop nixhost-checks.timer nixhost-checks.service")
       machine.succeed(
+          "mkdir -p /nix/var/nix/profiles/system-profiles",
           "git init -q -b deploy /tmp/work",
           "git -C /tmp/work -c user.name=t -c user.email=t@example.org commit -q --allow-empty -m init",
           "git clone -q --bare /tmp/work /var/lib/remote.git",
@@ -113,7 +161,7 @@
           machine.succeed("grep -qx 'nixhost_healthcheck_ok 1' /var/lib/node-exporter/nixhost_healthcheck.prom")
           status = json.loads(machine.succeed("cat /run/nixhost/checks/status.json"))
           assert status["phase"] == "deploy" and status["health"] == "ok" and status["system"] == good, status
-          assert sorted(status["checks"]) == ["default-route", "dns", "extra", "firewall", "git-remote", "sshd"], status
+          assert sorted(status["checks"]) == ["default-route", "dns", "extra", "firewall", "git-remote", "sshd", "upstream"], status
           assert status["checks"]["dns"]["outside"] and not status["checks"]["sshd"]["outside"], status
 
       with subtest("a deployment that breaks SSH is rolled back"):
@@ -224,7 +272,7 @@
       with subtest("an outage outside the box that ends during the rollback doesn't undo the deploy"):
           # The git remote is gone while the deployed system is checked and back for the older one.
           machine.succeed("mv /var/lib/remote.git /var/lib/remote.git.away")
-          deployed("done", "4444444444444444")
+          deployed("done", "4444444444444444", wait=False)
           machine.wait_until_succeeds("grep -q 'git-remote) after deploying 444444444444; rolling back' /var/lib/notify-sink.log", timeout=120)
           machine.succeed("mv /var/lib/remote.git.away /var/lib/remote.git")
           machine.wait_until_succeeds("grep -q 'passes on it again: something outside the box' /var/lib/notify-sink.log", timeout=180)
@@ -260,6 +308,65 @@
           machine.succeed("grep -qx 'nixhost_healthcheck_ok 0' /var/lib/node-exporter/nixhost_healthcheck.prom")
           machine.succeed("rm /run/fail-health", "nixhost-health-check boot")
           machine.succeed("grep -qx 'nixhost_healthcheck_ok 1' /var/lib/node-exporter/nixhost_healthcheck.prom")
+
+      with subtest("a k3s update comin deploys with boot isn't checked before it runs: nothing is recorded, and the breaker stays open"):
+          # Opened by the deploy that broke DNS, and kept open by the firewall's.
+          assert breaker()["open"] is True
+          running = machine.succeed("readlink -f /run/current-system").strip()
+          before = last_good()
+          last_run = metric("nixhost_healthcheck_last_run_timestamp_seconds")
+          patch = machine.succeed(f"readlink -f {good}/specialisation/k3s-patch").strip()
+          # Its switch inhibitor differs from the running system's, so comin
+          # boots it: its profile, then the bootloader, which this VM doesn't boot from.
+          machine.fail(f"{patch}/bin/switch-to-configuration test")
+          machine.succeed(f"ln -sfn {patch} {profile}")
+          machine.succeed(f"COMIN_STATUS=done COMIN_GIT_SHA=aaaaaaaaaaaaaaaa COMIN_GIT_REF=origin/deploy {post_deploy}")
+          check_finished()
+          machine.succeed(f"journalctl -o cat -u nixhost-health-check | grep -qxF '{patch} was deployed with boot and runs from the next boot, where nixhost-boot-check checks it: nothing to check on {running}'")
+          assert machine.succeed("readlink -f /run/current-system").strip() == running
+          assert json.loads(machine.succeed("cat /var/lib/nixhost-deploy/deployed.json"))["system"] == patch
+          assert last_good() == before
+          assert metric("nixhost_healthcheck_last_run_timestamp_seconds") == last_run
+          b = breaker()
+          assert b["open"] is True and b["reason"] == "rolled back 555555555555", b
+          machine.fail("grep -q 'aaaaaaaaaaaa passed its health checks' /var/lib/notify-sink.log")
+
+      with subtest("comin's next deployment waits for the last one's check and rollback, and gets a check of its own"):
+          machine.succeed("nixhost-breaker reset")
+          running = machine.succeed("readlink -f /run/current-system").strip()
+          broken = machine.succeed(f"readlink -f {good}/specialisation/broken").strip()
+          rollbacks = int(metric("nixhost_healthcheck_rollbacks_total"))
+          # The second deployment, the running system again, comes right after the broken one.
+          machine.succeed(f"/etc/test-comin {broken} bbbbbbbbbbbbbbbb {running} cccccccccccccccc")
+          check_finished()
+          assert machine.succeed("readlink -f /run/current-system").strip() == running
+          assert last_good() == running
+          assert int(metric("nixhost_healthcheck_rollbacks_total")) == rollbacks + 1
+          assert breaker()["open"] is False
+          lines = machine.succeed("cat /var/lib/notify-sink.log").splitlines()
+          def last(text):
+              return max(i for i, line in enumerate(lines) if text in line)
+          # The broken one was checked and rolled back before the next was activated and checked.
+          assert last("sshd) after deploying bbbbbbbbbbbb; rolling back") < last(f"Rolled back to {running}; the checks pass again") < last("The rollback breaker closed: cccccccccccc passed its health checks"), lines
+
+      with subtest("an outside check that fails on the deployed system twice, and on the older one the second time, rolls nothing back"):
+          older = last_good()
+          rollbacks = int(metric("nixhost_healthcheck_rollbacks_total"))
+          # It fails on the deployed system, passes on the older one, then fails everywhere.
+          machine.succeed(f"echo {good} > /run/flap")
+          machine.succeed(f"/etc/test-comin {good} dddddddddddddddd")
+          check_finished("exit-code")
+          journal = machine.succeed("journalctl -o cat -u nixhost-health-check")
+          assert f"only checks that depend on the outside failed on {good}; trying it again" in journal, journal
+          assert f"checks fail on {good} again: upstream; back to {older}" in journal, journal
+          assert f"checks fail on {older} too: upstream; going back to {good}" in journal, journal
+          assert machine.succeed("readlink -f /run/current-system").strip() == good
+          assert last_good() == older
+          assert int(metric("nixhost_healthcheck_rollbacks_total")) == rollbacks
+          assert breaker()["open"] is False
+          [*_, embed] = embeds("Health check failing, not the deploy")
+          assert embed["description"].startswith("Health check fails on dddddddddddd (upstream) and on the previous system (upstream)"), embed
+          machine.succeed("rm /run/flap /run/flap-passed")
 
       with subtest("the lag check sees the remote branch ahead of the deployed commit, and master ahead of deploy"):
           machine.succeed("systemctl start nixhost-deploy-lag.service")
