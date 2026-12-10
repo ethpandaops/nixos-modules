@@ -514,11 +514,10 @@ spec:
 
 ## Change
 
-Pull requests only: `master` needs a green `check`. On master it runs every
-flake check, each VM test as its own job and the rest (the example server,
-formatting, workflow lint and the like) together; on a pull request, the
-ones whose derivation the change alters, since the rest would build what
-master built. `nix flake check -L` runs them all locally on x86_64-linux
-with KVM. A weekly workflow opens a pull request that updates the flake
+Pull requests only: `master` needs a green `check`. It runs every flake
+check, on pull requests and master alike, each VM test as its own job and
+the rest (the example server, formatting, workflow lint and the like)
+together. `nix flake check -L` runs them all locally on x86_64-linux with
+KVM. A weekly workflow opens a pull request that updates the flake
 inputs. Hosts pick up a change when their repo bumps its `nixos-modules`
 lock, which `host-bump-modules` does on a schedule.
