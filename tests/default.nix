@@ -1280,6 +1280,12 @@ in
     paths = lib.attrValues self.packages.x86_64-linux;
   };
 
+  # `fleet` for a Mac evaluates: a Linux-only tool in one of its commands
+  # fails this. Linux runners can't build it, so this doesn't.
+  fleet-darwin = pkgs.writeText "fleet-darwin" (
+    builtins.unsafeDiscardStringContext self.packages.aarch64-darwin.fleet.drvPath
+  );
+
   # The fleet commands' and plans' own tests (tests/fleet): the gate runner,
   # lib.sh, and the commands that decide what CI deploys or passes, each
   # against the inputs that must stop it; and the daily jobs, host-deploy
