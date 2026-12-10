@@ -1,5 +1,7 @@
 # The post-deploy health check, with its real sshd, route, firewall, DNS and
-# git checks: a healthy deployment becomes the last good system; a deployment
+# git checks: without trials the boot check runs after the boot, and a
+# failing one tells the admins; a healthy deployment becomes the last good
+# system; a deployment
 # that breaks SSH is rolled back to it, which opens the rollback breaker; while
 # it's open a failing deploy stays, until `nixhost-breaker reset`; a deploy
 # across a rollback guard change isn't rolled back, and a passing deploy
@@ -8,7 +10,9 @@
 # undo the deploy, but a deploy that breaks DNS is rolled back. A system
 # comin deploys with boot isn't checked before it runs; comin's next
 # deployment waits for the last one's check and rollback; an outside check
-# that also fails on the older system the second time doesn't roll back.
+# that also fails on the older system the second time doesn't roll back. A
+# deployment while the boot check runs is checked after it, and the boot
+# check records nothing once another system runs.
 # The admins hear about each through Discord-style webhooks.
 { self, lib, ... }:
 {
@@ -69,6 +73,11 @@
           touch /run/flap-passed
           echo "reachable"
         '';
+      };
+      # Holds a check back: fails while /run/hold exists, for up to 2 minutes.
+      ethpandaops.checks.hold = {
+        timeout = 120;
+        script = "[ ! -e /run/hold ]";
       };
       # comin's deployer: one deployment after another, each set in comin's
       # profile (a link to the system, as nix-env --set leaves it) and
@@ -137,6 +146,19 @@
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_unit("sshd.service")
       machine.wait_for_unit("notify-sink.service")
+
+      with subtest("without trials, the boot check runs after the boot; failing, it tells the admins and records no last good system"):
+          # The git remote doesn't exist until after this subtest.
+          machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-boot-check | grep -qx failed", timeout=120)
+          assert machine.succeed("systemctl show -p Result --value nixhost-boot-check").strip() == "exit-code"
+          machine.wait_until_succeeds("grep -q 'Health check failing after boot' /var/lib/notify-sink.log")
+          [embed] = embeds("Health check failing after boot")
+          booted = machine.succeed("readlink -f /run/booted-system").strip().split("/")[-1]
+          assert embed["description"].startswith(f"nixhost-boot-check fails (git-remote) on {booted}. "), embed
+          assert {"name": "Severity", "value": "warning", "inline": True} in embed["fields"], embed
+          machine.succeed("grep -qx 'nixhost_healthcheck_ok 0' /var/lib/node-exporter/nixhost_healthcheck.prom")
+          machine.fail("test -e /var/lib/nixhost-deploy/last-good")
+
       # Every minute nixhost-checks rewrites the status file; only the deploy runs here do.
       machine.succeed("systemctl stop nixhost-checks.timer nixhost-checks.service")
       machine.succeed(
@@ -161,7 +183,7 @@
           machine.succeed("grep -qx 'nixhost_healthcheck_ok 1' /var/lib/node-exporter/nixhost_healthcheck.prom")
           status = json.loads(machine.succeed("cat /run/nixhost/checks/status.json"))
           assert status["phase"] == "deploy" and status["health"] == "ok" and status["system"] == good, status
-          assert sorted(status["checks"]) == ["default-route", "dns", "extra", "firewall", "git-remote", "sshd", "upstream"], status
+          assert sorted(status["checks"]) == ["default-route", "dns", "extra", "firewall", "git-remote", "hold", "sshd", "upstream"], status
           assert status["checks"]["dns"]["outside"] and not status["checks"]["sshd"]["outside"], status
 
       with subtest("a deployment that breaks SSH is rolled back"):
@@ -367,6 +389,33 @@
           [*_, embed] = embeds("Health check failing, not the deploy")
           assert embed["description"].startswith("Health check fails on dddddddddddd (upstream) and on the previous system (upstream)"), embed
           machine.succeed("rm /run/flap /run/flap-passed")
+
+      with subtest("comin deploys while the boot check runs: the deploy's check waits for it, and only the deploy's check records a last good system"):
+          booted = machine.succeed("readlink -f /run/booted-system").strip()
+          assert machine.succeed("readlink -f /run/current-system").strip() == booted == good
+          other = machine.succeed(f"readlink -f {good}/specialisation/other").strip()
+          # The boot check starts on the booted system and keeps retrying.
+          machine.succeed("touch /run/hold", "rm /run/nixhost-boot-check.started", "systemctl start --no-block nixhost-boot-check")
+          machine.wait_until_succeeds("journalctl -o cat -u nixhost-boot-check | grep -qE '^checks failing:.* hold[ ;]'", timeout=60)
+          # comin switches to another system and runs its hook meanwhile.
+          machine.succeed(f"{other}/bin/switch-to-configuration test")
+          deployed("done", "eeeeeeeeeeeeeeee", wait=False)
+          machine.wait_until_succeeds("systemctl list-jobs --no-legend nixhost-health-check.service | grep -q waiting", timeout=60)
+          assert machine.succeed("systemctl show -p ActiveState --value nixhost-boot-check").strip() == "activating"
+          machine.succeed("rm /run/hold")
+          machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-boot-check | grep -qxE 'inactive|failed'", timeout=60)
+          assert machine.succeed("systemctl show -p Result --value nixhost-boot-check").strip() == "success"
+          # The deploy's check starts once the boot check has ended (a waiting
+          # job leaves the unit inactive, so check_finished alone won't do).
+          ended = int(machine.succeed("systemctl show -p ExecMainExitTimestampMonotonic --value nixhost-boot-check"))
+          machine.wait_until_succeeds(f"[ $(systemctl show -p ExecMainStartTimestampMonotonic --value nixhost-health-check) -ge {ended} ]", timeout=60)
+          check_finished()
+          boot_journal = machine.succeed("journalctl -o cat -u nixhost-boot-check")
+          assert f"healthy, but {other} runs now, not {good}: recording nothing" in boot_journal, boot_journal
+          assert "as the last good system" not in boot_journal, boot_journal
+          status = json.loads(machine.succeed("cat /run/nixhost/checks/status.json"))
+          assert status["phase"] == "deploy" and status["health"] == "ok" and status["system"] == other, status
+          assert last_good() == other
 
       with subtest("the lag check sees the remote branch ahead of the deployed commit, and master ahead of deploy"):
           machine.succeed("systemctl start nixhost-deploy-lag.service")

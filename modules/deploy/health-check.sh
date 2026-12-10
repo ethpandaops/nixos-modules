@@ -25,9 +25,11 @@
 # boot (nixhost-boot-check, after a boot): the same checks, but it never
 # switches systems. It exits 0 once they pass and 1 when one still fails at
 # its timeout; what follows is up to the unit's OnSuccess= and OnFailure=.
-# On a trial boot (nixhost.trial= on the kernel command line), the outside
-# checks keep being retried until NIXHOST_OUTSIDE_CHECKS_UNTIL seconds of
-# uptime, if that's later, so a short outage doesn't revert a good trial.
+# A pass records the booted system as the last good one, unless a deploy
+# switched to another while it ran (record_good). On a trial boot
+# (nixhost.trial= on the kernel command line), the outside checks keep
+# being retried until NIXHOST_OUTSIDE_CHECKS_UNTIL seconds of uptime, if
+# that's later, so a short outage doesn't revert a good trial.
 #
 # Either way it then runs the readiness checks once and records every
 # check's result in /run/nixhost/checks/status.json (write_status).
@@ -104,8 +106,22 @@ activate() {
 }
 
 # record_good: the running system passed; it's the one to roll back to next
-# time. After a deploy, that closes the rollback breaker.
+# time. After a deploy, that closes the rollback breaker. Nothing is
+# recorded once another system runs, and after a boot only the booted
+# system is: without trials, comin can deploy while the boot check runs or
+# waits to, and that deployment's check, which waits for this one, records
+# what it deployed.
 record_good() {
+  local running
+  running=$(readlink -f /run/current-system)
+  if [ "$running" != "$current" ]; then
+    echo "healthy, but $running runs now, not $current: recording nothing"
+    return
+  fi
+  if [ "$mode" = boot ] && [ "$current" != "$(readlink -f /run/booted-system)" ]; then
+    echo "healthy, but $current isn't the booted system: recording nothing"
+    return
+  fi
   echo "healthy; recording $current as the last good system"
   ln -sfn "$current" "$STATE_DIR/last-good"
   ln -sfn "$current" /nix/var/nix/gcroots/nixhost-last-good

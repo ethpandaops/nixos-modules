@@ -402,15 +402,20 @@ in
       };
     };
 
-    # The same checks after a boot, without the rollback: it exits 0 once they
-    # pass and fails when they still fail at the timeout. Nothing starts it
-    # here; ethpandaops.reboot.trial runs it after every boot and hooks its
-    # OnSuccess= and OnFailure=. It runs once the module lock is in force
-    # (nixhost-module-lock-point, from monitoring), so a module the lock
-    # refuses shows up as a failing check. It runs once per boot: a switch
-    # starts multi-user.target again, which would otherwise run it again.
+    # The same checks after every boot, without the rollback: it exits 0 once
+    # they pass and fails when they still fail at the timeout, and a failure
+    # tells the admins. ethpandaops.reboot.trial replaces that OnFailure= with
+    # its own, which reverts a trial and tells the admins otherwise. It runs
+    # once the module lock is in force (nixhost-module-lock-point, from
+    # monitoring), so a module the lock refuses shows up as a failing check.
+    # It runs once per boot: a switch starts multi-user.target again, which
+    # would otherwise run it again. Without trials comin may deploy while it
+    # runs: the deploy's check waits for it, and it records a last good
+    # system only for the booted system, while that still runs.
     systemd.services.nixhost-boot-check = lib.mkIf hc.enable {
       description = "Check the box after a boot";
+      wantedBy = [ "multi-user.target" ];
+      onFailure = lib.mkDefault [ "nixhost-boot-check-failed.service" ];
       wants = [ "network-online.target" ];
       after = [
         "network-online.target"
@@ -425,6 +430,18 @@ in
         ExecStartPre = "${pkgs.coreutils}/bin/touch /run/nixhost-boot-check.started";
         ExecStart = "${lib.getExe healthCheck} boot";
       };
+    };
+    systemd.services.nixhost-boot-check-failed = lib.mkIf hc.enable {
+      description = "Tell the admins the boot check failed";
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      serviceConfig.Type = "oneshot";
+      script = ''
+        failed=$(journalctl -b -u nixhost-boot-check.service -o cat | sed -n 's/^checks failed after boot: *//p' | tail -n1)
+        booted=$(readlink -f /run/booted-system)
+        ${lib.getExe config.ethpandaops.notify.package} --severity warning --title "Health check failing after boot" admins \
+          "nixhost-boot-check fails''${failed:+ ($failed)} on ''${booted##*/}. Nothing rolls back after a boot, so the box stays up on it: see journalctl -u nixhost-boot-check."
+      '';
     };
 
     # Revision-lag watchdog: is the remote branch ahead of what comin deployed,

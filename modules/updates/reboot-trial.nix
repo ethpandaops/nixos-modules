@@ -312,7 +312,6 @@ in
     };
 
     systemd.services.nixhost-boot-check = {
-      wantedBy = [ "multi-user.target" ];
       after = [ "nixhost-boot.service" ];
       onSuccess = [ "nixhost-boot-confirm.service" ];
       onFailure = [ "nixhost-boot-revert.service" ];
