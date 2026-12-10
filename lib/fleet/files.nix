@@ -5,8 +5,8 @@
 #   workflows, pinned to one revision of it, pointed by fleet.nix (hosts,
 #   runners, mode, which jobs). GitHub reads workflows from the repository
 #   itself and GITHUB_TOKEN can't change them, so they can't come from the
-#   flake input; their logic does (`nix run --inputs-from .`), so a pin only
-#   has to move when the reusable workflows themselves change. With
+#   flake input; their logic does (`nix run --inputs-from .`), so a file's
+#   pin only has to move when a reusable workflow it calls changes. With
 #   ci.writer = "external" it's check alone, and it only reads.
 # - .github/actionlint.yaml: the runner labels fleet.nix names.
 # - AGENTS.md's block between its markers: the rules every fleet shares.
@@ -20,15 +20,56 @@
 let
   source = "ethpandaops/nixos-modules";
   dir = ../../.github/workflows;
-  # What the callers depend on: every reusable workflow they call.
-  wrappers = lib.sort lib.lessThan (
-    lib.filter (f: lib.hasPrefix "host-" f && lib.hasSuffix ".yaml" f) (
-      lib.attrNames (builtins.readDir dir)
-    )
-  );
-  wrappersHash = builtins.hashString "sha256" (
-    lib.concatMapStrings (f: f + "\n" + builtins.readFile (dir + "/${f}")) wrappers
-  );
+
+  # What a generated file depends on, the hash its header records: the
+  # reusable workflows it calls, without their comment lines, which change
+  # nothing they do. A change to one reusable workflow leaves the files that
+  # don't call it in step, and a fleet whose files call none of the changed
+  # ones takes the bump without `fleet upgrade`.
+  calls =
+    body:
+    lib.sort lib.lessThan (
+      lib.unique (
+        map lib.head (
+          lib.filter lib.isList (
+            builtins.split "uses: ${lib.escapeRegex source}/\\.github/workflows/([^@]+)@" body
+          )
+        )
+      )
+    );
+  uncommented =
+    text:
+    lib.concatMapStrings (l: l + "\n") (
+      lib.filter (l: builtins.match "[[:space:]]*#.*" l == null) (lib.splitString "\n" text)
+    );
+  hashOf =
+    path: body:
+    let
+      called = calls body;
+    in
+    # A workflow that seems to call none was misread: its hash would
+    # never change, and checks.workflows would pass it whatever changed.
+    if lib.hasPrefix ".github/workflows/" path && called == [ ] then
+      throw "lib.mkFleet: ${path} calls no reusable workflow of ${source} that files.nix can find"
+    else
+      builtins.hashString "sha256" (
+        lib.concatMapStrings (f: f + "\n" + uncommented (builtins.readFile (dir + "/${f}"))) called
+      );
+
+  # What every file recorded before each recorded only its own: all the
+  # reusable workflows, comments and all. A file that holds it is still in
+  # step while none of them has changed.
+  allWrappersHash =
+    let
+      wrappers = lib.sort lib.lessThan (
+        lib.filter (f: lib.hasPrefix "host-" f && lib.hasSuffix ".yaml" f) (
+          lib.attrNames (builtins.readDir dir)
+        )
+      );
+    in
+    builtins.hashString "sha256" (
+      lib.concatMapStrings (f: f + "\n" + builtins.readFile (dir + "/${f}")) wrappers
+    );
   currentRev = nixos-modules.rev or null;
 
   quote = s: "'${s}'";
@@ -52,7 +93,6 @@ let
   daily =
     {
       rev,
-      hash,
       name,
       cron,
       what,
@@ -66,8 +106,7 @@ let
       lines =
         indent: pairs: lib.concatMapStrings (p: "${indent}${lib.elemAt p 0}: ${lib.elemAt p 1}\n") pairs;
     in
-    header rev hash
-    + ''
+    ''
       # ${what}
       name: ${name}
       on:
@@ -115,14 +154,25 @@ let
   underJobs =
     text: lib.concatMapStrings (l: "  ${l}\n") (lib.splitString "\n" (lib.removeSuffix "\n" text));
 
-  render = args: if external then lib.getAttrs readOnly (renderAll args) else renderAll args;
+  # The files for a pin: each with the hash of what it calls, or with
+  # `hash` when it's given (checks.workflows renders a file again with the
+  # header it holds).
+  render =
+    {
+      rev,
+      hash ? null,
+    }:
+    lib.mapAttrs (path: body: header rev (if hash == null then hashOf path body else hash) + body) (
+      bodies rev
+    );
+  bodies = rev: if external then lib.getAttrs readOnly (bodiesAll rev) else bodiesAll rev;
 
-  renderAll =
-    { rev, hash }:
+  # Each file without its header.
+  bodiesAll =
+    rev:
     {
       ".github/workflows/check.yaml" =
-        header rev hash
-        + (
+        (
           if external then
             ''
               # Every pull request and master commit: host-check holds the
@@ -189,7 +239,7 @@ let
     # Only for environments a person deploys: a choice with no options is a
     # workflow GitHub refuses.
     // lib.optionalAttrs (manualEnvs != [ ]) {
-      ".github/workflows/deploy.yaml" = header rev hash + ''
+      ".github/workflows/deploy.yaml" = ''
         # By hand: every installed host of one environment, to master's tip or
         # the commit given. The commit's check must have passed, and a "manual"
         # environment takes only a commit every installed host of the enabled
@@ -245,7 +295,7 @@ let
     }
     // {
       ".github/workflows/update-nixpkgs.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "update-nixpkgs";
         cron = "17 4 * * *";
         what = "Daily: nixpkgs' newest channel release ci.minAgeHours old or more, built and landed the fleet's way (ci.mode).";
@@ -272,7 +322,7 @@ let
       };
 
       ".github/workflows/bump-modules.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "bump-modules";
         cron = "37 3 * * *";
         what = "Daily: nixos-modules' newest master commit whose check passed and that is ci.minAgeHours old, landed the fleet's way (ci.mode).";
@@ -299,7 +349,7 @@ let
       };
 
       ".github/workflows/refresh-keys.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "refresh-keys";
         cron = "43 5 * * *";
         what = "Daily: keys/<login>.keys from GitHub for the people already listed, posted to CI_WEBHOOK (the run fails without it).";
@@ -328,7 +378,7 @@ let
       };
 
       ".github/workflows/cve-scan.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "cve-scan";
         cron = "47 6 * * *";
         group = "update-nixpkgs";
@@ -352,7 +402,7 @@ let
       };
 
       ".github/workflows/kernel-series.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "kernel-series";
         cron = "13 6 * * *";
         what = "Daily: proposes moving the pinned kernel series once a newer one is at x.y.4 and 3 weeks in the channel.";
@@ -379,7 +429,7 @@ let
       };
 
       ".github/workflows/nixos-release.yaml" = daily {
-        inherit rev hash;
+        inherit rev;
         name = "nixos-release";
         cron = "29 6 * * 1";
         what = "Weekly: a month after the next NixOS release, proposes moving to it, for a person to land.";
@@ -398,14 +448,13 @@ let
       };
 
       ".github/actionlint.yaml" =
-        header rev hash
-        + "# The runner labels fleet.nix names, for actionlint.\n"
+        "# The runner labels fleet.nix names, for actionlint.\n"
         + "self-hosted-runner:\n"
         + "  labels:\n"
         + lib.concatMapStrings (l: "    - ${l}\n") runnerLabels;
     }
     // lib.optionalAttrs ci.promoter {
-      ".github/workflows/promote.yaml" = header rev hash + ''
+      ".github/workflows/promote.yaml" = ''
         # The promoter for the "promoter" environments: one node at a time to
         # the target commit, behind rollout/plan.nix's gates. ${promoteWhen}
         # Each environment's read-only kubeconfig is the secret
@@ -495,17 +544,17 @@ in
 {
   inherit
     render
-    wrappersHash
+    allWrappersHash
     currentRev
     markers
     ;
+  # The hash each file's header should hold now. What a file calls doesn't
+  # depend on the pin.
+  hashes = lib.mapAttrs hashOf (bodies "0");
   files =
     if currentRev == null then
       throw "nixos-modules isn't at a locked revision, so there's nothing to pin the workflows to"
     else
-      render {
-        rev = currentRev;
-        hash = wrappersHash;
-      };
+      render { rev = currentRev; };
   agentsBlock = markers.begin + "\n" + builtins.readFile ../../fleet/agents.md + markers.end + "\n";
 }

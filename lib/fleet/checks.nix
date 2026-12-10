@@ -52,7 +52,7 @@ let
     hostFiles ++ envFiles;
 
   # The generated workflows the repository holds, each by the revision and
-  # wrappers hash its header records.
+  # the hash of the reusable workflows it calls that its header records.
   workflowDir = root + "/.github/workflows";
   headerOf =
     text:
@@ -99,9 +99,8 @@ let
         else if h == null then
           [ "${path} has no generated header" ]
         else
-          lib.optional (
-            h.hash != generated.wrappersHash
-          ) "${path}: the reusable workflows changed after ${builtins.substring 0 12 h.rev}, which it pins"
+          lib.optional (h.hash != generated.hashes.${path} && h.hash != generated.allWrappersHash)
+            "${path}: a reusable workflow it calls changed after ${builtins.substring 0 12 h.rev}, which it pins"
           ++ lib.optional (
             text != (generated.render h).${path}
           ) "${path} isn't what fleet.nix gives now (edited by hand, or fleet.nix changed since)";

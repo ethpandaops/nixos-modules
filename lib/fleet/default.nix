@@ -315,7 +315,8 @@ let
     fleet = fleetView;
     # What `fleet upgrade` writes: { "<path>" = "<text>"; }, pinned to the
     # locked nixos-modules; fleetRender gives them for another pin
-    # ({ rev, hash }), and fleetAgentsBlock is AGENTS.md's shared block.
+    # ({ rev }, and `hash` to record that hash in every file instead of
+    # each one's own), and fleetAgentsBlock is AGENTS.md's shared block.
     fleetFiles = generated.files;
     fleetRender = generated.render;
     fleetAgentsBlock = generated.agentsBlock;
