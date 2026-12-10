@@ -379,11 +379,11 @@ run() {
   else
     env=(-u GH_TOKEN -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT UPDATER_TASK=daily UPDATER_REPOSITORY=fleet-a UPDATER_APPLY=1
       UPDATER_DEFAULT_BRANCH=master UPDATER_PROPOSAL_PREFIX=refs/heads/update/ UPDATER_GIT_URL=https://github.com
-      UPDATER_SUMMARY="$WORK/$case/summary.md" WANT_TOKEN="$READ_TOKEN" ORIGIN="$WORK/$case/origin.git")
+      UPDATER_SUMMARY="$WORK/$case/summary.md" UPDATER_FACTS="$WORK/$case/facts.json" WANT_TOKEN="$READ_TOKEN" ORIGIN="$WORK/$case/origin.git")
   fi
   : >"$JOB_PROBLEMS"
   : >"$WORK/$case/$mode.log"
-  rm -f "$STUB/read-tokens" "$STUB/notices" "$STUB/notice-urls" "$STUB/pr-body.md" "$STUB/proposal-body.md" "$STUB/proposal-issue.md"
+  rm -f "$STUB/read-tokens" "$STUB/notices" "$STUB/notice-urls" "$STUB/pr-body.md" "$STUB/proposal-body.md" "$STUB/proposal-issue.md" "$WORK/$case/facts.json"
   cd "$WORK/$case/$mode" || exit 1
   expect_exit "$want" env "${env[@]}" GH_REPO=example/fleet-a JOB_LOG="$WORK/$case/$mode.log" "$@"
   cd "$WORK" || exit 1
@@ -419,6 +419,13 @@ expect_none() {
     fail_case "commands match /$3/, and mustn't:"
     grep -E -- "$3" "$WORK/$1/$2.log" | sed 's/^/    | /'
   }
+}
+# expect_fact <case> <name> <JSON value, or null for none>: the fact the
+# case's last updater run reported.
+expect_fact() {
+  local got
+  got=$(jq -c --arg name "$2" '.[$name]' "$WORK/$1/facts.json" 2>/dev/null || echo null)
+  [ "$got" = "$3" ] || fail_case "fact $2 is $got, want $3"
 }
 # q <args...>: how the log writes these arguments.
 q() { printf '%q ' "$@" | sed 's/ $//'; }
@@ -562,6 +569,17 @@ if has updater; then
   expect_none modules-push updater '^updater-propose'
   # The checks for its commits share one read token.
   [ "$(wc -l <"$STUB/read-tokens")" = 1 ] || fail_case "asked the pusher for $(wc -l <"$STUB/read-tokens") read tokens, want 1"
+  # Landed, so nothing waits.
+  expect_fact modules-push upstream_check_ok true
+  expect_fact modules-push waiting_since 0
+
+  case_ "bump-modules under the updater with apply off: the push is a dry run, so the fleet still waits"
+  seed modules-dry fleet_nix && checkouts modules-dry
+  run modules-dry updater 0 UPDATER_APPLY=0 bump-modules --build a
+  expect_out 'dry-run'
+  # Since its one commit after the locked one, which passed; no minimum age.
+  expect_fact modules-dry waiting_since "$("$REAL_DATE" -u -d 2026-11-30T00:00:00Z +%s)"
+  expect_fact modules-dry upstream_check_ok true
 
   case_ "UPDATER_PIN_MODULES: the pinned commit, once GitHub says it's on the default branch, and no other looked at"
   seed modules-pin fleet_nix && checkouts modules-pin
@@ -569,6 +587,9 @@ if has updater; then
   expect_line modules-pin updater "gh $(q api "repos/ethpandaops/nixos-modules/compare/master...$MODULES_PIN" --jq .status)"
   expect_line modules-pin updater "nix $(q flake lock --override-input nixos-modules "github:ethpandaops/nixos-modules/$MODULES_PIN")"
   expect_none modules-pin updater 'nixos-modules/commits'
+  # A replay says nothing about what the default branch has now.
+  expect_fact modules-pin waiting_since null
+  expect_fact modules-pin upstream_check_ok null
 fi
 
 if [ -z "${JOBS_RECORD:-}" ]; then
@@ -654,6 +675,78 @@ for mode in $MODES; do
     expect_none modules-unread "$mode" '^(nix flake lock|git push|gh workflow|gh pr|updater-push|updater-propose)'
   done
 done
+
+# The facts under the updater, on a default branch with more history than
+# the other cases': newest first, a commit whose check still runs, one whose
+# check failed (both newer than the minimum age), the new commit, one that
+# passed, one that failed, the locked one, and an older one that passed.
+# The fleet has waited since the oldest commit after its locked one that
+# passed (not the newest, nor one that failed, nor the locked one or older)
+# was 24 hours old; the newest completed check, past the one still running,
+# failed.
+if [ -z "${JOBS_RECORD:-}" ]; then
+  epoch() { "$REAL_DATE" -u -d "$1" +%s; }
+  C_RUNNING=$(sha b) C_RED=$(sha c) C_PASSED=$(sha d) C_FAILED=$(sha e) C_ANCIENT=$(sha f)
+  locked_at=$(epoch 2026-11-27T00:00:00Z)
+  api repos/ethpandaops/nixos-modules/commits "$(
+    for c in "$C_RUNNING 2026-12-01T10:00:00Z" "$C_RED 2026-12-01T06:00:00Z" "$MODULES_NEW 2026-11-30T00:00:00Z" \
+      "$C_PASSED 2026-11-28T18:00:00Z" "$C_FAILED 2026-11-28T00:00:00Z" "$MODULES_OLD 2026-11-27T00:00:00Z" "$C_ANCIENT 2026-11-20T00:00:00Z"; do
+      jq -nc --arg sha "${c% *}" --arg date "${c#* }" '{sha: $sha, commit: {committer: {date: $date}}}'
+    done | jq -sc .
+  )"
+  checks() { api "repos/ethpandaops/nixos-modules/commits/$1/check-runs" "$(jq -nc --argjson c "$2" '{check_runs: [$c[] | {conclusion: .}]}')"; }
+  checks "$C_RUNNING" '[null]'
+  checks "$C_RED" '["failure"]'
+  checks "$C_PASSED" '["failure", "success"]'
+  checks "$C_FAILED" '["failure"]'
+  checks "$MODULES_OLD" '["success"]'
+  checks "$C_ANCIENT" '["success"]'
+  epoch 2026-11-30T00:00:00Z >"$STUB/modified.$MODULES_NEW"
+  locked_nov27() { jq --argjson t "$locked_at" '.nodes["nixos-modules"].locked.lastModified = $t' flake.lock >lock.new && mv lock.new flake.lock; }
+  seed modules-waiting locked_nov27 && checkouts modules-waiting
+  waited=$(($(epoch 2026-11-28T18:00:00Z) + 24 * 3600))
+
+  if has gha; then
+    case_ "bump-modules in GitHub Actions looks up no facts"
+    run modules-waiting gha 0 bump-modules --build a --mode pr --min-age-hours 24
+    expect_none modules-waiting gha 'per_page=20|since='
+    for c in "$C_RUNNING" "$C_RED" "$C_PASSED" "$C_FAILED"; do expect_none modules-waiting gha "commits/$c"; done
+  fi
+  if has updater; then
+    case_ "bump-modules under the updater, proposing: waiting since the oldest newer commit that passed was old enough, and master red"
+    run modules-waiting updater 0 bump-modules --build a --mode pr --min-age-hours 24
+    expect_part modules-waiting updater "updater-propose $(q --task daily --head "refs/heads/update/bump-nixos-modules-${MODULES_NEW:0:12}" --base master --title)"
+    expect_fact modules-waiting waiting_since "$waited"
+    expect_fact modules-waiting upstream_check_ok false
+    expect_out "the newest completed check failed, at ${C_RED:0:12}"
+
+    case_ "bump-modules under the updater, its proposal open: still waiting since then"
+    git -C "$WORK/modules-waiting/updater" checkout -q -f --detach refs/remotes/origin/master
+    run modules-waiting updater 0 bump-modules --build a --mode pr --min-age-hours 24
+    expect_out "already has ${MODULES_NEW:0:12}"
+    expect_fact modules-waiting waiting_since "$waited"
+    expect_fact modules-waiting upstream_check_ok false
+
+    for c in "$C_RED" "$C_FAILED"; do
+      case_ "bump-modules under the updater, GitHub not answering for ${c:0:12}'s checks: that fact left out, and the bump goes on"
+      git -C "$WORK/modules-waiting/updater" checkout -q -f --detach refs/remotes/origin/master
+      touch "$STUB/api/repos_ethpandaops_nixos-modules_commits_${c}_check-runs.json.fail"
+      run modules-waiting updater 0 bump-modules --build a --mode pr --min-age-hours 24
+      rm "$STUB/api/repos_ethpandaops_nixos-modules_commits_${c}_check-runs.json.fail"
+      expect_out "::warning::couldn't read the check runs of ethpandaops/nixos-modules commit ${c:0:12}"
+      expect_out "already has ${MODULES_NEW:0:12}"
+      if [ "$c" = "$C_RED" ]; then
+        expect_fact modules-waiting upstream_check_ok null
+        expect_fact modules-waiting waiting_since "$waited"
+      else
+        expect_fact modules-waiting upstream_check_ok false
+        expect_fact modules-waiting waiting_since null
+      fi
+    done
+  fi
+  rm "$STUB/modified.$MODULES_NEW"
+  api repos/ethpandaops/nixos-modules/commits "[{\"sha\": \"$MODULES_NEW\", \"commit\": {\"committer\": {\"date\": \"2026-11-30T00:00:00Z\"}}}]"
+fi
 
 # ---------------------------------------------------------------- refresh-keys
 

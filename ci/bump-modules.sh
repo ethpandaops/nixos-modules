@@ -17,6 +17,21 @@
 # bump is proposed instead, in either mode, for a person to run
 # `fleet upgrade` on its branch and merge it.
 #
+# Under the updater a run also reports two facts for its task's metrics
+# (lib.sh's updater_fact), which GitHub Actions has nowhere to put and so
+# doesn't look up:
+# - upstream_check_ok: whether the newest completed check on the repo's
+#   default branch passed, whatever its age. While it's red, no fleet takes
+#   anything newer than the last commit that passed.
+# - waiting_since: since when the fleet could have taken a newer commit than
+#   it has: the commit date of the oldest commit after the locked one whose
+#   check passed, plus --min-age-hours. 0 when there's none, or when this run
+#   lands it. A proposal waiting for a person, a person closing it, or a run
+#   failing all leave it where it was, so it says how long the fleet has
+#   gone without, across every proposal that came and went.
+# A fact GitHub doesn't answer for is left out, with a warning: the bump
+# doesn't depend on it. A pinned run reports neither.
+#
 # UPDATER_NOW (epoch seconds) is the clock the age is measured at, and
 # UPDATER_PIN_MODULES the commit to take instead of looking for one (it has
 # to be on the repo's default branch), so a run can be replayed at its
@@ -56,6 +71,79 @@ while [ "$#" -gt 0 ]; do
 done
 read -r -a hosts <<<"$build"
 
+# check_verdict <commit>: success when one of the commit's check runs passed
+# (a re-run that passed counts, as it does for the commit the bump takes),
+# failure when they all completed otherwise, nothing while none has
+# completed.
+check_verdict() {
+  gh api "repos/$repo/commits/$1/check-runs?check_name=check" \
+    --jq '[.check_runs[] | select(.conclusion != null) | .conclusion]
+      | if length == 0 then empty elif any(. == "success") then "success" else "failure" end'
+}
+
+# report_upstream: upstream_check_ok, from the newest of the default
+# branch's commits whose check has completed.
+report_upstream() {
+  local shas sha verdict
+  if ! shas=$(gh api "repos/$repo/commits?sha=$default&per_page=20" --jq '.[].sha'); then
+    echo "::warning::couldn't read $repo's newest $default commits, so whether its check passes isn't reported"
+    return 0
+  fi
+  while read -r sha; do
+    [ -n "$sha" ] || continue
+    if ! verdict=$(check_verdict "$sha"); then
+      echo "::warning::couldn't read the check runs of $repo commit ${sha:0:12}, so whether its check passes isn't reported"
+      return 0
+    fi
+    case "$verdict" in
+    success)
+      echo "$repo $default: the newest completed check passed, at ${sha:0:12}"
+      updater_fact upstream_check_ok true
+      return 0
+      ;;
+    failure)
+      echo "$repo $default: the newest completed check failed, at ${sha:0:12}"
+      updater_fact upstream_check_ok false
+      return 0
+      ;;
+    esac
+  done <<<"$shas"
+  echo "::warning::none of $repo's newest $default commits has a completed check, so whether it passes isn't reported"
+}
+
+# report_waiting <commit time of the locked one> <new commit> <its commit
+# date>: waiting_since, from the oldest commit after the locked one whose
+# check passed, which at the latest is the new one.
+report_waiting() {
+  local locked_at=$1 new=$2 new_date=$3 since list committed sha at verdict
+  if [ "$(date -u -d "$new_date" +%s)" -le "$locked_at" ]; then
+    updater_fact waiting_since 0
+    return 0
+  fi
+  since=$(date -u -d "@$locked_at" +%Y-%m-%dT%H:%M:%SZ)
+  if ! list=$(gh api "repos/$repo/commits?sha=$default&since=$since&until=$cutoff&per_page=100" --paginate \
+    --jq '.[] | "\(.commit.committer.date) \(.sha)"'); then
+    echo "::warning::couldn't read $repo's $default commits since ${since}, so since when the fleet could take one isn't reported"
+    return 0
+  fi
+  while read -r committed sha; do
+    [ -n "$sha" ] || continue
+    at=$(date -u -d "$committed" +%s)
+    { [ "$at" -gt "$locked_at" ] && [[ $committed < "$cutoff" || $committed == "$cutoff" ]]; } || continue
+    if [ "$sha" != "$new" ]; then
+      if ! verdict=$(check_verdict "$sha"); then
+        echo "::warning::couldn't read the check runs of $repo commit ${sha:0:12}, so since when the fleet could take one isn't reported"
+        return 0
+      fi
+      [ "$verdict" = success ] || continue
+    fi
+    updater_fact waiting_since "$((at + min_age * 3600))"
+    return 0
+  done < <(sort <<<"$list")
+  # The listing missed the new one: it's there all the same.
+  updater_fact waiting_since "$(($(date -u -d "$new_date" +%s) + min_age * 3600))"
+}
+
 # A pull request lands nothing; a push to the branch deploys.
 [ "$mode" = pr ] || placeholders error
 gh_token
@@ -86,6 +174,17 @@ else
       break
     fi
   done <<<"$commits"
+fi
+reporting=false
+if [ -z "${UPDATER_PIN_MODULES:-}" ] && updater_facts; then
+  reporting=true
+  report_upstream
+  if [ -z "$new_rev" ] || [ "$new_rev" = "$old_rev" ]; then
+    updater_fact waiting_since 0
+  else
+    # committed is the new commit's: the loop stopped at it.
+    report_waiting "$old_modified" "$new_rev" "$committed"
+  fi
 fi
 if [ -z "$new_rev" ]; then
   echo "::warning::no commit on $repo $default with a passing check among the last 30 that are $min_age hours old or more"
@@ -177,4 +276,8 @@ if [ "${#stale[@]}" -gt 0 ]; then
   propose "$mode" "$branch" "$message" "$pr_branch"
 else
   land "$mode" "$branch" "$message" "$pr_branch"
+  # Pushed, the fleet has what it could take; a pull request waits.
+  if $reporting && [ "$mode" = push ] && [ -z "${dry_run:-}" ]; then
+    updater_fact waiting_since 0
+  fi
 fi
