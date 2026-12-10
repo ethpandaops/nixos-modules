@@ -71,6 +71,9 @@ leak checks). A new fleet starts with
 `nix run github:ethpandaops/nixos-modules#fleet -- init <owner>/nixos-<name>`.
 [fleet/README.md](fleet/README.md) has the layout, the setup steps, moving
 an existing fleet over, and the rule every check keeps.
+[docs/recovery.md](docs/recovery.md) is for when a host needs a person:
+it won't boot, a disk failed, its host key is gone, or the updater host
+has to be rebuilt.
 
 ## Host repo CI
 
