@@ -13,7 +13,9 @@
 # - every write goes through the pusher: updater-push for refs (land,
 #   propose, and a deploy branch with the system built for it),
 #   updater-propose for pull requests and issues. An App's push starts
-#   workflows by itself, so nothing dispatches check.
+#   workflows by itself, so nothing dispatches check;
+# - a job may report facts for its task's metrics (updater_fact), which
+#   GitHub Actions has nowhere to put, so it doesn't look them up there.
 # Without UPDATER_TASK each of these does exactly what it did before.
 #
 # Inputs a run can be replayed at, in either place: UPDATER_NOW (epoch
@@ -491,6 +493,25 @@ updater_retire() {
     updater-propose --task "$UPDATER_TASK" --close --head "refs/heads/$short" --base "$branch" --comment "$comment" </dev/null || return 1
     updater_push "refs/heads/$short" "$sha" "" || return 1
   done 3<<<"$refs"
+}
+
+# updater_facts: whether this run can report facts (under the updater,
+# which gives it UPDATER_FACTS).
+updater_facts() {
+  [ -n "${UPDATER_TASK:-}" ] && [ -n "${UPDATER_FACTS:-}" ]
+}
+
+# updater_fact <name> <JSON value>: a fact for the task's metrics, in
+# UPDATER_FACTS, replacing any earlier value of the same name;
+# nixosModules.updater's metrics.sh says which it reads. Nothing outside the
+# updater.
+updater_fact() {
+  local facts
+  updater_facts || return 0
+  facts=$(jq -cs --arg name "$1" --argjson value "$2" \
+    '(.[0] // {} | if type == "object" then . else {} end) + {($name): $value}' "$UPDATER_FACTS" 2>/dev/null) ||
+    facts=$(jq -nc --arg name "$1" --argjson value "$2" '{($name): $value}')
+  printf '%s\n' "$facts" >"$UPDATER_FACTS"
 }
 
 # commit_as_bot <message file> [paths...]: commit as github-actions[bot].

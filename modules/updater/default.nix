@@ -29,7 +29,8 @@
 #     the hold file is on the default branch, the pusher refuses every push.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
-#     outcome, and the pusher's turns the refusals it counted into
+#     outcome and the facts its command reported (metrics.sh), and the
+#     pusher's turns the refusals it counted into
 #     updater_pusher_refusals_total.
 #
 # The jobs' code comes from the repositories they govern, so the trust line
@@ -348,7 +349,7 @@ let
           "run"
           ".#update"
         ];
-        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary), GH_REPO (the slug), and <name>_FILE for each of its credentials.";
+        description = "What to run in the checkout, at the default branch's tip, as the repository's user, such as one of this flake's daily jobs (ci/, which `ci/lib.sh` runs through the pusher when UPDATER_TASK is set). It calls `updater-push` for each ref it wants moved, `updater-propose` to open, update or close a proposal's pull request, and `updater-read-token` for a token to read the repository with. It sees UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (1 or 0), UPDATER_DEFAULT_BRANCH, UPDATER_PROPOSAL_PREFIX (empty for none), UPDATER_SUMMARY (a file in the task's state directory for the run's summary), UPDATER_FACTS (a file there for one JSON object of facts for the task's metrics, such as bump-modules' waiting_since and upstream_check_ok, which become updater_waiting_since_timestamp_seconds and updater_upstream_check_ok), GH_REPO (the slug), and <name>_FILE for each of its credentials.";
       };
       schedule = lib.mkOption {
         type = lib.types.str;

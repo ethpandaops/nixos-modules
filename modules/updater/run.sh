@@ -5,7 +5,9 @@
 # at that tip with updater-push and updater-propose on PATH, then writes what
 # happened to outcome.json beside the checkout for the unit's ExecStopPost.
 # The command may write the run's summary to UPDATER_SUMMARY, summary.md
-# beside it, emptied at each run's start.
+# beside it, and facts for the task's metrics to UPDATER_FACTS, facts.json
+# beside it (one JSON object; metrics.sh says which it reads), each emptied
+# at each run's start.
 #
 # The unit sets UPDATER_REPOSITORY, UPDATER_TASK, UPDATER_APPLY (0 or 1),
 # UPDATER_REMOTE, UPDATER_GIT_URL, UPDATER_DEFAULT_BRANCH,
@@ -17,10 +19,12 @@ checkout=$dir/checkout
 outcome=$dir/outcome.json
 answers=$dir/answers.jsonl
 summary=$dir/summary.md
+facts=$dir/facts.json
 mkdir -p "$dir"
 rm -f "$outcome"
 : >"$answers"
 : >"$summary"
+: >"$facts"
 
 read_sha=""
 installation_ok=false
@@ -30,12 +34,18 @@ written=false
 
 # finish <outcome>: write outcome.json and exit with the outcome's status.
 finish() {
-  local result=$1 recorded
+  local result=$1 recorded reported
   # updater-push appends one JSON object per push it asked for.
   if ! recorded=$(jq -cs '.' "$answers" 2>/dev/null); then
     echo "updater-run: $answers isn't JSON lines" >&2
     recorded='[]'
     result=error
+  fi
+  # The command's facts, if it wrote any: the run's outcome doesn't depend
+  # on them.
+  if ! reported=$(jq -cs 'if length == 0 then {} elif length == 1 and (.[0] | type) == "object" then .[0] else error("not one object") end' "$facts" 2>/dev/null); then
+    echo "updater-run: $facts isn't one JSON object; its facts are left out" >&2
+    reported='{}'
   fi
   jq -n \
     --arg repository "$UPDATER_REPOSITORY" \
@@ -47,10 +57,12 @@ finish() {
     --argjson installation_ok "$installation_ok" \
     --argjson status "$status" \
     --argjson answers "$recorded" \
+    --argjson facts "$reported" \
     --argjson finished "$(date +%s)" \
     '{repository: $repository, task: $task, read: (if $read == "" then null else $read end),
       outcome: $outcome, apply: $apply, hold: $hold, installation_ok: $installation_ok,
-      command_status: $status, pushes: ($answers | length), answers: $answers, finished: $finished}' \
+      command_status: $status, pushes: ($answers | length), answers: $answers, facts: $facts,
+      finished: $finished}' \
     >"$outcome.tmp"
   mv -f "$outcome.tmp" "$outcome"
   written=true
@@ -102,7 +114,7 @@ git -C "$checkout" checkout --quiet --force --detach "$read_sha"
 git -C "$checkout" clean -ffdxq
 
 set +e
-(cd "$checkout" && UPDATER_ANSWERS=$answers UPDATER_SUMMARY=$summary "$@")
+(cd "$checkout" && UPDATER_ANSWERS=$answers UPDATER_SUMMARY=$summary UPDATER_FACTS=$facts "$@")
 status=$?
 set -e
 

@@ -24,7 +24,9 @@
 # <name>_FILE, but no credential's file, nor b's credential while b's task
 # runs; a user outside group updater can't connect, and one in it that's no
 # repository's is refused; the metrics carry only repository and task
-# labels, and a failed run keeps the last success.
+# labels, and a failed run keeps the last success; the facts a task reports
+# become metrics, a malformed one is left out, and a held or failed run
+# keeps the last.
 {
   self,
   pkgs,
@@ -112,6 +114,16 @@ let
     echo "changed by a task" >README
     git commit -qam "README: outside the task's paths"
     updater-push --ref refs/heads/master --new HEAD
+  '';
+
+  # Reports /run/updater-test/facts.json as its facts, when it's there, and
+  # fails while /run/updater-test/facts-fail exists; it pushes nothing.
+  facts = script "test-facts" ''
+    if [ -e /run/updater-test/facts.json ]; then cp /run/updater-test/facts.json "$UPDATER_FACTS"; fi
+    if [ -e /run/updater-test/facts-fail ]; then
+      echo "failing, as the test asks" >&2
+      exit 1
+    fi
   '';
 
   # A "system" built through the daemon from the checkout's commit, as a
@@ -205,6 +217,7 @@ in
           sneak = task sneak;
           fork = task fork;
           smuggle = task smuggle;
+          facts = task facts;
           late = task late // {
             refs = [ "refs/heads/update/*" ];
             proposalPrefix = "refs/heads/update/";
@@ -290,6 +303,7 @@ in
   testScript = ''
     import json
     import re
+    import shlex
 
     def value(text, series):
         m = re.search("^" + re.escape(series) + r" (\S+)$", text, re.M)
@@ -569,6 +583,72 @@ in
         assert value(out, 'updater_outcome{repository="a",task="bump",outcome="error"}') == 1, out
         assert value(out, 'updater_hold{repository="a",task="bump"}') == 0, out
         machine.succeed("rm /run/updater-test/fail")
+
+    with subtest("a task's facts become metrics; a malformed one is left out, and a held or failed run keeps the last"):
+        waiting_series = 'updater_waiting_since_timestamp_seconds{repository="a",task="facts"}'
+        upstream_series = 'updater_upstream_check_ok{repository="a",task="facts"}'
+
+        def report(text):
+            """The facts the task's next runs report: JSON text, or None for none."""
+            if text is None:
+                machine.succeed("rm -f /run/updater-test/facts.json")
+            else:
+                machine.succeed(f"printf '%s' {shlex.quote(text)} > /run/updater-test/facts.json")
+
+        def facts_run(want):
+            o = run("a", "facts", ok=want != "error")
+            assert o["outcome"] == want, o
+            return o, metrics("updater-a-facts")
+
+        now = int(machine.succeed("date +%s"))
+        waiting = now - 3 * 86400
+        report(json.dumps({"waiting_since": waiting, "upstream_check_ok": False}))
+        o, out = facts_run("idle")
+        assert o["facts"] == {"waiting_since": waiting, "upstream_check_ok": False}, o
+        assert value(out, waiting_series) == waiting, out
+        assert value(out, upstream_series) == 0, out
+
+        # A failed run that reported nothing keeps them, and so does a held
+        # one, which runs nothing.
+        report(None)
+        machine.succeed("touch /run/updater-test/facts-fail")
+        o, out = facts_run("error")
+        assert o["facts"] == {}, o
+        assert value(out, waiting_series) == waiting, out
+        assert value(out, upstream_series) == 0, out
+        machine.succeed("rm /run/updater-test/facts-fail")
+        as_root_on("fleet-a", {".hold": "holding"}, "hold")
+        o, out = facts_run("held")
+        assert value(out, waiting_series) == waiting, out
+        assert value(out, upstream_series) == 0, out
+        as_root_on("fleet-a", {".hold": None}, "unhold")
+
+        # A run that succeeds reporting nothing has nothing: the file the
+        # first run wrote was emptied.
+        o, out = facts_run("idle")
+        assert o["facts"] == {}, o
+        assert "updater_waiting_since_timestamp_seconds" not in out and "updater_upstream_check_ok" not in out, out
+
+        # Malformed facts are left out, and the run succeeds all the same.
+        for text in (
+            json.dumps({"waiting_since": str(waiting), "upstream_check_ok": 1}),
+            json.dumps({"waiting_since": now - 500 * 86400}),
+            json.dumps({"waiting_since": now + 86400}),
+            json.dumps({"waiting_since": waiting + 0.5}),
+            "not JSON",
+            json.dumps([{"waiting_since": waiting}]),
+        ):
+            report(text)
+            o, out = facts_run("idle")
+            assert "updater_waiting_since_timestamp_seconds" not in out and "updater_upstream_check_ok" not in out, (text, out)
+        machine.succeed("journalctl -o cat -u updater-a-facts.service | grep -q \"facts.json isn't one JSON object\"")
+
+        # Nothing waiting is 0, and a passing check 1.
+        report(json.dumps({"waiting_since": 0, "upstream_check_ok": True}))
+        o, out = facts_run("idle")
+        assert value(out, waiting_series) == 0, out
+        assert value(out, upstream_series) == 1, out
+        report(None)
 
     with subtest("metrics carry only repository and task labels"):
         for name in machine.succeed("ls /var/lib/node-exporter | grep '^updater'").split():
