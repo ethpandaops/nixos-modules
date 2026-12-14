@@ -225,8 +225,8 @@ in
 
   # The kernel metrics' audit rules: what a host can't combine with them is
   # refused, log shipping alone loads them too, a lock without them warns,
-  # and a locked rule set evaluates, isn't reloaded on a switch, and needs a
-  # reboot when it changes.
+  # a locked rule set evaluates, isn't reloaded on a switch, and needs a
+  # reboot when it changes, and a k3s host knows k3s's BPF loaders.
   # Evaluated, not built.
   kernel-audit =
     let
@@ -287,6 +287,18 @@ in
           lib.elem "etc/systemd/system/audit-rules-nixos.service" locked.ethpandaops.reboot.detect.components
           && !lib.elem "etc/systemd/system/audit-rules-nixos.service" plain.ethpandaops.reboot.detect.components;
         "each rule once with log shipping" = lib.allUnique (host logs).security.audit.rules;
+        # runc loads a BPF program for every container it starts.
+        "a k3s host knows runc, containerd and k3s as BPF loaders, a host without k3s doesn't" =
+          let
+            known = c: c.ethpandaops.monitoring.kernel.bpf.knownLoaders;
+            k3s = host { services.k3s.enable = true; };
+          in
+          lib.subtractLists (known k3s) [
+            "runc"
+            "containerd"
+            "k3s"
+          ] == [ ]
+          && !lib.elem "k3s" (known plain);
       };
       failed =
         lib.attrNames (lib.filterAttrs (_: ok: !ok) results)

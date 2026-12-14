@@ -189,12 +189,22 @@ in
     };
     bpf.knownLoaders = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = lib.optionals config.virtualisation.docker.enable [
-        "runc"
-        "dockerd"
-        "containerd"
-      ];
-      defaultText = lib.literalExpression ''lib.optionals config.virtualisation.docker.enable [ "runc" "dockerd" "containerd" ]'';
+      default =
+        lib.optionals config.virtualisation.docker.enable [
+          "runc"
+          "dockerd"
+          "containerd"
+        ]
+        # k3s's containerd and runc, and k3s itself (the kubelet).
+        ++ lib.optionals config.services.k3s.enable [
+          "runc"
+          "containerd"
+          "k3s"
+        ];
+      defaultText = lib.literalExpression ''
+        lib.optionals config.virtualisation.docker.enable [ "runc" "dockerd" "containerd" ]
+        ++ lib.optionals config.services.k3s.enable [ "runc" "containerd" "k3s" ]
+      '';
       example = [ "tailscaled" ];
       description = ''
         Programs whose BPF loads are expected, by executable name without
