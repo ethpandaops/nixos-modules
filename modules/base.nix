@@ -125,6 +125,19 @@
     "net.ipv4.conf.*.send_redirects" = 0;
   };
 
+  # The virtualisation devices for group kvm alone. systemd's default rules
+  # make /dev/kvm, /dev/vhost-net and /dev/vhost-vsock 0666, so any process,
+  # a service account's or a container's included, can run guests or drive
+  # vhost, whose kernel code is a large, exposed surface. A VMM's user joins
+  # group kvm instead. Each rule repeats static_node, so the static nodes
+  # udev sets up at start, before the modules load, get the same mode; a
+  # later rule's MODE wins over 50-udev-default's.
+  services.udev.extraRules = ''
+    KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"
+    KERNEL=="vhost-net", GROUP="kvm", MODE="0660", OPTIONS+="static_node=vhost-net"
+    KERNEL=="vhost-vsock", GROUP="kvm", MODE="0660", OPTIONS+="static_node=vhost-vsock"
+  '';
+
   # Only people's accounts (group users) use the Nix daemon, besides root and
   # wheel, which srvos trusts. Service accounts can't, which keeps them away
   # from bugs like the 2025 daemon privilege escalations. Add a service's user

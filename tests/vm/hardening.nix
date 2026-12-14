@@ -2,7 +2,7 @@
 # sends ICMP redirects, including those that existed before sysctl ran; an
 # ordinary user can't have the kernel load an unused protocol or tty line
 # discipline; people's accounts can use the Nix daemon and service accounts
-# can't.
+# can't; only group kvm can open the virtualisation devices.
 { self, pkgs, ... }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -69,5 +69,26 @@ in
             " /run/current-system/sw/bin/nix-store --query --references /run/current-system"
         )
         server.succeed("journalctl -u nix-daemon.service | grep -q 'is not allowed to connect to the Nix daemon'")
+
+    with subtest("only group kvm can open the virtualisation devices"):
+        # Static nodes udev sets up before any module loads, then vhost_net's
+        # own node once the module is in: both paths have to get the mode.
+        devices = ["/dev/kvm", "/dev/vhost-net", "/dev/vhost-vsock"]
+        server.succeed("modprobe vhost_net")
+        out = server.succeed("stat -c '%n %a %U %G' " + " ".join(devices))
+        modes = dict(line.split(" ", 1) for line in out.splitlines())
+        assert sorted(modes) == sorted(devices), out
+        wrong = {d: m for d, m in modes.items() if m != "660 root kvm"}
+        assert not wrong, wrong
+        # Opening it is the point, not the mode bits: a service account
+        # without the group is refused, one with it gets in.
+        open_device = "${pkgs.python3.interpreter} -c 'open(\"/dev/vhost-net\", \"rb\", buffering=0)'"
+        out = server.fail(
+            "systemd-run --wait --pipe -p DynamicUser=yes " + open_device + " 2>&1"
+        )
+        assert "Permission denied" in out, out
+        server.succeed(
+            "systemd-run --wait --pipe -p DynamicUser=yes -p SupplementaryGroups=kvm " + open_device
+        )
   '';
 }
