@@ -25,7 +25,8 @@
 # table inet microvm:
 # - Nothing from a tap reaches the host itself except replies to what the
 #   host started.
-# - A guest sends only to destinations in its egress list, out of the
+# - A guest sends only TCP and UDP to destinations in its egress list, each
+#   packet checked and not only a connection's first, out of the
 #   uplink, SNATed to the host's address and to source ports the host's own
 #   connections don't use; never to private, CGNAT,
 #   link-local, loopback or multicast ranges (blockedDestinations), and so
@@ -343,11 +344,15 @@ let
       chain from_guest {
         meta nfproto != ipv4 counter drop
         ct state invalid counter drop
-        # Before the ct accept: an ICMP error the guest crafts about someone
+        # Ahead of any ct accept: an ICMP error the guest crafts about someone
         # else's connection is RELATED to it, and would otherwise go there.
         oifname != ${cfg.uplink} counter drop
         ip daddr @blocked counter drop
-        ct state established,related accept
+        # Replies on a published port's connections.
+        ct direction reply ct status dnat accept
+        # Everything else the guest sends, every packet and not only a
+        # connection's first, against its egress list: a destination taken
+        # off the list stops getting even an open connection's packets.
     ${lib.concatMapStrings (guest: ''
       iifname ${guest.tap} ip saddr ${guest.address} jump egress_${guest.name}
     '') guests}
@@ -360,7 +365,9 @@ let
             "counter drop"
           else
             ''
-              ip daddr . meta l4proto . th dport != @egress_${guest.name} counter drop
+              meta l4proto != { tcp, udp } counter drop
+                  ip daddr . meta l4proto . th dport != @egress_${guest.name} counter drop
+                  ct state established accept
                   ct state new limit rate over ${toString guest.limits.newConnectionsPerSecond}/second burst ${
                     toString (2 * guest.limits.newConnectionsPerSecond)
                   } packets counter drop
@@ -908,9 +915,6 @@ in
         # The rules, before any guest. Stopping turns the uplink's forwarding
         # off first, then takes the table away once no guest's tap is left
         # (the guests stop before it): the module turned off leaves nothing.
-        # Its established connections outlive a reload that takes a
-        # destination off a guest's egress list; restart the guest to end
-        # them.
         systemd.services = {
           microvm-firewall = {
             description = "Network policy for the microVM guests";

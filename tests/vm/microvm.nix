@@ -77,12 +77,33 @@ let
         listener
       ];
       # Each probe's result on the console, which is the host's journal.
+      # One open connection, a line a second up it, for as long as it lasts.
+      systemd.services.tick = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        path = [ pkgs.coreutils ];
+        serviceConfig = {
+          Restart = "always";
+          RestartSec = 2;
+        };
+        script = ''
+          exec 3<>/dev/tcp/${outsideIP}/7003
+          i=0
+          while :; do
+            i=$((i + 1))
+            echo "tick-$i" >&3
+            sleep 1
+          done
+        '';
+      };
       systemd.services.probe = {
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
         path = [
           pkgs.bash
+          pkgs.iputils
           pkgs.python3
           pkgs.curl
           pkgs.iproute2
@@ -105,6 +126,7 @@ let
           # The outside node may still be starting: retry what should pass.
           probe allowed curl -sf -o /dev/null --max-time 5 --retry 15 --retry-delay 4 --retry-all-errors http://${outsideIP}:7000/
           probe unlisted curl -sf --max-time 5 http://${outsideIP}:7001/
+          probe icmp ping -c 1 -W 3 ${outsideIP}
           probe blocked curl -sf --max-time 5 http://${blockedIP}:7000/
           probe host-tap tcp 10.231.1.1 22
           probe host-public tcp ${hostIP} 22
@@ -144,6 +166,7 @@ in
       networking.firewall.allowedTCPPorts = [
         7000
         7001
+        7003
       ];
       networking.firewall.allowedUDPPorts = [ 7002 ];
       systemd.services =
@@ -152,6 +175,21 @@ in
           serviceConfig.ExecStart = "${pkgs.python3.interpreter} -m http.server ${lib.removePrefix "listen-" name}";
         })
         // {
+          # Each line on a connection to 7003 in the journal.
+          listen-tick = {
+            wantedBy = [ "multi-user.target" ];
+            serviceConfig.ExecStart = "${pkgs.python3.interpreter} -u ${pkgs.writeText "tick.py" ''
+              import socketserver
+
+              class Lines(socketserver.StreamRequestHandler):
+                  def handle(self):
+                      for line in self.rfile:
+                          print("TICK", line.decode().strip(), flush=True)
+
+              socketserver.ThreadingTCPServer.allow_reuse_address = True
+              socketserver.ThreadingTCPServer(("0.0.0.0", 7003), Lines).serve_forever()
+            ''}";
+          };
           # Each datagram on 7002, with its sender, in the journal.
           listen-udp = {
             wantedBy = [ "multi-user.target" ];
@@ -223,6 +261,11 @@ in
                 protocol = "udp";
                 port = 7002;
               }
+              {
+                address = "${outsideIP}/32";
+                protocol = "tcp";
+                port = 7003;
+              }
             ];
             config = guestConfig;
           };
@@ -252,6 +295,7 @@ in
 
   testScript = ''
     import re
+    import time
 
     def probe_lines(unit="microvm-web"):
         # The console comes through prefixed (time, unit): keep what follows.
@@ -299,6 +343,7 @@ in
         for probe, want in [
             ("allowed", "ok"),
             ("unlisted", "refused"),
+            ("icmp", "refused"),
             ("blocked", "refused"),
             ("host-tap", "refused"),
             ("host-public", "refused"),
@@ -308,6 +353,7 @@ in
             assert f"PROBE {probe} {want}" in out[:out.index("PROBE done")], (probe, want, out)
         # The controls: each refused destination answers from elsewhere.
         client.succeed("curl -sf --max-time 5 http://${outsideIP}:7001/ >/dev/null")
+        client.succeed("ping -c 1 -W 3 ${outsideIP}")
         client.succeed("curl -sf --max-time 5 http://${blockedIP}:7000/ >/dev/null")
         client.succeed("timeout 5 bash -c 'exec 3<>/dev/tcp/${hostIP}/22'")
         host.succeed("timeout 5 bash -c 'exec 3<>/dev/tcp/10.231.1.1/22'")
@@ -322,6 +368,20 @@ in
         got = outside.succeed("journalctl -u listen-udp -o cat")
         assert "UDP mac-before-1 ${hostIP}" in got, got
         assert "mac-spoofed" not in got, got
+
+    with subtest("a destination taken off the egress list stops getting an open connection's packets"):
+        nft = "${pkgs.nftables}/bin/nft"
+        element = "inet microvm egress_web { ${outsideIP} . tcp . 7003 }"
+        ticks = lambda: int(outside.succeed("journalctl -u listen-tick -o cat | grep -c '^TICK ' || true").strip())
+        outside.wait_until_succeeds("journalctl -u listen-tick -o cat | grep -q '^TICK '", timeout=60)
+        host.succeed(f"{nft} delete element {element}")
+        time.sleep(3)
+        stopped = ticks()
+        time.sleep(8)
+        assert ticks() == stopped, (stopped, ticks())
+        # Back on the list, the same connection's held lines come through.
+        host.succeed(f"{nft} add element {element}")
+        outside.wait_until_succeeds(f"[ $(journalctl -u listen-tick -o cat | grep -c '^TICK ') -gt {stopped} ]", timeout=60)
 
     with subtest("the guests can't reach each other"):
         # The peer probe's control is above: the host reached the other
