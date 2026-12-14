@@ -137,28 +137,32 @@ let
       ]
       ++ (if guest.console then [ "console=ttyS0" ] else [ "8250.nr_uarts=0" ]);
 
-      fileSystems."/" = {
-        device = "none";
-        fsType = "tmpfs";
-        options = [
-          "mode=0755"
-          "size=50%"
-        ];
-      };
-      fileSystems."/nix/store" = {
-        device = "/dev/vda";
-        fsType = "erofs";
-        options = [ "ro" ];
-        neededForBoot = true;
-      };
-      fileSystems.${guest.dataDisk.mountPoint} = lib.mkIf (guest.dataDisk != null) {
-        device = "/dev/vdb";
-        fsType = "ext4";
-        autoFormat = true;
-        options = [
-          "nosuid"
-          "nodev"
-        ];
+      fileSystems = {
+        "/" = {
+          device = "none";
+          fsType = "tmpfs";
+          options = [
+            "mode=0755"
+            "size=50%"
+          ];
+        };
+        "/nix/store" = {
+          device = "/dev/vda";
+          fsType = "erofs";
+          options = [ "ro" ];
+          neededForBoot = true;
+        };
+      }
+      // lib.optionalAttrs (guest.dataDisk != null) {
+        ${guest.dataDisk.mountPoint} = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          autoFormat = true;
+          options = [
+            "nosuid"
+            "nodev"
+          ];
+        };
       };
 
       # The store is read-only and has no database: nothing builds here.
