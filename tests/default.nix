@@ -81,6 +81,7 @@ in
   k3s = vmTest ./vm/k3s.nix;
   digitalocean = vmTest ./vm/digitalocean.nix;
   updater = vmTest ./vm/updater.nix;
+  microvm = vmTest ./vm/microvm.nix;
   digitalocean-disk = import ./vm/digitalocean-disk.nix {
     inherit
       self
@@ -274,6 +275,108 @@ in
         "touch $out"
       else
         "echo ${lib.escapeShellArg (lib.concatStringsSep "; " problems)}; exit 1"
+    );
+
+  # microvm refuses what would take its policy away or around it, and accepts
+  # a plain host.
+  microvm-refusals =
+    let
+      host =
+        extra:
+        (nixpkgs.lib.nixosSystem {
+          modules = [
+            self.nixosModules.microvm
+            {
+              nixpkgs.hostPlatform = "x86_64-linux";
+              system.stateVersion = lib.trivial.release;
+              ethpandaops.microvm = {
+                uplink = "eth0";
+                address = "192.0.2.10";
+                guests.web = {
+                  index = 1;
+                  config = { };
+                };
+              };
+            }
+            extra
+          ];
+        }).config;
+      refused = message: c: lib.any (a: !a.assertion && lib.hasInfix message a.message) c.assertions;
+      # A name the option type refuses fails evaluation outright.
+      nameRefused =
+        name:
+        !(builtins.tryEval
+          (host {
+            ethpandaops.microvm.guests.${name} = {
+              index = 2;
+              config = { };
+            };
+          }).ethpandaops.microvm.guests.${name}.name
+        ).success;
+      cases = [
+        {
+          what = "a glibc Firecracker";
+          ok = refused "musl build" (host {
+            ethpandaops.microvm.package = lib.mkForce (import nixpkgs { system = "x86_64-linux"; }).firecracker;
+          });
+        }
+        {
+          what = "nftables flushing its ruleset";
+          ok = refused "flushRuleset" (host {
+            networking.nftables = {
+              enable = true;
+              flushRuleset = true;
+            };
+          });
+        }
+        {
+          what = "publishing sshd's port";
+          ok = refused "the host itself listens on" (host {
+            services.openssh.enable = true;
+            ethpandaops.microvm.guests.web.publish = [
+              {
+                protocol = "tcp";
+                port = 22;
+              }
+            ];
+          });
+        }
+        {
+          what = "docker";
+          ok = refused "forwards on the uplink" (host {
+            virtualisation.docker.enable = true;
+          });
+        }
+        {
+          what = "default.forwarding";
+          ok = refused "forwards on the uplink" (host {
+            boot.kernel.sysctl."net.ipv4.conf.default.forwarding" = 1;
+          });
+        }
+        {
+          what = "a guest named firewall";
+          ok = nameRefused "firewall";
+        }
+        {
+          what = "a guest name with a hyphen";
+          ok = nameRefused "web-setup";
+        }
+        {
+          what = "a plain host (accepted, ip_forward = false too)";
+          ok =
+            !lib.any (a: !a.assertion && lib.hasPrefix "ethpandaops.microvm" a.message)
+              (host {
+                boot.kernel.sysctl."net.ipv4.ip_forward" = false;
+              }).assertions;
+        }
+      ];
+      failed = map (c: c.what) (lib.filter (c: !c.ok) cases);
+    in
+    pkgs.runCommand "microvm-refusals" { } (
+      if failed == [ ] then
+        "echo ${toString (lib.length cases)} cases; touch $out"
+      else
+        "echo 'not as expected: '${lib.escapeShellArg (lib.concatStringsSep "; " failed)}; exit 1"
     );
 
   # raid1-disks refuses a kernel that can't assemble arrays made by a newer one.

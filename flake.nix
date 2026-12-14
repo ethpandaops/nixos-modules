@@ -102,6 +102,12 @@
         # a pusher that holds the GitHub App keys (updater/), for one
         # dedicated host.
         updater = module "updater" [ ./modules/updater ];
+        # NixOS guests in Firecracker microVMs under its jailer, each with a
+        # default-deny network policy of its own.
+        microvm = module "microvm" [
+          self.nixosModules.base
+          ./modules/microvm.nix
+        ];
 
         # What every server gets. Add static-network and raid1-disks for bare
         # metal, and reboot-interactive for a box with an interactive user.
