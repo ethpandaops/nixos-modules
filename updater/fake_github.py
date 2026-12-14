@@ -324,6 +324,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         refused = self.fake.api_access(repository, self.headers.get("Authorization", ""), permission, self.command != "GET")
         if refused:
             status, answer = refused, {"message": "Resource not accessible by integration" if refused == 403 else "Bad credentials"}
+        elif self.command == "POST" and rest == "pulls" and self.fake.api_access(repository, self.headers.get("Authorization", ""), ("contents",), False):
+            # GitHub opens a pull request only for a token that can read its branch.
+            status, answer = (
+                422,
+                {"message": "Validation Failed", "errors": [{"resource": "PullRequest", "code": "custom", "message": "not all refs are readable"}]},
+            )
         else:
             with self.fake.lock:
                 status, answer = self.fake.rest(self.command, repository, rest, dict(urllib.parse.parse_qsl(query)), body)

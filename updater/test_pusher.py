@@ -478,7 +478,7 @@ class Pusher(unittest.TestCase):
         self.assertEqual((answer["action"], answer["number"]), ("edited", 1), answer)
         self.assertEqual([(i["title"], i["body"]) for i in self.items()], [("flake.lock: nixpkgs 1..3", "Newer.\n")])
         # A token for pull requests and issues, for this repository alone.
-        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write"})] * 2)
+        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write", "contents": "read"})] * 2)
         self.assertEqual(
             [json.loads(r) for r in self.journal],
             [
@@ -530,7 +530,7 @@ class Pusher(unittest.TestCase):
         # from a run that only looked.
         recorded = [json.loads(line) for line in (self.dir / "answers.jsonl").read_text().splitlines()]
         self.assertEqual([r["request"]["action"] for r in recorded], ["open"])
-        read, write = {"pull_requests": "read", "issues": "read"}, {"pull_requests": "write", "issues": "write"}
+        read, write = {"pull_requests": "read", "issues": "read"}, {"pull_requests": "write", "issues": "write", "contents": "read"}
         self.assertEqual([p for _, p in self.token_requests()], [read, write, read, read])
         self.assertEqual([json.loads(r)["action"] for r in self.journal], ["none", "opened", "found", "none"])
 
@@ -568,7 +568,7 @@ class Pusher(unittest.TestCase):
         self.assertEqual((status, answer["action"], answer["kind"]), (0, "opened", "issue"), answer)
         [issue] = self.items()
         self.assertEqual(issue["body"], "<!-- proposal: update/nixpkgs-0123456789ab -> master -->\nThe change, and how to land it.\n")
-        self.assertEqual([p for _, p in self.token_requests()], [{"pull_requests": "write", "issues": "write"}, {"issues": "write"}])
+        self.assertEqual([p for _, p in self.token_requests()], [{"pull_requests": "write", "issues": "write", "contents": "read"}, {"issues": "write"}])
         # lib.sh's own text starts with the marker already: not twice.
         body = "<!-- proposal: update/nixpkgs-0123456789ab -> master -->\nNewer.\n"
         status, answer = self.propose("--head", head, issue_body=body)
@@ -655,7 +655,7 @@ class Pusher(unittest.TestCase):
         self.assertEqual((status, answer), (0, {"result": "dry-run", "action": "open", "head": "refs/heads/update/x"}))
         status, answer = self.propose("--close", "--head", "refs/heads/update/x", "--comment", "Superseded.")
         self.assertEqual((status, answer["result"]), (0, "dry-run"))
-        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write"})] * 2)
+        self.assertEqual(self.token_requests(), [(["fleet-a"], {"pull_requests": "write", "issues": "write", "contents": "read"})] * 2)
         self.assertEqual(self.items(), [])
         self.assertEqual([json.loads(r)["result"] for r in self.journal], ["dry-run", "dry-run"])
         # One that can't get it fails.

@@ -81,6 +81,14 @@ class Tokens(unittest.TestCase):
             [{"op": "access_tokens", "installation": 5678, "status": 201, "repositories": ["fleet-a"], "permissions": {"contents": "write"}}],
         )
 
+    def test_a_refusal_says_what_failed(self):
+        # A 422's message alone is "Validation Failed"; its errors say why.
+        token = github.mint(self.api, 1234, 5678, self.key, "example/fleet-a", {"pull_requests": "write", "issues": "write"})["token"]
+        with self.assertRaises(github.APIError) as caught:
+            github.api(self.api, token, "POST", "/repos/example/fleet-a/pulls", {"title": "t", "head": "update/x", "base": "master"})
+        self.assertEqual(caught.exception.status, 422)
+        self.assertEqual(str(caught.exception), "POST /repos/example/fleet-a/pulls: HTTP 422 Validation Failed: not all refs are readable")
+
     def test_mint_refused(self):
         with self.assertRaisesRegex(RuntimeError, "HTTP 404 Not Found"):
             github.mint(self.api, 1234, 9999, self.key, "example/fleet-a", github.READ)

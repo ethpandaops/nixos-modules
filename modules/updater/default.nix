@@ -23,10 +23,12 @@
 #     task's refs, refusing a configuration that leaves one in no class or
 #     in two. Likewise it opens, updates and closes the pull request (or
 #     issue) proposing one of the task's proposal branches into the default
-#     branch, with a token for that repository's pull requests and issues.
-#     A repository whose apply is false only says what it would do, after
-#     rehearsing each push with a write token and git push --dry-run. While
-#     the hold file is on the default branch, the pusher refuses every push.
+#     branch, with a token for that repository's pull requests and issues
+#     that can read its contents too, as GitHub opens a pull request only
+#     for a token that can read its branch. A repository whose apply is
+#     false only says what it would do, after rehearsing each push with a
+#     write token and git push --dry-run. While the hold file is on the
+#     default branch, the pusher refuses every push.
 #   - metrics: each task's ExecStopPost (with full privileges, running this
 #     module's code, never the repository's) writes updater_* from the run's
 #     outcome and the facts its command reported (metrics.sh), and the
