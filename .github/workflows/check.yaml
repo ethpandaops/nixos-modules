@@ -3,16 +3,19 @@
 # pass. Branch rules require `check`, so adding or renaming a flake check
 # needs no change to them.
 #
-# Each VM test is a job of its own; the checks that need no VM build
-# together in one. Every run checks every check, a pull request's too. A VM
-# test whose derivation is exactly one that passed before, on master or
-# earlier on the same pull request, isn't built again: the derivation's hash
-# covers every file, package and setting the test builds and runs, so it
-# would run the same test. Only a pass is recorded (as an Actions cache
-# entry named after the derivation), so a test that fails on master still
-# runs, and fails, on a pull request that doesn't touch it. A master
-# commit's `check` means every check passed, which is what host repos'
-# bump-modules waits for.
+# `list` evaluates every check's derivation, and a check is built only when
+# that exact derivation hasn't passed before: on master, or earlier on the
+# same pull request. The derivation's hash covers every file, package and
+# setting the check builds and runs, so a pass says this check passed, not a
+# similar one; tests/default.nix keeps each check from depending on files it
+# doesn't test. Only passes are recorded, as an Actions cache entry named
+# after the derivations, so a check that fails on master still runs, and
+# fails, on a pull request that doesn't touch it. A master commit's `check`
+# means every check passed, which is what host repos' bump-modules waits for.
+#
+# Each VM test is a unit of its own; the checks that need no VM share the
+# unit `shared`, which builds when any of them changed. Each unit to build is
+# a job, and a unit that passed starts none.
 name: check
 on:
   pull_request:
@@ -24,50 +27,108 @@ on:
 permissions:
   contents: read
 concurrency:
-  # A push to a pull request cancels the run on its old head. Every other run
-  # is a group of its own, so none on master is cancelled or dropped.
-  group: check-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  # A push to a pull request cancels the run on its old head. master's runs
+  # queue instead: one runs and, of those waiting, only the newest stays. So
+  # merges that land together run twice, not once each, and the second skips
+  # what the first passed. A master commit whose run was dropped that way has
+  # no check, and bump-modules takes the newest commit whose check passed.
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   list:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+      # The cache entries that record passes.
+      actions: read
     outputs:
-      vm: ${{ steps.list.outputs.vm }}
-      other: ${{ steps.list.outputs.other }}
+      units: ${{ steps.list.outputs.units }}
+      members: ${{ steps.list.outputs.members }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
       - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          # Each check, and whether it's a VM test (it has a test driver). One
-          # that doesn't evaluate counts as one, so it fails in a job of its
-          # own; tryEval catches only throw and assert, so for any other
-          # error every check does.
-          if ! nix eval --json .#checks.x86_64-linux \
+          cd "$RUNNER_TEMP"
+          # Each check, and whether it's a VM test (it has a test driver),
+          # which is a unit of its own. One that doesn't evaluate counts as
+          # one, so it fails in a job of its own; tryEval catches only throw
+          # and assert, so for any other error every check does.
+          if ! nix eval --json "$GITHUB_WORKSPACE#checks.x86_64-linux" \
             --apply 'builtins.mapAttrs (_: c: let r = builtins.tryEval (c ? driver); in !r.success || r.value)' \
-            >"$RUNNER_TEMP/checks.json"; then
-            echo "::warning::a check doesn't evaluate; every check runs in a job of its own"
-            nix eval --json .#checks.x86_64-linux --apply 'builtins.mapAttrs (_: _: true)' >"$RUNNER_TEMP/checks.json"
+            >own.json; then
+            echo "::warning::a check doesn't evaluate; every check is a unit of its own"
+            nix eval --json "$GITHUB_WORKSPACE#checks.x86_64-linux" --apply 'builtins.mapAttrs (_: _: true)' >own.json
           fi
-          # With no checks every job is skipped, which `check` would pass.
-          if [ "$(jq length "$RUNNER_TEMP/checks.json")" = 0 ]; then
+          # With no checks there's no unit, which `check` would pass.
+          if [ "$(jq length own.json)" = 0 ]; then
             echo "::error::the flake has no checks"
             exit 1
           fi
-          echo "vm=$(jq -c 'to_entries | map(select(.value) | .key)' "$RUNNER_TEMP/checks.json")" >>"$GITHUB_OUTPUT"
-          echo "other=$(jq -c 'to_entries | map(select(.value | not) | .key)' "$RUNNER_TEMP/checks.json")" >>"$GITHUB_OUTPUT"
-          jq -r '
-            "| | Checks |", "| --- | --- |",
-            "| VM tests | \(to_entries | map(select(.value) | .key) | join(", ")) |",
-            "| Without a VM | \(to_entries | map(select(.value | not) | .key) | join(", ")) |"
-          ' "$RUNNER_TEMP/checks.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c 'with_entries(select(.value) | .value = [.key])
+            + ({shared: [to_entries[] | select(.value | not) | .key]} | with_entries(select(.value != [])))' \
+            own.json >members.json
 
-  vm:
+          # Each check's derivation, three evaluations at once: one of a
+          # reboot trial peaks near 3 GB, the trials sort together, and a
+          # runner has 16. One that doesn't evaluate gets none, so its unit
+          # builds and shows why.
+          mkdir drv
+          start=$SECONDS
+          # shellcheck disable=SC2016 # sh -c expands them.
+          jq -r 'keys[]' own.json | xargs -P 3 -I{} sh -c \
+            'nix eval --raw "$GITHUB_WORKSPACE#checks.x86_64-linux.$1.drvPath" >"drv/$1" 2>"drv/$1.err" || rm -f "drv/$1"' sh {}
+          echo "evaluated $(jq length own.json) checks in $((SECONDS - start)) s"
+
+          # The keys of the passes this run can read: its own ref's and the
+          # base branch's. When GitHub doesn't answer, nothing counts as
+          # passed and every unit builds.
+          refs=("$GITHUB_REF" "refs/heads/$DEFAULT_BRANCH")
+          if [ -n "$BASE_REF" ]; then refs+=("refs/heads/$BASE_REF"); fi
+          : >passed
+          for ref in $(printf '%s\n' "${refs[@]}" | sort -u); do
+            if ! gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?key=passed-&ref=$ref&per_page=100" \
+              --jq '.actions_caches[].key' >>passed; then
+              echo "::warning::couldn't read the checks that passed on $ref, so every unit builds"
+              : >passed
+              break
+            fi
+          done
+
+          # A unit's key: its name and the hash of its checks' derivations,
+          # as the build job saves it.
+          build=() skipped=()
+          while read -r unit; do
+            key=""
+            mapfile -t checks < <(jq -r --arg u "$unit" '.[$u][]' members.json)
+            evaluated=true
+            for c in "${checks[@]}"; do [ -s "drv/$c" ] || evaluated=false; done
+            if $evaluated; then
+              key="passed-$unit-$(for c in "${checks[@]}"; do cat "drv/$c"; echo; done | sort | sha256sum | cut -c1-40)"
+            fi
+            if [ -n "$key" ] && grep -qxF "$key" passed; then skipped+=("$unit"); else build+=("$unit"); fi
+          done < <(jq -r 'keys[]' members.json)
+
+          echo "units=$(printf '%s\n' "${build[@]}" | jq -Rnc '[inputs | select(. != "")]')" >>"$GITHUB_OUTPUT"
+          echo "members=$(jq -c . members.json)" >>"$GITHUB_OUTPUT"
+          {
+            echo "| | Units |"
+            echo "| --- | --- |"
+            echo "| Built | ${build[*]:-none} |"
+            echo "| Passed before as they are | ${skipped[*]:-none} |"
+            echo "| \`shared\` | $(jq -r '.shared // [] | join(", ")' members.json) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
     needs: list
-    if: needs.list.outputs.vm != '[]'
+    if: needs.list.outputs.units != '[]'
     runs-on: ubuntu-latest
     # The longest VM test takes about 12 minutes. A vmTest fails itself at 20
     # (globalTimeout, tests/default.nix); the disko-based ones keep the test
@@ -76,67 +137,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(needs.list.outputs.vm) }}
-    # Shown as "VM test (<check>)". A name taken from the matrix shows
-    # unexpanded when the job is skipped.
-    name: VM test
+        unit: ${{ fromJSON(needs.list.outputs.units) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
-      - id: drv
+      - id: build
         env:
-          CHECK: ${{ matrix.check }}
+          UNIT: ${{ matrix.unit }}
+          MEMBERS: ${{ needs.list.outputs.members }}
         run: |
-          drv=$(nix eval --raw ".#checks.x86_64-linux.$CHECK.drvPath")
-          echo "path=$drv" >>"$GITHUB_OUTPUT"
-          echo "key=vm-test-passed-$(basename "$drv" .drv)" >>"$GITHUB_OUTPUT"
-      # Whether this derivation passed before. A pull request sees master's
-      # entries and its own; master sees only master's.
-      - id: passed
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/passed
-          key: ${{ steps.drv.outputs.key }}
-          lookup-only: true
-      - if: steps.passed.outputs.cache-hit == 'true'
-        env:
-          CHECK: ${{ matrix.check }}
-          KEY: ${{ steps.drv.outputs.key }}
-        run: |
-          echo "$CHECK passed before as $KEY, so it isn't built again. To run it anyway, delete that entry (gh cache delete $KEY) and re-run this job." | tee -a "$GITHUB_STEP_SUMMARY"
-      - if: steps.passed.outputs.cache-hit != 'true'
-        env:
-          DRV: ${{ steps.drv.outputs.path }}
-        run: |
-          nix build -L "$DRV^*"
+          mapfile -t checks < <(jq -r --arg u "$UNIT" '.[$u][]' <<<"$MEMBERS")
+          drvs=()
+          for c in "${checks[@]}"; do drvs+=("$(nix eval --raw ".#checks.x86_64-linux.$c.drvPath")"); done
+          echo "key=passed-$UNIT-$(printf '%s\n' "${drvs[@]}" | sort | sha256sum | cut -c1-40)" >>"$GITHUB_OUTPUT"
+          nix build -L --keep-going "${drvs[@]/%/^*}"
           echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >"$RUNNER_TEMP/passed"
-      - if: steps.passed.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The pass, for later runs to skip: read by a pull request onto this
+      # branch and by later runs of the same pull request.
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/passed
-          key: ${{ steps.drv.outputs.key }}
-
-  other:
-    needs: list
-    if: needs.list.outputs.other != '[]'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    name: checks without a VM
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
-      - env:
-          CHECKS: ${{ needs.list.outputs.other }}
-        run: |
-          mapfile -t checks < <(jq -r '.[] | ".#checks.x86_64-linux.\(.)"' <<<"$CHECKS")
-          nix build -L --keep-going "${checks[@]}"
+          key: ${{ steps.build.outputs.key }}
 
   check:
-    needs: [list, vm, other]
+    needs: [list, build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -144,12 +170,9 @@ jobs:
       - name: Every check passed
         env:
           LIST: ${{ needs.list.result }}
-          VM: ${{ needs.vm.result }}
-          OTHER: ${{ needs.other.result }}
-          VM_CHECKS: ${{ needs.list.outputs.vm }}
-          OTHER_CHECKS: ${{ needs.list.outputs.other }}
+          BUILD: ${{ needs.build.result }}
+          UNITS: ${{ needs.list.outputs.units }}
         run: |
-          echo "list: $LIST, VM tests: $VM, without a VM: $OTHER"
-          # A job counts as skipped only when it had nothing to run.
-          passed() { [ "$1" = success ] || { [ "$1" = skipped ] && [ "$2" = "[]" ]; }; }
-          [ "$LIST" = success ] && passed "$VM" "$VM_CHECKS" && passed "$OTHER" "$OTHER_CHECKS"
+          echo "list: $LIST, build: $BUILD, units built: $UNITS"
+          # The build counts as skipped only when it had nothing to build.
+          [ "$LIST" = success ] && { [ "$BUILD" = success ] || { [ "$BUILD" = skipped ] && [ "$UNITS" = "[]" ]; }; }

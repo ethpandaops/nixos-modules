@@ -1,5 +1,10 @@
 # Everything `nix flake check` runs. The VM tests need KVM; GitHub's hosted
 # Linux runners have it.
+#
+# CI (check.yaml) builds only the checks whose derivation hasn't passed
+# before, so a check here depends on what it tests and nothing else: the
+# deploy module's commit stamp is pinned (vm/modules-stamp.nix), and a check
+# that reads the repository reads only its own files.
 {
   self,
   pkgs,
@@ -16,8 +21,17 @@ let
       self.nixosModules.raid1-disks
       self.nixosModules.reboot-interactive
       ./server.nix
+      ./vm/modules-stamp.nix
     ];
   };
+
+  # Files of the repository, for a check that reads them.
+  source =
+    fileset:
+    lib.fileset.toSource {
+      root = ../.;
+      inherit fileset;
+    };
 
   vmTest =
     file:
@@ -55,18 +69,13 @@ in
 {
   server = server.config.system.build.toplevel;
 
-  access = vmTest ./vm/access.nix;
-  hardening = vmTest ./vm/hardening.nix;
+  base = vmTest ./vm/base.nix;
   reboot-policy = vmTest ./vm/reboot-policy.nix;
   health-check = vmTest ./vm/health-check.nix;
   checks = vmTest ./vm/checks.nix;
   k3s-checks = vmTest ./vm/k3s-checks.nix;
   monitoring = vmTest ./vm/monitoring.nix;
-  smart = vmTest ./vm/smart.nix;
   drift = vmTest ./vm/drift.nix;
-  logs = vmTest ./vm/logs.nix;
-  vulnix = vmTest ./vm/vulnix.nix;
-  kernel = vmTest ./vm/kernel.nix;
   # raid1-disks alone, its root striped, and its mdadm alerts. The reboot
   # trials (core) install and boot its default layout, both arrays
   # mirrored, under BIOS and UEFI.
@@ -78,7 +87,6 @@ in
   reboot-trial-boot-md12 = trialTest false "md12";
   reboot-trial-boot-md10 = trialTest false "md10";
   comin-ssh = vmTest ./vm/comin-ssh.nix;
-  initrd-ssh = vmTest ./vm/initrd-ssh.nix;
   banlist = vmTest ./vm/banlist.nix;
   k3s = vmTest ./vm/k3s.nix;
   digitalocean = vmTest ./vm/digitalocean.nix;
@@ -565,31 +573,12 @@ in
         "echo ${lib.escapeShellArg (lib.concatStringsSep "; " problems)}; exit 1"
     );
 
-  # The keys rollouts read (the promoter, rollout/promoter, classifies changes
-  # by them).
-  fingerprint =
-    let
-      keys = lib.attrNames server.config.ethpandaops.fingerprint;
-      expected = [
-        "inhibitors"
-        "initrd"
-        "kernel"
-        "kernelModules"
-        "kernelParams"
-        "kernelVersion"
-        "nixosRelease"
-        "systemd"
-        "toplevel"
-      ];
-    in
-    pkgs.runCommand "fingerprint" { } (
-      if keys == expected then "touch $out" else "echo 'fingerprint keys: ${toString keys}'; exit 1"
-    );
-
   # fingerprint.toplevel ignores the configuration revision and the
   # nixos-modules commit in /etc/nixhost/modules.json, which change the
   # system itself (nixos-version and the deploy lag metrics report them).
-  # Evaluated, not built.
+  # Evaluated, not built. That every key the rollouts read is there is
+  # rollout-plan's: its default classes name them all, and a plan whose hosts
+  # lack one is refused.
   fingerprint-revision =
     let
       at =
@@ -598,7 +587,8 @@ in
           modules = [
             {
               system.configurationRevision = rev;
-              environment.etc."nixhost/modules.json".text = lib.mkForce (builtins.toJSON { inherit rev; });
+              # Over the pinned stamp (vm/modules-stamp.nix).
+              environment.etc."nixhost/modules.json".text = lib.mkOverride 40 (builtins.toJSON { inherit rev; });
             }
           ];
         }).config;
@@ -1566,7 +1556,15 @@ in
         ];
       }
       ''
-        cd ${self}
+        cd ${
+          source (
+            lib.fileset.unions [
+              ../ci
+              ../fleet
+              ./fleet
+            ]
+          )
+        }
         ruff check --no-cache --line-length 160 --select E4,E7,E9,F fleet/doctor.py
         ruff format --no-cache --check --line-length 160 fleet/doctor.py
         bash tests/fleet/run.sh
@@ -1743,11 +1741,14 @@ in
           pkgs.shellcheck
           pkgs.yq-go
         ];
-        # Instantiated at evaluation; without its context a drvPath doesn't
-        # make the check build each system.
-        systems = lib.mapAttrsToList (
-          _: h: builtins.unsafeDiscardStringContext h.config.system.build.toplevel.drvPath
-        ) example.nixosConfigurations;
+        # Each system instantiated at evaluation, counted: the drvPaths
+        # themselves would make the check change with every nixos-modules
+        # commit (modules.json), and their context would build each system.
+        systems = lib.length (
+          lib.filter (d: d != "") (
+            lib.mapAttrsToList (_: h: h.config.system.build.toplevel.drvPath) example.nixosConfigurations
+          )
+        );
         inherit views externalViews;
         files = builtins.toJSON files;
         promoterFiles = builtins.toJSON promoterFiles;
@@ -1790,12 +1791,12 @@ in
         grep -q 'contents is write' read-only.out || { cat read-only.out; exit 1; }
         echo "workflows-read-only refuses the workflows that push: $(grep -c '^FAIL' read-only.out) problems"
         n=$(jq length "$filesPath")
-        echo "$n generated files, $(echo $systems | wc -w) systems instantiated"
+        echo "$n generated files, $systems systems instantiated"
         touch $out
       '';
 
   formatting = pkgs.runCommand "formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
-    cd ${self}
+    cd ${source (lib.fileset.fileFilter (f: f.hasExt "nix") ../.)}
     find . -name '*.nix' -print0 | xargs -0 nixfmt --check
     touch $out
   '';
@@ -1810,7 +1811,7 @@ in
         ];
       }
       ''
-        cd ${self}
+        cd ${source ../.github/workflows}
         actionlint .github/workflows/*.yaml
         touch $out
       '';
