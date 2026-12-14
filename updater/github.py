@@ -22,7 +22,9 @@ READ = {"contents": "read", "metadata": "read", "actions": "read"}
 WRITE = {"contents": "write"}
 # Opening, updating and closing the pull request or issue that proposes a
 # branch; an installation without pull requests proposes with an issue.
-PROPOSE = {"pull_requests": "write", "issues": "write"}
+# GitHub opens a pull request only for a token that can read the branch it
+# comes from, and answers others 422 "not all refs are readable".
+PROPOSE = {"pull_requests": "write", "issues": "write", "contents": "read"}
 ISSUES = {"issues": "write"}
 # Finding a branch's open pull request or issue, which changes nothing.
 FIND = {"pull_requests": "read", "issues": "read"}
@@ -53,11 +55,25 @@ class APIError(RuntimeError):
 
 
 def error_message(e: urllib.error.HTTPError) -> str:
+    """GitHub's message, with what its errors say: a 422's message alone is
+    "Validation Failed", and its errors say what failed."""
     with e:
         try:
-            return str(json.load(e).get("message", ""))
-        except (ValueError, AttributeError):
+            answer = json.load(e)
+        except ValueError:
             return ""
+    if not isinstance(answer, dict):
+        return ""
+    message = str(answer.get("message", ""))
+    errors = answer.get("errors")
+    reasons = []
+    for err in errors if isinstance(errors, list) else []:
+        if isinstance(err, dict):
+            reasons.append(str(err.get("message") or " ".join(str(err[k]) for k in ("resource", "field", "code") if err.get(k))))
+        elif isinstance(err, str):
+            reasons.append(err)
+    reasons = [r for r in reasons if r]
+    return f"{message}: {'; '.join(reasons)}" if reasons else message
 
 
 def wider(granted: dict, asked: dict) -> list[str]:
