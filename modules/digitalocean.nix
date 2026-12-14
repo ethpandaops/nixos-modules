@@ -21,10 +21,12 @@
 #   fetch works. It checks both NICs' MACs against the metadata and gives
 #   them their addresses: on the public NIC
 #   IPv4, the anchor IP for reserved IPs, IPv6 if the droplet has it, the
-#   default routes and the DNS servers; on the VPC NIC its address and the
-#   routes to the rest of 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16
-#   through the VPC gateway. network-online.target waits for it, and it's an
-#   outside health check, so a trial whose network never comes up reverts.
+#   default routes and the public DNS servers; on the VPC NIC its address,
+#   the DNS servers in private ranges (a VPC's own resolver, which answers
+#   only over the VPC) and the routes to the rest of 10.0.0.0/8,
+#   172.16.0.0/12 and 192.168.0.0/16 through the VPC gateway.
+#   network-online.target waits for it, and it's an outside health check,
+#   so a trial whose network never comes up reverts.
 # - Nothing runs from user data or vendor data. metadataKeysUser lets one
 #   account accept the droplet's SSH keys.
 #
@@ -102,6 +104,23 @@ let
         done
         echo "$bits"
       }
+      private_range() {
+        case $1 in
+          10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].*) return 0 ;;
+        esac
+        return 1
+      }
+      nameservers() {
+        local server
+        for server in $(get '.dns.nameservers[]?'); do
+          if private_range "$server"; then
+            [ "$1" = private ] && echo "DNS=$server"
+          else
+            [ "$1" = public ] && echo "DNS=$server"
+          fi
+        done
+        return 0
+      }
       drop_in() {
         local dir=/run/systemd/network/10-digitalocean-$1.network.d
         mkdir -p "$dir"
@@ -124,7 +143,7 @@ let
           echo "Address=$(get "$p.ipv6.ip_address")/$(get "$p.ipv6.cidr")"
           echo "Gateway=$(get "$p.ipv6.gateway")"
         fi
-        get '.dns.nameservers[]?' | sed 's/^/DNS=/'
+        nameservers public
       } | drop_in public
 
       v='.interfaces.private[0]'
@@ -132,6 +151,7 @@ let
       {
         echo "[Network]"
         echo "Address=$(get "$v.ipv4.ip_address")/$(prefix_length "$(get "$v.ipv4.netmask")")"
+        nameservers private
         if [ -n "$gateway" ]; then
           for destination in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
             printf '\n[Route]\nDestination=%s\nGateway=%s\n' "$destination" "$gateway"

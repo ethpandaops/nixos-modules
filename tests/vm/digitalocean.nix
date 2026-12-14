@@ -1,9 +1,10 @@
 # A droplet's network from its metadata, next to a stand-in for
 # DigitalOcean: the metadata service on the public network's link-local
 # range, a DNS server and the public gateway (eth1), and the VPC gateway and
-# a peered network (eth2). There's no DHCP server. The public NIC gets its
-# IPv4 and IPv6 addresses, anchor IP, default routes and DNS servers from
-# the metadata, and the VPC NIC its address and routes, before
+# a peered network and a resolver that answers only over the VPC (eth2).
+# There's no DHCP server. The public NIC gets its IPv4 and IPv6 addresses,
+# anchor IP, default routes and public DNS server from the metadata, and the
+# VPC NIC its address, routes and the VPC's resolver, before
 # network-online.target; node-exporter answers on the VPC only; the
 # droplet's SSH keys log in only to metadataKeysUser; NICs that don't match
 # the metadata's MACs fail digitalocean-network and its health check; and a
@@ -27,6 +28,7 @@ let
     address = "10.110.16.5";
     gateway = "10.110.16.1";
     peered = "10.200.0.1";
+    resolver = "10.110.31.254";
   };
 in
 {
@@ -43,7 +45,10 @@ in
             droplet_id = 1;
             hostname = "droplet";
             public_keys = [ keys.snakeOilEd25519PublicKey ];
-            dns.nameservers = [ public.gateway ];
+            dns.nameservers = [
+              public.gateway
+              private.resolver
+            ];
             interfaces = {
               public = [
                 {
@@ -114,7 +119,24 @@ in
             address = private.peered;
             prefixLength = 24;
           }
+          {
+            address = private.resolver;
+            prefixLength = 20;
+          }
         ];
+
+        networking.nftables = {
+          enable = true;
+          tables.vpc = {
+            family = "inet";
+            content = ''
+              chain input {
+                type filter hook input priority 0; policy accept;
+                iifname "eth1" ip daddr ${private.resolver} drop
+              }
+            '';
+          };
+        };
 
         services.dnsmasq = {
           enable = true;
@@ -123,6 +145,13 @@ in
             bind-interfaces = true;
             address = "/metadata.test/${public.gateway}";
           };
+        };
+
+        systemd.services.vpc-resolver = {
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          serviceConfig.ExecStart = "${lib.getExe pkgs.dnsmasq} --keep-in-foreground --conf-file=/dev/null --no-resolv --bind-interfaces --listen-address=${private.resolver} --address=/vpc.test/${private.peered}";
         };
 
         systemd.services.metadata = {
@@ -216,6 +245,7 @@ in
     cloud.start()
     cloud.wait_for_unit("metadata.service")
     cloud.wait_for_open_port(80, "169.254.169.254")
+    cloud.wait_for_unit("vpc-resolver.service")
     droplet.start()
     droplet.wait_for_unit("digitalocean-network.service")
 
@@ -227,6 +257,7 @@ in
         assert sh(droplet, "ip -6 route show default").startswith("default via ${public.ipv6Gateway} dev eth1")
         droplet.succeed("ping -c1 -W5 ${public.ipv6Gateway}")
         droplet.succeed("resolvectl dns eth1 | grep -q ${public.gateway}")
+        droplet.fail("resolvectl dns eth1 | grep -q ${private.resolver}")
         droplet.succeed("getent hosts metadata.test")
         droplet.fail("journalctl -b -o cat -u systemd-networkd | grep -qi dhcp4")
 
@@ -242,6 +273,11 @@ in
         check = json.loads(sh(droplet, "cat /run/nixhost/checks/status.json"))["checks"]["digitalocean-network"]
         assert check["ok"] and check["kind"] == "health" and check["outside"], check
         assert sh(droplet, "stat -c %a /run/digitalocean/metadata.json") == "600"
+
+    with subtest("a DNS server in a private range, the VPC's resolver, goes on the VPC NIC and answers over UDP there"):
+        droplet.succeed("resolvectl dns eth2 | grep -q ${private.resolver}")
+        assert sh(droplet, "getent hosts vpc.test").startswith("${private.peered} "), sh(droplet, "getent hosts vpc.test")
+        droplet.fail("journalctl -b -o cat -u systemd-resolved | grep -q 'degraded feature set.*${private.resolver}'")
 
     with subtest("node-exporter answers on the VPC NIC only"):
         cloud.wait_until_succeeds("curl -sf --max-time 5 -o /dev/null http://${private.address}:9100/metrics")
