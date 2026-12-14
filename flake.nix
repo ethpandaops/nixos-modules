@@ -156,5 +156,13 @@
           disko
           ;
       };
+
+      # VM tests that CI's runners can't run, to run by hand
+      # (`nix build -L .#tests.<name>`) on a host with KVM on bare metal.
+      # microvm-firecracker boots Firecracker guests inside the test's VM.
+      legacyPackages.${system}.tests.microvm-firecracker = pkgs.testers.runNixOSTest {
+        imports = [ (import ./tests/vm/microvm-firecracker.nix { inherit self lib pkgs; }) ];
+        globalTimeout = 1200;
+      };
     };
 }
