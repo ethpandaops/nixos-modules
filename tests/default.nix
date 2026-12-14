@@ -225,7 +225,8 @@ in
 
   # The kernel metrics' audit rules: what a host can't combine with them is
   # refused, log shipping alone loads them too, a lock without them warns,
-  # and a locked rule set evaluates and isn't reloaded on a switch.
+  # and a locked rule set evaluates, isn't reloaded on a switch, and needs a
+  # reboot when it changes.
   # Evaluated, not built.
   kernel-audit =
     let
@@ -282,6 +283,9 @@ in
         "a locked rule set evaluates and isn't reloaded on a switch" =
           locked.security.audit.enable == "lock"
           && !locked.systemd.services.audit-rules-nixos.restartIfChanged;
+        "a change to a locked rule set needs a reboot, an unlocked one doesn't" =
+          lib.elem "etc/systemd/system/audit-rules-nixos.service" locked.ethpandaops.reboot.detect.components
+          && !lib.elem "etc/systemd/system/audit-rules-nixos.service" plain.ethpandaops.reboot.detect.components;
         "each rule once with log shipping" = lib.allUnique (host logs).security.audit.rules;
       };
       failed =

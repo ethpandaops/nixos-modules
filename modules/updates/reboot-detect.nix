@@ -63,10 +63,16 @@ in
     ]
     # With module loading locked after boot, a module added to
     # boot.kernelModules loads only at the next boot.
-    ++ lib.optional config.security.lockKernelModules "etc/modules-load.d/nixos.conf";
+    ++ lib.optional config.security.lockKernelModules "etc/modules-load.d/nixos.conf"
+    # A locked audit rule set takes a changed rule only at the next boot:
+    # the unit names the rules file, so it changes with any rule.
+    ++ lib.optional (
+      config.security.audit.enable == "lock"
+    ) "etc/systemd/system/audit-rules-nixos.service";
     defaultText = lib.literalExpression ''
       [ "kernel" "initrd" "kernel-modules" "kernel-params" "systemd" ]
       ++ lib.optional config.security.lockKernelModules "etc/modules-load.d/nixos.conf"
+      ++ lib.optional (config.security.audit.enable == "lock") "etc/systemd/system/audit-rules-nixos.service"
     '';
     description = "Parts of the system that need a reboot when they change: links, compared by target, or files, such as kernel-params, compared by content.";
   };

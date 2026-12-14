@@ -287,8 +287,9 @@ in
       rules = cfg.auditRules;
     };
     # A locked rule set (-e 2) can't be deleted or loaded until a reboot:
-    # restarting the unit on a switch would only fail it. The rule checks
-    # say pending while the booted system's rules differ.
+    # restarting the unit on a switch would only fail it. reboot-detect
+    # reports a reboot needed while the booted system's rules differ, and the
+    # rule checks say pending.
     systemd.services.audit-rules-nixos.restartIfChanged = lib.mkIf auditLock false;
 
     systemd.services.nixhost-kernel = {
