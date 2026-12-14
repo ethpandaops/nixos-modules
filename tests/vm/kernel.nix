@@ -4,7 +4,9 @@
 # booted system never had it; a firewall whose rules a failed reload took
 # out is reported; deleting an audit rule or turning auditing off is
 # reported; systemd's BPF loads are known and another program's aren't; an
-# executable known only as a known loader's child is known only then.
+# executable known only as a known loader's child is known only then. All of
+# it without log shipping: the audit rules and auditd are the kernel
+# metrics' own, and a rule key gone is reported as its source missing.
 { self, pkgs, ... }:
 let
   # bpf(BPF_PROG_LOAD) of a two-instruction socket filter, as in the logs test.
@@ -41,14 +43,6 @@ in
     ];
     ethpandaops.monitoring.tailscale.enable = false;
     ethpandaops.host.environment = "test";
-    # Log shipping brings auditd and the bpf audit rule; nothing listens on
-    # the endpoint, which doesn't matter here.
-    ethpandaops.monitoring.logs = {
-      enable = true;
-      endpoint = "http://127.0.0.1:4318";
-      user = "test";
-      passwordFile = "${pkgs.writeText "otlp-password" "test"}";
-    };
     security.lockKernelModules = true;
     # A loader outside the Nix store, as in a container's image, and a tool
     # known only when that loader runs it.
@@ -72,7 +66,10 @@ in
         assert m, f"{series} missing from:\n{text}"
         return float(m.group(1))
 
-    protections = ["modules_disabled", "kexec_load_disabled", "cmdline:nohibernate", "firewall", "cmdline:audit=1", "audit_enabled"]
+    protections = [
+        "modules_disabled", "kexec_load_disabled", "cmdline:nohibernate", "firewall", "cmdline:audit=1", "audit_enabled",
+        "audit_rule:modules", "audit_rule:bpf", "journald_audit",
+    ]
 
     server.wait_for_unit("multi-user.target")
     server.wait_for_unit("audit-rules-nixos.service")
@@ -84,9 +81,19 @@ in
         for check in protections:
             assert value(out, f'nixhost_kernel_protection{{check="{check}"}}') == 1, (check, out)
         assert "nixhost_kernel_protection_pending{" not in out, out
-        # monitoring.logs raises the audit backlog from NixOS's 1024.
+        # monitoring.kernel raises the audit backlog from NixOS's 1024.
         server.succeed("grep -q 'audit_backlog_limit=8192' /proc/cmdline")
         server.succeed("auditctl -s | grep -qx 'backlog_limit 8192'")
+
+    with subtest("the audit source is the kernel metrics' own, without log shipping"):
+        server.fail("systemctl cat fluent-bit.service")
+        server.succeed("systemctl is-active --quiet auditd.service")
+        # Each rule key once per architecture, and nothing else.
+        rules = server.succeed("auditctl -l").splitlines()
+        assert sorted(r.rsplit("key=", 1)[1] for r in rules) == ["bpf", "bpf", "modules", "modules"], rules
+        # auditd drains the queue but keeps no file: the journal has the records.
+        server.succeed("grep -qx 'write_logs = no' /etc/audit/auditd.conf")
+        server.fail("test -s /var/log/audit/audit.log")
 
     with subtest("a load the lock refuses is counted by module and loader; the boot list's retries aren't"):
         def refused():
@@ -225,11 +232,16 @@ in
         server.succeed("touch -h -d '-10 min' /run/current-system")
         out = metrics()
         assert value(out, "nixhost_audit_rules_changed") == 0, out
-        assert value(out, "nixhost_audit_rules") > 5, out
+        assert value(out, "nixhost_audit_rules") == 4, out
         server.succeed("auditctl -d always,exit -F arch=b64 -S bpf -F a0=5 -k bpf")
         out = metrics()
         assert value(out, "nixhost_audit_rules_changed") == 1, out
         assert re.search(r'^nixhost_audit_rules_changed_info\{rule="- -a always,exit -F arch=b64 -S bpf [^"]*key=bpf"\} 1$', out, re.M), out
+        # Half of a key's rules gone is its source missing, not a quiet counter.
+        assert value(out, 'nixhost_kernel_protection{check="audit_rule:bpf"}') == 0, out
+        assert value(out, 'nixhost_kernel_protection{check="audit_rule:modules"}') == 1, out
+        server.succeed("auditctl -d always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules")
+        assert value(metrics(), 'nixhost_kernel_protection{check="audit_rule:modules"}') == 0
         server.succeed("auditctl -e 0")
         out = metrics()
         assert value(out, 'nixhost_kernel_protection{check="audit_enabled"}') == 0, out
@@ -237,5 +249,11 @@ in
         server.succeed("systemctl restart audit-rules-nixos.service")
         out = metrics()
         assert value(out, 'nixhost_kernel_protection{check="audit_enabled"}') == 1, out
+        for check in ["audit_rule:bpf", "audit_rule:modules", "journald_audit"]:
+            assert value(out, f'nixhost_kernel_protection{{check="{check}"}}') == 1, (check, out)
+        # So is journald no longer reading the kernel's audit records. Last,
+        # as the socket can't be started again by hand.
+        server.succeed("systemctl stop systemd-journald-audit.socket")
+        assert value(metrics(), 'nixhost_kernel_protection{check="journald_audit"}') == 0
   '';
 }

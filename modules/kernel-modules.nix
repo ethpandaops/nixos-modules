@@ -5,8 +5,8 @@
 # breaks.
 #
 # Collect, then lock:
-#   1. Leave lock off, with monitoring and monitoring.logs (its audit rules)
-#      on. nixhost-kernel exports nixhost_kernel_module_late_loads_total
+#   1. Leave lock off, with monitoring and its audit rules on
+#      (monitoring.kernel.audit, the default). nixhost-kernel exports nixhost_kernel_module_late_loads_total
 #      {module}: every module loaded after boot, which is exactly what the
 #      lock would refuse.
 #   2. Add each to allowlist. A change to the list takes effect at the next

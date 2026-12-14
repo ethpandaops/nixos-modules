@@ -3,7 +3,8 @@
 # sudo, and audit records for changes to accounts, sudo rules, SSH
 # configuration and kernel modules, for every BPF program loaded and for
 # every command a person runs as root. Container output (Docker's journald
-# log driver) stays on the box.
+# log driver) stays on the box. The module and BPF rules are
+# monitoring.kernel's (kernel.audit); with that off, this loads them itself.
 #
 # Entries reach the endpoint as OTLP log records: the message as the body,
 # the syslog priority as the severity, the unit, identifier, process and audit
@@ -20,6 +21,7 @@
 }:
 let
   cfg = config.ethpandaops.monitoring.logs;
+  kernel = config.ethpandaops.monitoring.kernel;
   fluentBit = config.services.fluent-bit;
 
   # scheme, host, port
@@ -185,14 +187,19 @@ in
 
     # auditd takes the kernel's audit records; journald gets a copy (its
     # audit socket is always on), and fluent-bit ships it.
-    security.auditd.enable = true;
-    security.audit = {
+    security.auditd = {
       enable = true;
-      # Records queued for auditd. Until auditd starts at boot nothing drains
-      # them, and NixOS's 1024 lost thousands on every boot on a real server;
-      # RHEL's rules use 8192. Also the kernel's audit_backlog_limit= at boot.
+      # The journal is what's shipped; an audit.log as well would only grow.
+      settings.write_logs = lib.mkDefault false;
+    };
+    security.audit = {
+      # A default, so a host can lock the rules ("lock").
+      enable = lib.mkDefault true;
+      # As monitoring.kernel sets it, for when that's off: until auditd
+      # starts at boot nothing drains the queue, and NixOS's 1024 lost
+      # thousands on every boot on a real server.
       backlogLimit = lib.mkDefault 8192;
-      rules = [
+      rules = lib.optionals (!(kernel.enable && kernel.audit)) kernel.auditRules ++ [
         "-w /etc/passwd -p wa -k identity"
         "-w /etc/group -p wa -k identity"
         "-w /etc/shadow -p wa -k identity"
@@ -200,13 +207,6 @@ in
         "-w /etc/sudoers.d -p wa -k sudoers"
         "-w /etc/ssh -p wa -k ssh"
         "-w /root/.ssh -p wa -k ssh"
-        "-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k modules"
-        # Every BPF program loaded (bpf() with BPF_PROG_LOAD, 5), with the
-        # process and login uid: root can change what the kernel does with
-        # BPF without loading a module, and the kernel's own BPF record names
-        # only the program. Loads by people, services and containers alike.
-        "-a always,exit -F arch=b64 -S bpf -F a0=5 -k bpf"
-        "-a always,exit -F arch=b32 -S bpf -F a0=5 -k bpf"
         # Commands run as root by a person: after sudo (a login uid of a
         # user), or in a root login. Services have no login uid.
         "-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-exec"

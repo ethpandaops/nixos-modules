@@ -16,8 +16,10 @@ mkdir -p "$STATE"
 cmdline=" $(cat /proc/cmdline) "
 booted_params=" $(cat /run/booted-system/kernel-params 2>/dev/null || true) "
 audit_status=""
+audit_rules=""
 if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   audit_status=$(auditctl -s 2>/dev/null || true)
+  audit_rules=$(auditctl -l 2>/dev/null || true)
 fi
 {
   echo "# HELP nixhost_kernel_protection Whether a kernel or audit protection the configuration turns on is in force."
@@ -36,6 +38,17 @@ fi
       fi
       ;;
     audit) [ "$(awk '$1 == "enabled" { print $2 }' <<<"$audit_status")" != "$want" ] || ok=1 ;;
+    # The key's rules loaded, at least as many as the module's own:
+    # auditctl -l ends each with key=<key>. Under a locked rule set, rules
+    # that differ from the booted system's wait for a reboot.
+    audit-rule)
+      [ "$(grep -c -- " key=$arg\$" <<<"$audit_rules" || true)" -lt "$want" ] || ok=1
+      if [ "$ok" = 0 ] && [ "$(jq -r .lock "$SETTINGS")" = true ] &&
+        ! cmp -s {/run/booted-system,/run/current-system}/etc/systemd/system/audit-rules-nixos.service; then
+        pending+=("$check")
+      fi
+      ;;
+    unit) ! systemctl is-active --quiet "$arg" || ok=1 ;;
     firewall)
       ok=1
       if [ "$arg" = nftables ]; then
