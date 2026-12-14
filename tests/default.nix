@@ -67,8 +67,9 @@ in
   logs = vmTest ./vm/logs.nix;
   vulnix = vmTest ./vm/vulnix.nix;
   kernel = vmTest ./vm/kernel.nix;
-  raid1-disks-bios = raid1Test false 1;
-  raid1-disks-uefi = raid1Test true 1;
+  # raid1-disks alone, its root striped, and its mdadm alerts. The reboot
+  # trials (core) install and boot its default layout, both arrays
+  # mirrored, under BIOS and UEFI.
   raid1-disks-raid0-uefi = raid1Test true 0;
   mdadm-scrub = vmTest ./vm/mdadm-scrub.nix;
   reboot-trial-bios = trialTest false "core";

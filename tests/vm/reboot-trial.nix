@@ -5,6 +5,8 @@
 # core (BIOS and UEFI; raid1-disks: the ESP on md RAID1 metadata 1.0, where
 # GRUB can't write through the array; an i6300esb watchdog after the first
 # boot):
+# - raid1-disks' root and ESP arrays come up as two-disk mirrors, with / on
+#   md;
 # - the first boot confirms the installed system; without a watchdog the
 #   admins hear once;
 # - the boot check runs once per boot, though a switch restarts its target;
@@ -239,6 +241,13 @@ let
   scripts = {
     core = ''
       import re
+
+      with subtest("raid1-disks' root and ESP arrays come up as two-disk mirrors, with / on md"):
+          machine.succeed("mountpoint /boot", "findmnt -n -o SOURCE / | grep -q '^/dev/md'")
+          for array in ["root", "esp"]:
+              md = sh(f"basename $(readlink -f /dev/md/{array})")
+              assert sh(f"cat /sys/block/{md}/md/level") == "raid1", array
+              assert "[UU]" in sh(f"grep -A1 '^{md} ' /proc/mdstat"), array
 
       with subtest("the first boot confirms the installed system; without a hardware watchdog the admins hear once"):
           assert sh("readlink -f /var/lib/nixhost-boot/confirmed") == base
