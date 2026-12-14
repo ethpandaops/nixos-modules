@@ -31,6 +31,7 @@ diskoLib.testLib.makeDiskoTest {
         self.nixosModules.deploy
         self.nixosModules.reboot-interactive
         self.nixosModules.digitalocean
+        ./modules-stamp.nix
       ];
       systemd.services.digitalocean-network.enable = false;
       ethpandaops.checks.digitalocean-network.enable = false;

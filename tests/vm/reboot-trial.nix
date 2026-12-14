@@ -621,6 +621,7 @@ diskoLib.testLib.makeDiskoTest {
         self.nixosModules.base
         self.nixosModules.deploy
         self.nixosModules.reboot-interactive
+        ./modules-stamp.nix
       ]
       ++ (
         if mdBoot then
