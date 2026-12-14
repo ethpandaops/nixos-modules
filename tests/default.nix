@@ -23,6 +23,7 @@ let
     file:
     pkgs.testers.runNixOSTest {
       imports = [ (import file { inherit self lib pkgs; }) ];
+      defaults = ./vm/modules-stamp.nix;
       # Fail with a log well before CI's job timeout cancels the run.
       globalTimeout = 1200;
     };

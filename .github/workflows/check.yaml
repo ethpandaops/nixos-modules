@@ -4,11 +4,15 @@
 # needs no change to them.
 #
 # Each VM test is a job of its own; the checks that need no VM build
-# together in one. Every run runs every check, a pull request's too: a check
-# that would build the same as on master says nothing about the change when
-# it failed on master, and runners cost nothing on a public repository. A
-# master commit's `check` means every check passed, which is what host
-# repos' bump-modules waits for.
+# together in one. Every run checks every check, a pull request's too. A VM
+# test whose derivation is exactly one that passed before, on master or
+# earlier on the same pull request, isn't built again: the derivation's hash
+# covers every file, package and setting the test builds and runs, so it
+# would run the same test. Only a pass is recorded (as an Actions cache
+# entry named after the derivation), so a test that fails on master still
+# runs, and fails, on a pull request that doesn't touch it. A master
+# commit's `check` means every check passed, which is what host repos'
+# bump-modules waits for.
 name: check
 on:
   pull_request:
@@ -81,9 +85,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
-      - env:
+      - id: drv
+        env:
           CHECK: ${{ matrix.check }}
-        run: nix build -L ".#checks.x86_64-linux.$CHECK"
+        run: |
+          drv=$(nix eval --raw ".#checks.x86_64-linux.$CHECK.drvPath")
+          echo "path=$drv" >>"$GITHUB_OUTPUT"
+          echo "key=vm-test-passed-$(basename "$drv" .drv)" >>"$GITHUB_OUTPUT"
+      # Whether this derivation passed before. A pull request sees master's
+      # entries and its own; master sees only master's.
+      - id: passed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/passed
+          key: ${{ steps.drv.outputs.key }}
+          lookup-only: true
+      - if: steps.passed.outputs.cache-hit == 'true'
+        env:
+          CHECK: ${{ matrix.check }}
+          KEY: ${{ steps.drv.outputs.key }}
+        run: |
+          echo "$CHECK passed before as $KEY, so it isn't built again. To run it anyway, delete that entry (gh cache delete $KEY) and re-run this job." | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: steps.passed.outputs.cache-hit != 'true'
+        env:
+          DRV: ${{ steps.drv.outputs.path }}
+        run: |
+          nix build -L "$DRV^*"
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >"$RUNNER_TEMP/passed"
+      - if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/passed
+          key: ${{ steps.drv.outputs.key }}
 
   other:
     needs: list
