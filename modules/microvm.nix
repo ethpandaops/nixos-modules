@@ -347,9 +347,11 @@ let
         # Ahead of any ct accept: an ICMP error the guest crafts about someone
         # else's connection is RELATED to it, and would otherwise go there.
         oifname != ${cfg.uplink} counter drop
+        # Replies on a published port's connections, to whoever opened them:
+        # a client in blockedDestinations gets its answer too. Established
+        # only: an ICMP error the guest crafts is never let through here.
+        ct state established ct direction reply ct status dnat accept
         ip daddr @blocked counter drop
-        # Replies on a published port's connections.
-        ct direction reply ct status dnat accept
         # Everything else the guest sends, every packet and not only a
         # connection's first, against its egress list: a destination taken
         # off the list stops getting even an open connection's packets.
