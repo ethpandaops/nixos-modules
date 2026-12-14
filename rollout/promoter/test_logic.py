@@ -366,6 +366,30 @@ class Targets(unittest.TestCase):
         first = self.staged((TARGET, NOW - 3700, "reboot", {"urgent": True}))
         self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
 
+    def test_a_commit_that_changes_no_host_has_no_promote_soak(self):
+        # converge stages a commit as none when no host of that environment
+        # or a later one changes with it. A later environment that never
+        # converged reads the whole history, none commits included, and a
+        # plan has no promote soak for none.
+        day = 86400
+        c = [d * 40 for d in "123456789"]
+        history = self.staged(
+            (c[0], NOW - 13 * day, "release", {}),
+            (c[1], NOW - 12 * day, "switch", {}),
+            (c[2], NOW - 12 * day + 3600, "switch", {}),
+            (c[3], NOW - 12 * day + 3 * 3600, "none", {}),
+            (c[4], NOW - 12 * day + 6 * 3600, "none", {}),
+            (c[5], NOW - 11 * day, "reboot", {}),
+            (c[6], NOW - 11 * day + 3600, "switch", {}),
+            (c[7], NOW - 2 * 3600, "reboot", {}),
+        )
+        self.assertEqual(logic.promote_target(history, {}, PLAN, NOW), c[6])
+        self.assertEqual(logic.promote_target(history, {}, PLAN, NOW + 5 * 3600), c[7])
+        # Staged this minute, it's eligible at once, urgent or not.
+        for extra in ({}, {"urgent": True}):
+            latest = self.staged((c[6], NOW - 3600, "switch", {}), (c[8], NOW, "none", extra))
+            self.assertEqual(logic.promote_target(latest, {}, PLAN, NOW), c[8])
+
     def test_an_environment_that_approves_every_commit_takes_only_an_approved_one(self):
         plan = {**PLAN, "approveEvery": ["production"]}
         first = self.staged((TARGET, NOW - 2 * 86400, "switch", {}), (NEWER, NOW - 86400, "switch", {}))
@@ -802,7 +826,8 @@ class GeneratedPlan(unittest.TestCase):
         plan = self.plan
         self.assertGreater(plan["budgets"]["repost"], 0)
         for env in plan["environmentOrder"]:
-            logic.promote_target({"staged": [{"commit": TARGET, "at": 0, "class": "reboot"}]}, {}, plan, NOW, env)
+            for cls in logic.class_names(plan):
+                logic.promote_target({"staged": [{"commit": TARGET, "at": 0, "class": cls}]}, {}, plan, NOW, env)
             hosts = [h for w in logic.waves_of(plan, env) for h in w["hosts"]]
             for cls in logic.class_names(plan)[1:]:
                 logic.soak_minutes(plan, env, logic.waves_of(plan, env), hosts[0], cls, False)

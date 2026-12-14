@@ -472,6 +472,18 @@ def soak_minutes(plan: dict, env: str, waves: list[dict], host: str, cls: str, u
     return minutes
 
 
+def promote_minutes(plan: dict, cls: str, urgent: bool) -> int:
+    """How long a staged commit soaks before the next environment takes it.
+    One that changes no host there or later (none, which converge stages
+    when every host it reached was skipped) has nothing to soak, and a plan
+    has no promote soak for it."""
+    if cls == "none":
+        return 0
+    if urgent:
+        return plan["urgent"]["promote"]
+    return plan["promote"][cls]
+
+
 def in_window(plan: dict, env: str, cls: str, now: int) -> bool:
     """Whether a move of this class may happen now in this environment."""
     window = plan.get("windows", {}).get(env)
@@ -516,7 +528,7 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
             start = i + 1
     eligible = None
     for entry in staged[start:]:
-        soak = plan["urgent"]["promote"] if entry.get("urgent") else plan["promote"][entry["class"]]
+        soak = promote_minutes(plan, entry["class"], entry.get("urgent", False))
         if now < entry["at"] + 60 * soak:
             break
         approved = entry["commit"] in state.get("approved", [])
