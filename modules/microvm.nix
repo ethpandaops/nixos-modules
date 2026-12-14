@@ -99,6 +99,59 @@ let
       config.networking.firewall.allowedUDPPorts;
   arg = lib.escapeShellArg;
 
+  # Pairs of a guest's egress entries that overlap: the same protocol, and
+  # addresses and ports that meet. Of overlapping elements of an interval
+  # set, nft and the kernel refuse some, depending on their order, which
+  # fails the whole ruleset, and drop others without a word. So none is
+  # accepted.
+  overlappingEgress =
+    guest:
+    let
+      # first and last, as integers: an address or CIDR, and a port or range.
+      addresses =
+        a:
+        let
+          parts = lib.splitString "/" a;
+          value = lib.foldl' (n: octet: n * 256 + lib.toIntBase10 octet) 0 (
+            lib.splitString "." (lib.head parts)
+          );
+          bits = 32 - (if lib.length parts == 2 then lib.toIntBase10 (lib.last parts) else 32);
+          size = lib.foldl' (n: _: n * 2) 1 (lib.range 1 bits);
+          first = value - lib.mod value size;
+        in
+        {
+          inherit first;
+          last = first + size - 1;
+        };
+      ports =
+        p:
+        if lib.isInt p then
+          {
+            first = p;
+            last = p;
+          }
+        else
+          let
+            ends = map lib.toIntBase10 (lib.splitString "-" p);
+          in
+          {
+            first = lib.head ends;
+            last = lib.last ends;
+          };
+      meet = a: b: a.first <= b.last && b.first <= a.last;
+      overlap =
+        a: b:
+        a.protocol == b.protocol
+        && meet (addresses a.address) (addresses b.address)
+        && meet (ports a.port) (ports b.port);
+    in
+    lib.concatLists (
+      lib.imap0 (
+        i: a: map (b: { inherit a b; }) (lib.filter (overlap a) (lib.drop (i + 1) guest.egress))
+      ) guest.egress
+    );
+  egressEntry = e: "${e.address} ${e.protocol} ${toString e.port}";
+
   # Firecracker's rate limiter: one bucket refilled every second, or none.
   bucket = perSecond: {
     size = perSecond;
@@ -668,9 +721,9 @@ let
             lib.types.submodule {
               options = {
                 address = lib.mkOption {
-                  type = lib.types.str;
+                  type = lib.types.strMatching "([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?";
                   default = "0.0.0.0/0";
-                  description = "An IPv4 address or CIDR.";
+                  description = "An IPv4 address or CIDR. Entries of one protocol whose addresses and ports overlap are refused (nft would refuse or drop one): merge them.";
                 };
                 protocol = lib.mkOption {
                   type = lib.types.enum [
@@ -808,6 +861,16 @@ in
             assertion = lib.allUnique (map (g: g.index) guests);
             message = "ethpandaops.microvm.guests each need an index of their own.";
           }
+        ]
+        ++ map (guest: {
+          assertion = overlappingEgress guest == [ ];
+          message = "ethpandaops.microvm.guests.${guest.name}.egress has entries that overlap, which the policy can't load whole (nft refuses some overlaps and drops others): ${
+            lib.concatMapStringsSep "; " (pair: "${egressEntry pair.a} and ${egressEntry pair.b}") (
+              overlappingEgress guest
+            )
+          }. Merge each pair into one entry.";
+        }) guests
+        ++ [
           {
             assertion = lib.allUnique (
               lib.concatMap (g: map (p: "${p.protocol}/${toString p.port}") g.publish) guests

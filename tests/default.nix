@@ -277,8 +277,8 @@ in
         "echo ${lib.escapeShellArg (lib.concatStringsSep "; " problems)}; exit 1"
     );
 
-  # microvm refuses what would take its policy away or around it, and accepts
-  # a plain host.
+  # microvm refuses what would take its policy away or around it, or that it
+  # couldn't load whole, and accepts a plain host.
   microvm-refusals =
     let
       host =
@@ -362,11 +362,55 @@ in
           ok = nameRefused "web-setup";
         }
         {
-          what = "a plain host (accepted, ip_forward = false too)";
+          what = "egress entries that overlap";
+          ok = refused "has entries that overlap" (host {
+            ethpandaops.microvm.guests.web.egress = [
+              {
+                address = "198.51.100.0/24";
+                protocol = "tcp";
+                port = "1000-2000";
+              }
+              {
+                address = "198.51.100.7";
+                protocol = "tcp";
+                port = 1500;
+              }
+            ];
+          });
+        }
+        {
+          what = "a plain host (accepted, ip_forward = false too, egress entries that only touch)";
           ok =
             !lib.any (a: !a.assertion && lib.hasPrefix "ethpandaops.microvm" a.message)
               (host {
                 boot.kernel.sysctl."net.ipv4.ip_forward" = false;
+                ethpandaops.microvm.guests.web.egress = [
+                  {
+                    address = "198.51.100.0/25";
+                    protocol = "tcp";
+                    port = 443;
+                  }
+                  {
+                    address = "198.51.100.128/25";
+                    protocol = "tcp";
+                    port = 443;
+                  }
+                  {
+                    address = "198.51.100.0/24";
+                    protocol = "udp";
+                    port = 443;
+                  }
+                  {
+                    address = "198.51.100.7";
+                    protocol = "tcp";
+                    port = "1000-1999";
+                  }
+                  {
+                    address = "198.51.100.7";
+                    protocol = "tcp";
+                    port = 2000;
+                  }
+                ];
               }).assertions;
         }
       ];
