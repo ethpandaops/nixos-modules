@@ -223,6 +223,95 @@ in
       touch $out
     '';
 
+  # The kernel metrics' audit rules: what a host can't combine with them is
+  # refused, log shipping alone loads them too, a lock without them warns,
+  # a locked rule set evaluates, isn't reloaded on a switch, and needs a
+  # reboot when it changes, and a k3s host knows k3s's BPF loaders.
+  # Evaluated, not built.
+  kernel-audit =
+    let
+      host =
+        extra:
+        (server.extendModules {
+          modules = [ extra ];
+        }).config;
+      logs = {
+        ethpandaops.monitoring.logs = {
+          enable = true;
+          endpoint = "https://otlp.example.org";
+          user = "example";
+          passwordFile = "/run/otlp-password";
+        };
+      };
+      kernelRules = (host { }).ethpandaops.monitoring.kernel.auditRules;
+      hasKernelRules = c: lib.all (rule: lib.elem rule c.security.audit.rules) kernelRules;
+      warns = c: lib.any (lib.hasInfix "a module load the lock refuses is silent") c.warnings;
+      refused = message: c: lib.any (a: !a.assertion && lib.hasPrefix message a.message) c.assertions;
+      refusals = {
+        "ethpandaops.monitoring.kernel.audit needs the kernel's audit system" = host {
+          security.audit.enable = lib.mkForce false;
+        };
+        "ethpandaops.monitoring.kernel.audit needs auditd" = host {
+          security.auditd.enable = lib.mkForce false;
+        };
+        "security.audit.rules has a rule twice" = host {
+          security.audit.rules = [
+            "-w /etc/example -p wa -k example"
+            "-w /etc/example -p wa -k example"
+          ];
+        };
+      };
+      plain = host { ethpandaops.kernelModules.lock = true; };
+      logsOnly = host {
+        imports = [ logs ];
+        ethpandaops.monitoring.kernel.audit = false;
+        ethpandaops.kernelModules.lock = true;
+      };
+      neither = host {
+        ethpandaops.monitoring.kernel.audit = false;
+        ethpandaops.kernelModules.lock = true;
+      };
+      locked = host {
+        imports = [ logs ];
+        security.audit.enable = "lock";
+      };
+      results = {
+        "the kernel rules load by default" = hasKernelRules plain && !warns plain;
+        "log shipping loads them with kernel.audit off, without a warning" =
+          hasKernelRules logsOnly && !warns logsOnly;
+        "neither loads them, and the lock warns" = !hasKernelRules neither && warns neither;
+        "a locked rule set evaluates and isn't reloaded on a switch" =
+          locked.security.audit.enable == "lock"
+          && !locked.systemd.services.audit-rules-nixos.restartIfChanged;
+        "a change to a locked rule set needs a reboot, an unlocked one doesn't" =
+          lib.elem "etc/systemd/system/audit-rules-nixos.service" locked.ethpandaops.reboot.detect.components
+          && !lib.elem "etc/systemd/system/audit-rules-nixos.service" plain.ethpandaops.reboot.detect.components;
+        "each rule once with log shipping" = lib.allUnique (host logs).security.audit.rules;
+        # runc loads a BPF program for every container it starts.
+        "a k3s host knows runc, containerd and k3s as BPF loaders, a host without k3s doesn't" =
+          let
+            known = c: c.ethpandaops.monitoring.kernel.bpf.knownLoaders;
+            k3s = host { services.k3s.enable = true; };
+          in
+          lib.subtractLists (known k3s) [
+            "runc"
+            "containerd"
+            "k3s"
+          ] == [ ]
+          && !lib.elem "k3s" (known plain);
+      };
+      failed =
+        lib.attrNames (lib.filterAttrs (_: ok: !ok) results)
+        ++ map (m: "accepted: ${m}") (lib.attrNames (lib.filterAttrs (m: c: !refused m c) refusals));
+    in
+    pkgs.runCommand "kernel-audit" { failed = lib.concatStringsSep "; " failed; } ''
+      if [ -n "$failed" ]; then
+        echo "kernel-audit failed: $failed"
+        exit 1
+      fi
+      touch $out
+    '';
+
   # static-network's resolvers preset becomes the host's DNS servers, a host's
   # own networking.nameservers win over it, and with neither the module still
   # refuses the host.

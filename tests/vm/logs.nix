@@ -91,6 +91,19 @@ in
     server.wait_for_unit("auditd.service")
     server.wait_for_unit("audit-rules-nixos.service")
 
+    with subtest("log shipping and the kernel metrics load every audit rule, each once"):
+        # The kernel refuses a duplicate, and auditctl -R stops there: fewer
+        # rules loaded than the file the unit loads is what one looks like.
+        rules = server.succeed("auditctl -l").splitlines()
+        file = server.succeed(
+            "grep -o '/nix/store/[^ ]*/audit.rules' /etc/systemd/system/audit-rules-nixos.service | head -n1"
+        ).strip()
+        want = int(server.succeed(f"grep -c -E '^-(a|w) ' {file}"))
+        assert len(rules) == want, (want, rules)
+        # Syscall rules end in key=<key>, file watches in -k <key>.
+        keys = {re.split(r"key=|-k ", r)[-1] for r in rules}
+        assert {"modules", "bpf", "root-exec", "sudoers", "identity", "ssh"} <= keys, rules
+
     with subtest("journal entries reach the endpoint with basic auth"):
         server.succeed("logger -t logtest -p user.err marker-ordinary-entry")
         wait_shipped("marker-ordinary-entry")
