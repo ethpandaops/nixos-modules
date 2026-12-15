@@ -264,7 +264,7 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60):
         args = argparse.Namespace(
             env=env,
             apply=apply,
@@ -274,7 +274,7 @@ class Fleet(unittest.TestCase):
             repo=str(self.work),
             remote="origin",
             plan="rolloutPlan",
-            max_steps=60,
+            max_steps=max_steps,
             eval_batch=eval_batch,
         )
         return promote.Promoter(args)
@@ -558,6 +558,15 @@ class Promote(Fleet):
         self.assertEqual(code, 0, out)
         hosts = self.state("production")["hosts"]
         self.assertEqual([hosts[h]["state"] for h in ("p2", "p3")], ["deploy", "ready"])
+
+    def test_max_steps_counts_the_skips_not_the_needs_before_them(self):
+        # Neither production host's system changes at c1: two steps skip both.
+        self.fps[self.c1] = {h: fp() for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "none"}], "convergedTarget": self.c1})
+        code, out = self.run_env("production", max_steps=2)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([self.remote_ref(f"deploy/{h}") for h in PROD], [self.c1, self.c1])
 
     def test_resume_rebaselines_the_halted_host(self):
         self.put_state(

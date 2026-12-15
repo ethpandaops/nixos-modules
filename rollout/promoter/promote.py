@@ -1036,8 +1036,12 @@ class Promoter:
             view = self.nodes.get(h)
             if hs.get("target") == target and hs.get("counts") is None and view and view.trusted:
                 hs["counts"] = view.counts
-        action, status = logic.Action("done"), 0
-        for _ in range(self.args.max_steps):
+        # max_steps counts the steps that act: a run's skips, moves, settles
+        # and the wait or halt it ends on. A need only fills a fact the next
+        # step reads (a host's class or provenance, once each), so it doesn't
+        # count: 60 steps skip 60 hosts, not 20.
+        action, status, steps = logic.Action("done"), 0, 0
+        while steps < self.args.max_steps:
             action = logic.plan_step(snap)
             print(f"{self.env}: {action.kind} {action.host or ''} {action.reason}".rstrip())
             hs = self.state["hosts"].setdefault(action.host, {}) if action.host else {}
@@ -1055,6 +1059,7 @@ class Promoter:
                 elif need == "provenance":
                     snap.provenance[action.host] = self.provenance(action.host, snap)
                     continue
+            steps += 1
             if action.kind == "push":
                 self.push(action.host, target)
                 refs[action.host] = target
