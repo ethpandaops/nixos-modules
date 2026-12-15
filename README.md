@@ -296,8 +296,9 @@ A fleet of Kubernetes nodes rolls a commit one node at a time instead of
 moving one `deploy` branch for all: environment by environment (staging, then
 production), canaries first, then groups in order, with `last` groups at the
 end. With `batch`, a change that reboots nothing moves several hosts of one
-wave at once, after that wave's first host soaked, and never two hosts
-carrying pods of one Deployment, StatefulSet or PodDisruptionBudget; a
+wave at once, after that wave's first host soaked, never while a host in
+flight reports failed health, and never two hosts carrying pods of one
+Deployment, StatefulSet or PodDisruptionBudget; a
 reboot always moves alone, as kured would reboot a host whose new boot is
 staged even after the roll halts. Each host pulls its own `deploy/<host>`
 branch, and the promoter (`rollout/promoter`, run by `host-promote.yaml`)

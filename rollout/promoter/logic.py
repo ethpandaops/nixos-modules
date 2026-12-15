@@ -715,9 +715,17 @@ def plan_step(s: Snapshot) -> Action:
     pending = [h for h in migrated if s.refs.get(h) != target and h not in s.past]
     if waiting:
         # Another host may join them (move); otherwise the first one waits,
-        # carrying every in-flight host's state for its budget.
+        # carrying every in-flight host's state for its budget. None joins
+        # while one in flight reports failed health since it moved, and
+        # none is looked at (classifying takes minutes) when the batch is
+        # full, which a reboot in flight always is.
         flying = [a.host for a in waiting]
-        joining = None if s.held or not pending else next_host(s, waves, pending)
+        full = batch_limit(plan, [hosts_state[h].get("class", "reboot") for h in flying]) <= len(flying)
+        failing = any(
+            v is not None and v.trusted and v.reported_at >= reported_since(hosts_state[h]) and v.ann("health") == "failed"
+            for h, v in ((h, s.nodes.get(h)) for h in flying)
+        )
+        joining = None if s.held or not pending or full or failing else next_host(s, waves, pending)
         if isinstance(joining, str):
             joining = move(s, waves, joining, flying)
         if joining:

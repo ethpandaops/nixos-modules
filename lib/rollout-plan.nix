@@ -79,9 +79,9 @@
   # { switch = 3; }; a class it doesn't list moves one host at a time. Only
   # classes before reboot: a halt can't stop kured rebooting a host whose
   # new boot is already staged, so a reboot moves alone. Never the
-  # canaries, nor while a wave's first host soaks (groupCanaries), and never
-  # two hosts carrying pods of one Deployment, StatefulSet or
-  # PodDisruptionBudget.
+  # canaries, nor while a wave's first host soaks (groupCanaries) or a host
+  # in flight reports failed health, and never two hosts carrying pods of
+  # one Deployment, StatefulSet or PodDisruptionBudget.
   batch ? { },
   # The environments that take a commit only once a person approved it
   # (host-promote --action approve --commit <commit>), such as

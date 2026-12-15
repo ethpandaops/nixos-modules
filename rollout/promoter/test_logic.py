@@ -875,6 +875,27 @@ class Batches(unittest.TestCase):
         a = logic.plan_step(self.snap(["p-wide-2"], {h: "switch" for h in WIDE}, pods=[cache], **{"p-wide-2": {"workloads": ["apps/StatefulSet/other"]}}))
         self.assertEqual((a.kind, a.host), ("advance", "p-wide-3"))
 
+    def test_no_host_joins_while_one_in_flight_fails_its_health_checks(self):
+        def step(**report):
+            s = self.snap(["p-wide-2"], {h: "switch" for h in WIDE})
+            name = BATCHED["hosts"]["p-wide-2"]["node"]
+            s.nodes["p-wide-2"] = logic.NodeView(name, node(name, health="failed", **report))
+            return logic.plan_step(s)
+
+        a = step(revision=TARGET)
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-2"))
+        # A failure it reported before it moved is the old system's.
+        a = step(revision=OLD, reported=NOW - 120)
+        self.assertEqual((a.kind, a.host), ("advance", "p-wide-3"))
+
+    def test_no_host_is_classified_when_none_could_join(self):
+        # A full batch, or a reboot in flight: the run waits instead of
+        # classifying the next host, which takes minutes.
+        a = logic.plan_step(self.snap(["p-wide-2", "p-wide-3"], {"p-wide-2": "switch", "p-wide-3": "switch"}))
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-2"))
+        a = logic.plan_step(self.snap(["p-wide-2"], {"p-wide-2": "reboot"}, **{"p-wide-2": {"class": "reboot"}}))
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-2"))
+
     def test_a_host_in_flight_past_its_budget_halts_behind_one_that_isnt(self):
         a = logic.plan_step(self.snap(["p-wide-2", "p-wide-3"], {}, **{"p-wide-3": {"stateSince": NOW - 21 * 60}}))
         self.assertEqual((a.kind, a.host, a.data["state"]), ("halt", "p-wide-3", "deploy"))
