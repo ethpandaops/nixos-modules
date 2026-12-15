@@ -5,10 +5,12 @@
 # old; build the hosts, commit and land it (lib.sh), which starts check.
 #
 # nixos-modules' master only takes pull requests whose check passed, and a
-# master commit's own check passes every VM test (one whose exact derivation
-# passed on master before isn't built again). A fleet with staging takes it
-# at once (--min-age-hours 0): its rollout runs staging first. A single host
-# with no staging waits a day, so a bad commit can be reverted first.
+# master commit's own check passes every check (one whose exact derivation
+# passed on master before isn't built again). Of commits that land together
+# only the newest may have a check: this takes the newest one that passed. A
+# fleet with staging takes it at once (--min-age-hours 0): its rollout runs
+# staging first. A single host with no staging waits a day, so a bad commit
+# can be reverted first.
 #
 # In a fleet repository (lib.mkFleet's, with fleet.nix at its root), a
 # nixos-modules that generates other files than the repository holds (its
