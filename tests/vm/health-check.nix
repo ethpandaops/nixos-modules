@@ -59,6 +59,11 @@
           url = "http://127.0.0.1:8000/api/webhooks/3/wrong";
         }
       ];
+      # The /slack target fails nixhost-notify-check, which the test runs by
+      # hand. Its timer (2 minutes after boot, then every 10) would run it
+      # during whichever switch-to-configuration was under way, and that
+      # switch would end with a failed unit and exit 4.
+      systemd.timers.nixhost-notify-check.wantedBy = lib.mkForce [ ];
       # Stands in for DNS or the git remote flapping: while /run/flap names a
       # system, it fails there, and anywhere else once it has passed before.
       ethpandaops.checks.upstream = {
