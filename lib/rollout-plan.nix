@@ -21,7 +21,7 @@
 # element of `groups` in order (a group, its `lead` host first, or a list of
 # groups that roll as one wave, in the list's order), groups not listed,
 # then the `last` groups but their canaries. One host moves at a time per
-# environment.
+# environment, or a batch of one wave's hosts for a class `batch` lists.
 #
 # A change's class decides the soak. classify compares a host's fingerprint
 # (ethpandaops.fingerprint) at the commit it runs and at the target: none when
@@ -75,6 +75,14 @@
   # kured's flags, in minutes, for the lock and drain budgets.
   kured ? { },
   budgets ? { },
+  # How many hosts of one wave may be in flight at once, by class, such as
+  # { switch = 3; }; a class it doesn't list moves one host at a time. Only
+  # classes before reboot: a halt can't stop kured rebooting a host whose
+  # new boot is already staged, so a reboot moves alone. Never the
+  # canaries, nor while a wave's first host soaks (groupCanaries), and never
+  # two hosts carrying pods of one Deployment, StatefulSet or
+  # PodDisruptionBudget.
+  batch ? { },
   # The environments that take a commit only once a person approved it
   # (host-promote --action approve --commit <commit>), such as
   # [ "production" ]; each one after the first, which takes master's newest
@@ -281,6 +289,8 @@ let
   inWaves = lib.concatMap (env: lib.concatMap (w: w.hosts) waves.${env}) environments;
 
   missing = lib.concatMap (env: lib.filter (c: !(soakFor.${env} ? ${c})) classNames) environments;
+  # The classes a batch may move: those before reboot.
+  batchable = lib.take (lib.lists.findFirstIndex (c: c == "reboot") 0 classNames) classNames;
 
   # A class fires only on keys of the hosts' fingerprints
   # (ethpandaops.fingerprint): the promoter reads a key one side lacks as
@@ -395,6 +405,13 @@ assert lib.assertMsg (lib.all (w: lib.elem w.fromClass classNames) (
 )) "rolloutPlan: a window's fromClass must be one of `classes`";
 assert lib.assertMsg (lib.sort lib.lessThan inWaves == lib.sort lib.lessThan (lib.attrNames info))
   "rolloutPlan: every host must be in exactly one wave; check each host's environment is in `environments`";
+assert lib.assertMsg
+  (
+    lib.isAttrs batch
+    && lib.all (c: lib.elem c batchable) (lib.attrNames batch)
+    && lib.all (n: lib.isInt n && n >= 1) (lib.attrValues batch)
+  )
+  "rolloutPlan: batch maps classes before reboot (${toString batchable}) to how many hosts of a wave may be in flight at once, 1 or more; a reboot moves one host at a time";
 assert lib.assertMsg (missing == [ ]) "rolloutPlan: soak has no minutes for ${toString missing}";
 assert lib.assertMsg (lib.all (
   c: canaryExtra' ? ${c} && promote' ? ${c}
@@ -422,6 +439,7 @@ assert lib.assertMsg
   inherit
     classes
     groupCanaries
+    batch
     alarms
     approveEvery
     sourceBranch

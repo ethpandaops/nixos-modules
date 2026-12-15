@@ -811,6 +811,75 @@ class Step(unittest.TestCase):
         self.assertEqual(logic.plan_step(snapshot(plan=plan, classes={"p-server": "reboot", "p-small-1": "switch"})).kind, "advance")
 
 
+WIDE = ["p-wide-1", "p-wide-2", "p-wide-3", "p-wide-4"]
+BATCHED = copy.deepcopy(PLAN)
+BATCHED.update({"groupCanaries": True, "batch": {"switch": 2}})
+BATCHED["environments"]["production"]["waves"].insert(1, {"name": "wide", "hosts": WIDE})
+BATCHED["hosts"].update({h: host("production", "wide", h[2:]) for h in WIDE})
+BATCHED_HOSTS = [h for w in BATCHED["environments"]["production"]["waves"] for h in w["hosts"]]
+
+
+class Batches(unittest.TestCase):
+    """A wave's hosts moving together, for a class the plan batches."""
+
+    def snap(self, flying, classes, settled=("p-small-1", "p-wide-1"), plan=BATCHED, pods=(), pdbs=(), **over):
+        """The `settled` hosts settled on the target an hour ago (the canary
+        and the wide wave's first host, which soaked); each `flying` host
+        moved a minute ago and still runs OLD; every other host is on OLD.
+        `over` maps a host to its Node's node() kwargs or its record's."""
+        refs, hosts = {h: OLD for h in BATCHED_HOSTS}, {}
+        for h in settled:
+            refs[h], hosts[h] = TARGET, moved(at=NOW - 7200, settled=NOW - 3600, cls="switch")
+        for h in flying:
+            refs[h] = TARGET
+            hosts[h] = {**moved(at=NOW - 60, cls="switch", state="deploy", stateSince=NOW - 60), **over.pop(h, {})}
+        nodes = {h: node(plan["hosts"][h]["node"], revision=TARGET if h in settled else OLD, **over.get(h, {})) for h in BATCHED_HOSTS}
+        return snapshot(
+            plan=plan, nodes=nodes, refs=refs, hosts=hosts, pods=list(pods), pdbs=list(pdbs),
+            classes={"p-server": "reboot", **classes}, provenance={h: "" for h in BATCHED_HOSTS},
+        )  # fmt: skip
+
+    def test_hosts_of_a_wave_join_up_to_the_batch_and_wait_together(self):
+        classes = {h: "switch" for h in WIDE + ["p-large-1"]}
+        a = logic.plan_step(self.snap(["p-wide-2"], classes))
+        self.assertEqual((a.kind, a.host, a.reason), ("advance", "p-wide-3", "switch"))
+        # Two in flight fill a batch of two: p-wide-4 waits, and so does every
+        # in-flight host's budget clock, not just the first's.
+        a = logic.plan_step(self.snap(["p-wide-2", "p-wide-3"], classes))
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-2"))
+        self.assertEqual(a.data["flight"]["p-wide-3"], {"state": "deploy", "stateSince": NOW - 60})
+        # The last of a wave doesn't pull the next wave's first host in.
+        a = logic.plan_step(self.snap(["p-wide-4"], classes, settled=("p-small-1", "p-wide-1", "p-wide-2", "p-wide-3")))
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-4"))
+
+    def test_the_first_host_of_a_wave_moves_alone(self):
+        a = logic.plan_step(self.snap(["p-wide-1"], {h: "switch" for h in WIDE}, settled=("p-small-1",)))
+        self.assertEqual((a.kind, a.host), ("wait", "p-wide-1"))
+
+    def test_what_keeps_a_host_out_of_a_batch(self):
+        cache = pod("cache-1", "wide-3", ns="apps", owner=("StatefulSet", "cache"))
+        proxies = [pod(f"proxy-{n}", n, ns="net", labels={"app": "proxy"}, owner=None) for n in ("wide-2", "wide-3")]
+        proxy_pdb = pdb("proxy", "net", {"matchLabels": {"app": "proxy"}}, 1)
+        for why, over in (
+            ("its class's batch is one", dict(classes={"p-wide-3": "k3s-restart"})),
+            ("a reboot moves alone, whatever the plan says", dict(classes={"p-wide-3": "reboot"}, plan={**BATCHED, "batch": {"switch": 2, "reboot": 4}})),
+            ("a workload of a host in flight", dict(pods=[cache], **{"p-wide-2": {"workloads": ["apps/StatefulSet/cache"]}})),
+            ("a PodDisruptionBudget of a host in flight", dict(pods=proxies, pdbs=[proxy_pdb])),
+            ("not ready, so not deferred either", {"p-wide-3": {"readiness": "pending"}}),
+        ):
+            classes = {h: "switch" for h in WIDE}
+            classes.update(over.pop("classes", {}))
+            a = logic.plan_step(self.snap(["p-wide-2"], classes, **over))
+            self.assertEqual((a.kind, a.host), ("wait", "p-wide-2"), why)
+        # Another workload joins.
+        a = logic.plan_step(self.snap(["p-wide-2"], {h: "switch" for h in WIDE}, pods=[cache], **{"p-wide-2": {"workloads": ["apps/StatefulSet/other"]}}))
+        self.assertEqual((a.kind, a.host), ("advance", "p-wide-3"))
+
+    def test_a_host_in_flight_past_its_budget_halts_behind_one_that_isnt(self):
+        a = logic.plan_step(self.snap(["p-wide-2", "p-wide-3"], {}, **{"p-wide-3": {"stateSince": NOW - 21 * 60}}))
+        self.assertEqual((a.kind, a.host, a.data["state"]), ("halt", "p-wide-3", "deploy"))
+
+
 class GeneratedPlan(unittest.TestCase):
     """The plan nixos-modules' lib.rolloutPlan generates (the rollout-plan
     check passes its JSON in PLAN_JSON) has every key the promoter reads."""

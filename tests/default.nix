@@ -695,6 +695,15 @@ in
             alarms = a;
           }).fleet
         ).success;
+      # batch maps classes before reboot to 1 or more.
+      refusedBatch =
+        b:
+        !(builtins.tryEval
+          (self.lib.rolloutPlan {
+            inherit hosts;
+            batch = b;
+          }).fleet
+        ).success;
       # approveEvery lists environments after the first.
       refusedApproval =
         e:
@@ -856,6 +865,7 @@ in
           "server"
         ];
         last = [ "precious" ];
+        batch.switch = 3;
         windows.production = {
           start = "07:00";
           end = "16:00";
@@ -906,6 +916,11 @@ in
         && refused [ "smart:sda" ]
         && !refused [ "failed-unit" ]
         && plan.budgets.repost == 240
+        && plan.batch == { switch = 3; }
+        && refusedBatch { reboot = 2; }
+        && refusedBatch { switch = 0; }
+        && refusedBatch { swtich = 2; }
+        && !refusedBatch { switch = 2; }
         && plan.approveEvery == [ ]
         && refusedApproval [ "staging" ]
         && refusedApproval [ "elsewhere" ]

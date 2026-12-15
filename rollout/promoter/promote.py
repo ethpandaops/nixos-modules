@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Move a fleet's hosts to a target commit, one at a time, behind gates.
+"""Move a fleet's hosts to a target commit, one at a time or in a plan's
+batches, behind gates.
 
 One run, for one environment, in a checkout of the fleet repo:
 
@@ -1086,6 +1087,9 @@ class Promoter:
                     self.log(f"{action.host} skipped: its system doesn't change at {target[:12]}")
                     continue
                 self.log(f"moved {action.host} to {target[:12]} ({action.reason}), from {(hs['from'] or 'unknown')[:12]}")
+                # A class the plan batches: the next host may join it now.
+                if logic.batch_limit(self.plan, [action.reason]) > 1:
+                    continue
                 break
             if action.kind == "defer":
                 first = not (hs.get("deferred") and hs.get("target") == target)
@@ -1139,6 +1143,8 @@ class Promoter:
             if action.kind == "wait":
                 if "state" in action.data and action.host:
                     hs["state"], hs["stateSince"] = action.data["state"], action.data["stateSince"]
+                for h, flight in action.data.get("flight", {}).items():
+                    self.state["hosts"][h].update(flight)
                 if "watchSince" in action.data:
                     hs["watchSince"] = action.data["watchSince"]
                 if "regressionSince" in action.data:
