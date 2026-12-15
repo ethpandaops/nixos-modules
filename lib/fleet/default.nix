@@ -9,7 +9,8 @@
 # (`installed`, `ageRecipient`, optionally `address` and the fleet's own
 # facts), secrets.yaml and anything they import. Its configuration is, in
 # order: the nixosModules fleet.nix lists, nixosModules.fleet, the fleet's
-# modules/, users.nix, clusters/<env>/cluster.nix, then the host's directory.
+# modules/, users.nix, clusters/<env>/cluster.nix, the host's directory, then
+# the `modules` the fleet's flake passes, which can use its other outputs.
 #
 # Nothing here falls back quietly: an environment, host or file that's
 # missing, extra or malformed stops evaluation with every problem listed.
@@ -23,6 +24,8 @@
   self,
   nixpkgs,
   root,
+  # More modules every host imports, last.
+  modules ? [ ],
 }:
 let
   inherit (nixpkgs) lib;
@@ -196,7 +199,8 @@ let
             # of which commit a host runs.
             system.configurationRevision = self.rev or self.dirtyRev or null;
           }
-        ];
+        ]
+        ++ modules;
     };
 
   hosts =

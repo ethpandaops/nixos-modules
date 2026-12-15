@@ -1662,6 +1662,14 @@ in
         hash = "0";
       };
       externalCheck = externalFiles.".github/workflows/check.yaml";
+      # A module the fleet's flake passes reaches every host, after the
+      # host's own directory.
+      extended = self.lib.mkFleet {
+        self = { };
+        inherit nixpkgs;
+        root = ./fleet/fixtures/example;
+        modules = [ { environment.etc."from-the-flake".text = "every host"; } ];
+      };
       # A fleet whose environments all deploy with the promoter has no deploy
       # workflow: its environment choice would have no options.
       promoterFiles =
@@ -1713,6 +1721,10 @@ in
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
           && example.ci.writer == "workflows"
           && !(example.checks.x86_64-linux ? workflows-read-only)
+          && lib.all (h: h.config.environment.etc."from-the-flake".text == "every host") (
+            lib.attrValues extended.nixosConfigurations
+          )
+          && !(example.nixosConfigurations.staging-node-001.config.environment.etc ? "from-the-flake")
         ) "lib.mkFleet's views of the example fleet aren't what its scripts expect";
         builtins.toJSON {
           inherit (example) inventory ci;
