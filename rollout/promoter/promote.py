@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Move a fleet's hosts to a target commit, one at a time, behind gates.
+"""Move a fleet's hosts to a target commit, one at a time or in a plan's
+batches, behind gates.
 
 One run, for one environment, in a checkout of the fleet repo:
 
@@ -1035,8 +1036,12 @@ class Promoter:
             view = self.nodes.get(h)
             if hs.get("target") == target and hs.get("counts") is None and view and view.trusted:
                 hs["counts"] = view.counts
-        action, status = logic.Action("done"), 0
-        for _ in range(self.args.max_steps):
+        # max_steps counts the steps that act: a run's skips, moves, settles
+        # and the wait or halt it ends on. A need only fills a fact the next
+        # step reads (a host's class or provenance, once each), so it doesn't
+        # count: 60 steps skip 60 hosts, not 20.
+        action, status, steps = logic.Action("done"), 0, 0
+        while steps < self.args.max_steps:
             action = logic.plan_step(snap)
             print(f"{self.env}: {action.kind} {action.host or ''} {action.reason}".rstrip())
             hs = self.state["hosts"].setdefault(action.host, {}) if action.host else {}
@@ -1056,6 +1061,7 @@ class Promoter:
                 elif need == "provenance":
                     snap.provenance[action.host] = self.provenance(action.host, snap)
                     continue
+            steps += 1
             if action.kind == "push":
                 self.push(action.host, target)
                 refs[action.host] = target
@@ -1088,6 +1094,9 @@ class Promoter:
                     self.log(f"{action.host} skipped: its system doesn't change at {target[:12]}")
                     continue
                 self.log(f"moved {action.host} to {target[:12]} ({action.reason}), from {(hs['from'] or 'unknown')[:12]}")
+                # A class the plan batches: the next host may join it now.
+                if logic.batch_limit(self.plan, [action.reason]) > 1:
+                    continue
                 break
             if action.kind == "defer":
                 first = not (hs.get("deferred") and hs.get("target") == target)
@@ -1141,6 +1150,8 @@ class Promoter:
             if action.kind == "wait":
                 if "state" in action.data and action.host:
                     hs["state"], hs["stateSince"] = action.data["state"], action.data["stateSince"]
+                for h, flight in action.data.get("flight", {}).items():
+                    self.state["hosts"][h].update(flight)
                 if "watchSince" in action.data:
                     hs["watchSince"] = action.data["watchSince"]
                 if "regressionSince" in action.data:

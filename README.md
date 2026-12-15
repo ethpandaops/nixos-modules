@@ -297,9 +297,15 @@ button's commits, and those a job's token makes through its API.
 A fleet of Kubernetes nodes rolls a commit one node at a time instead of
 moving one `deploy` branch for all: environment by environment (staging, then
 production), canaries first, then groups in order, with `last` groups at the
-end. Each host pulls its own `deploy/<host>` branch, and the promoter
-(`rollout/promoter`, run by `host-promote.yaml`) is the only writer of those
-branches and of `rollout-state`, where it keeps what it did. A run that
+end. With `batch`, a change that reboots nothing moves several hosts of one
+wave at once, after that wave's first host soaked, never while a host in
+flight reports failed health, and never two hosts carrying pods of one
+Deployment, StatefulSet or PodDisruptionBudget; a
+reboot always moves alone, as kured would reboot a host whose new boot is
+staged even after the roll halts. Each host pulls its own `deploy/<host>`
+branch, and the promoter (`rollout/promoter`, run by `host-promote.yaml`)
+is the only writer of those branches and of `rollout-state`, where it keeps
+what it did. A run that
 finds its environment's `rollout-state` changed since it read it (another
 run of the same environment, by hand or on a second runner) stops without
 pushing. It reads each host's state from the annotations `node-report`

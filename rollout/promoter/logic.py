@@ -214,6 +214,19 @@ def pdb_blockers(node: str, cluster: Cluster) -> list[str]:
     return out
 
 
+def pdbs_on(node: str, cluster: Cluster) -> set[str]:
+    """The PodDisruptionBudgets that cover a pod a drain of the node would evict."""
+    evictable = [p for p in pods_on(node, cluster.pods) if is_evictable(p)]
+    return {
+        f"{pdb['metadata']['namespace']}/{pdb['metadata']['name']}"
+        for pdb in cluster.pdbs
+        if any(
+            p["metadata"]["namespace"] == pdb["metadata"]["namespace"] and labels_match(pdb["spec"].get("selector"), p["metadata"].get("labels") or {})
+            for p in evictable
+        )
+    }
+
+
 def workloads_not_ready_on(node: str, cluster: Cluster) -> list[str]:
     """Workloads with a pod on the node that aren't fully ready."""
     return sorted(cluster.workloads_on(node) & cluster.unready())
@@ -461,6 +474,17 @@ def soaks(plan: dict, waves: list[dict], hosts_state: dict, target: str, host: s
     return bool(moved) and min(moved)[1] == host
 
 
+def batch_limit(plan: dict, classes) -> int:
+    """How many hosts of one wave may be in flight at once, moving with these
+    classes: the plan's batch for the worst of them, or one. A reboot class
+    always moves alone: kured reboots a host whose new boot is staged even
+    after the roll halts."""
+    cls = worst(plan, classes)
+    if rank(plan, cls) >= rank(plan, "reboot"):
+        return 1
+    return (plan.get("batch") or {}).get(cls, 1)
+
+
 def soak_minutes(plan: dict, env: str, waves: list[dict], host: str, cls: str, urgent: bool) -> int:
     if cls == "none":
         return 0
@@ -671,6 +695,7 @@ def plan_step(s: Snapshot) -> Action:
             continue
         in_flight.append(host)
 
+    waiting = []
     for host in in_flight:
         hs = hosts_state[host]
         want = hs.get("branch", target)
@@ -685,14 +710,36 @@ def plan_step(s: Snapshot) -> Action:
         since = hs["stateSince"] if hs.get("state") == state else s.now
         if s.now - since >= 60 * budget_minutes(plan, host, state):
             return Action("halt", host, f"past its {state} budget: " + "; ".join(why), {"state": state})
-        return Action("wait", host, f"{state}: " + "; ".join(why), {"state": state, "stateSince": since})
+        waiting.append(Action("wait", host, f"{state}: " + "; ".join(why), {"state": state, "stateSince": since}))
+
+    pending = [h for h in migrated if s.refs.get(h) != target and h not in s.past]
+    if waiting:
+        # Another host may join them (move); otherwise the first one waits,
+        # carrying every in-flight host's state for its budget. None joins
+        # while one in flight reports failed health since it moved, and
+        # none is looked at (classifying takes minutes) when the batch is
+        # full, which a reboot in flight always is.
+        flying = [a.host for a in waiting]
+        full = batch_limit(plan, [hosts_state[h].get("class", "reboot") for h in flying]) <= len(flying)
+        failing = any(
+            v is not None and v.trusted and v.reported_at >= reported_since(hosts_state[h]) and v.ann("health") == "failed"
+            for h, v in ((h, s.nodes.get(h)) for h in flying)
+        )
+        joining = None if s.held or not pending or full or failing else next_host(s, waves, pending)
+        if isinstance(joining, str):
+            joining = move(s, waves, joining, flying)
+        if joining:
+            return joining
+        first = waiting[0]
+        if len(waiting) > 1:
+            first.data["flight"] = {a.host: {"state": a.data["state"], "stateSince": a.data["stateSince"]} for a in waiting}
+        return first
 
     if s.held:
         return Action("wait", reason=f"{plan['holdFile']} exists on {plan['sourceBranch']}")
 
     # Soak after the host that settled last, or bake at the end of its group.
     settled = sorted((hs["settledAt"], h) for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("settledAt") and not hs.get("skipped"))
-    pending = [h for h in migrated if s.refs.get(h) != target and h not in s.past]
     if settled and pending:
         at, last = settled[-1]
         cls = hosts_state[last].get("class", "reboot")
@@ -714,7 +761,14 @@ def plan_step(s: Snapshot) -> Action:
             return Action("converge", reason="every host runs the target or a later commit")
         return Action("done", reason="every host runs the target or a later commit")
 
-    # Hosts in a group that some class rolls first must be classified first.
+    host = next_host(s, waves, pending)
+    return host if isinstance(host, Action) else move(s, waves, host)
+
+
+def next_host(s: Snapshot, waves: list[dict], pending: list[str]) -> str | Action:
+    """The pending host to move next, or the classification that has to come
+    first: hosts in a group that some class rolls first are classified first."""
+    plan = s.plan
     first_groups = {g for c in plan["classes"] for g in c.get("first", [])}
     for host in pending:
         if plan["hosts"][host]["group"] in first_groups and host not in s.classes:
@@ -724,8 +778,30 @@ def plan_step(s: Snapshot) -> Action:
         spec = next((c for c in plan["classes"] if c["name"] == s.classes.get(host)), {})
         if host not in first and plan["hosts"][host]["group"] in spec.get("first", []):
             first.append(host)
-    deferred = {h for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("deferred")}
-    host = next(h for h in host_order(waves, first, deferred) if h in pending)
+    return next(h for h in host_order(waves, first, deferred_hosts(s)) if h in pending)
+
+
+def deferred_hosts(s: Snapshot) -> set[str]:
+    return {h for h, hs in s.state.get("hosts", {}).items() if hs.get("target") == s.target and hs.get("deferred")}
+
+
+def move(s: Snapshot, waves: list[dict], host: str, flying=()) -> Action | None:
+    """What to do about the next host: classify it, check its provenance, skip
+    it, advance it, or say why it can't move yet.
+
+    With hosts in flight it joins their batch, or None: only in their wave,
+    never the canaries' and never while that wave's first host soaks (that
+    host moves alone); up to the batch the worst of its class and theirs
+    allows (batch_limit), so never with a reboot; sharing no workload and no
+    PodDisruptionBudget with them, so no workload has two hosts that carry it
+    moving at once; and only when nothing would keep it from moving alone."""
+    plan, env = s.plan, s.env
+    hosts_state = s.state["hosts"]
+    gated = set(plan.get("alarms") or ())
+    if flying:
+        wave = wave_of(waves, host)
+        if any(wave_of(waves, h) != wave or soaks(plan, waves, hosts_state, s.target, h) for h in flying):
+            return None
 
     if host not in s.classes:
         return Action("need", host, "class", {"need": "class"})
@@ -742,6 +818,14 @@ def plan_step(s: Snapshot) -> Action:
     lane = host in s.lane
     view = s.nodes.get(host)
     node = plan["hosts"][host]["node"]
+    workloads = s.cluster.workloads_on(node)
+    if flying:
+        if len(flying) + 1 > batch_limit(plan, [hosts_state[h].get("class", "reboot") for h in flying] + [cls]):
+            return None
+        theirs = set().union(*(hosts_state[h].get("workloads", []) for h in flying))
+        pdbs = set().union(*(pdbs_on(plan["hosts"][h]["node"], s.cluster) for h in flying))
+        if workloads & theirs or pdbs_on(node, s.cluster) & pdbs:
+            return None
     blockers = []
     if rank(plan, cls) >= rank(plan, "reboot"):
         blockers += pdb_blockers(node, s.cluster)
@@ -750,24 +834,28 @@ def plan_step(s: Snapshot) -> Action:
             blockers.append("not ready: " + (view.ann("readiness-failing") or view.ann("readiness", "unknown") if view else "no Node"))
         blockers += [f"not ready: {w}" for w in workloads_not_ready_on(node, s.cluster)]
         alarm = alarm_problem(view, s.now, gated)
+        migrated = [h for w in waves for h in w["hosts"] if s.refs.get(h)]
         if alarm == NOT_REPORTED and not any(v is not None and v.has("alarms") for v in (s.nodes.get(h) for h in migrated)):
             alarm += f" by any host of {env}: empty rolloutPlan alarms until every environment runs a Node reporter that writes them"
         if alarm:
             blockers.append(alarm)
     if blockers:
+        if flying:
+            return None
         # A canary waits for whatever blocks it to clear: deferred, it would
         # give its place, and the canary soak, to a host that isn't one.
-        if host in deferred or (wave_of(waves, host) or {}).get("name") == "canary":
+        if host in deferred_hosts(s) or (wave_of(waves, host) or {}).get("name") == "canary":
             return Action("wait", host, "; ".join(blockers))
         return Action("defer", host, "; ".join(blockers))
     if not lane:
         regress = regressions(s.state.get("baseline", {}), s.cluster)
+        if regress and flying:
+            return None
         if regress:
             since = s.state.get("regressionSince") or s.now
             if s.now - since >= 60 * plan["budgets"]["regression"]:
                 return Action("halt", host, "the cluster stayed worse than when the roll started: " + "; ".join(regress), {"state": "regression"})
             return Action("wait", host, "; ".join(regress), {"regressionSince": since})
     if not in_window(plan, env, cls, s.now):
-        return Action("wait", host, f"a {cls} move waits for the promotion window")
-    workloads = sorted(s.cluster.workloads_on(node))
-    return Action("advance", host, cls, {"workloads": workloads})
+        return None if flying else Action("wait", host, f"a {cls} move waits for the promotion window")
+    return Action("advance", host, cls, {"workloads": sorted(workloads)})

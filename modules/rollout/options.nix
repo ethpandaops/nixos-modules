@@ -14,12 +14,12 @@
     canary = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Roll in the environment's first wave, ahead of every group, and soak there.";
+      description = "Roll in the environment's first wave, ahead of every group, and soak there. A host of a `last` group too: it goes after the other canaries, and the rest of its group at the end.";
     };
     lead = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Go first within its group. With group canaries the first host of a group soaks like a canary, so mark the host a change should be proven on, such as one with persistent volumes.";
+      description = "Go first within its group. With group canaries the first host of a wave soaks like a canary, so mark the host a change should be proven on, such as one with persistent volumes.";
     };
   };
 }

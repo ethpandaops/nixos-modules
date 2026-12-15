@@ -264,7 +264,7 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60):
         args = argparse.Namespace(
             env=env,
             apply=apply,
@@ -274,7 +274,7 @@ class Fleet(unittest.TestCase):
             repo=str(self.work),
             remote="origin",
             plan="rolloutPlan",
-            max_steps=60,
+            max_steps=max_steps,
             eval_batch=eval_batch,
         )
         return promote.Promoter(args)
@@ -549,6 +549,41 @@ class Promote(Fleet):
         self.write("passed.json", [self.c0, self.c1, c2])
         p = self.promoter("staging", apply=False)
         self.assertEqual(p.choose_target(), self.c1)
+
+    def test_a_batch_moves_in_one_run_and_each_host_in_it_keeps_its_own_state(self):
+        # One wave of three, switches two at a time; p1, its first host,
+        # settled on c1 an hour ago.
+        now = int(time.time())
+        self.plan["batch"] = {"switch": 2}
+        self.plan["environments"]["production"]["waves"] = [{"name": "g", "hosts": ["p1", "p2", "p3"]}]
+        self.plan["hosts"]["p3"] = {**self.plan["hosts"]["p2"], "node": "n-p3", "deployBranch": "deploy/p3"}
+        self.write("plan.json", self.plan)
+        for c in (self.c0, self.c1):
+            self.fps[c]["p3"] = self.fps[c]["p2"]
+        self.write("fingerprints.json", self.fps)
+        self.git("push", "-q", "origin", f"{self.c0}:refs/heads/deploy/p3", f"{self.c1}:refs/heads/deploy/p1")
+        self.set_cluster({"s1": self.c0, "p1": self.c1, "p2": self.c0, "p3": self.c0})
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": now - 86400, "class": "switch"}], "convergedTarget": self.c1})
+        p1 = {"target": self.c1, "class": "switch", "advancedAt": now - 7200, "settledAt": now - 3600, "counts": 0, "bootId": "boot-1"}
+        self.put_state("production", {"target": self.c1, "startedAt": now - 7200, "baseline": {}, "hosts": {"p1": p1}})
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([self.remote_ref(f"deploy/{h}") for h in ("p2", "p3")], [self.c1, self.c1])
+        # The next run: p3 runs c1 and waits on its readiness, p2 hasn't switched.
+        self.set_cluster({"s1": self.c0, "p1": self.c1, "p2": self.c0, "p3": self.c1}, p3={"readiness": "pending"})
+        code, out = self.run_env("production")
+        self.assertEqual(code, 0, out)
+        hosts = self.state("production")["hosts"]
+        self.assertEqual([hosts[h]["state"] for h in ("p2", "p3")], ["deploy", "ready"])
+
+    def test_max_steps_counts_the_skips_not_the_needs_before_them(self):
+        # Neither production host's system changes at c1: two steps skip both.
+        self.fps[self.c1] = {h: fp() for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "none"}], "convergedTarget": self.c1})
+        code, out = self.run_env("production", max_steps=2)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([self.remote_ref(f"deploy/{h}") for h in PROD], [self.c1, self.c1])
 
     def test_resume_rebaselines_the_halted_host(self):
         self.put_state(
