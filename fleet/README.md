@@ -90,10 +90,14 @@ checkout.
    (`https://discord.com/api/webhooks/<id>/<token>`, no `/slack`) and
    Discord, asked with a GET that posts nothing, names it as fleet.nix
    says.
-5. **What the hosts report to (person).** Each host ships its journal as
-   `<logs.userPrefix><config>` with `otlp-password` from its secrets, and
-   joins the tailnet with a single-use `tailscale-authkey`; whatever runs
-   those endpoints needs the user and the key first. Write a script that
+5. **What the hosts report to (person).** Each host ships its journal to
+   each target in `fleet.nix` `logs` as `<userPrefix><config>`, with
+   `otlp-password-<target>` from its secrets (`otlp-password` for a
+   `logs` that's one `{ endpoint; userPrefix; }`), pushes its metrics to
+   each target in `metrics` the same way (`remote-write-password-<target>`),
+   and joins the tailnet with a single-use `tailscale-authkey`; whatever
+   runs those endpoints needs the user and the key first. The inventory
+   lists each host's users (`logUsers`, `metricUsers`). Write a script that
    checks your side of it (the user exists, the host is scraped) and list
    it in `fleet.nix` `externalChecks`: `fleet doctor` and `fleet install`'s
    gate run it, and a check that can't reach what it checks fails.

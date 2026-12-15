@@ -107,22 +107,22 @@ require_some() {
 }
 
 # no_external_checks: the gate check that stands in for fleet.nix's
-# externalChecks when it lists none. A fleet whose hosts ship logs or join a
-# tailnet relies on users and keys outside this repository, and with
-# nothing checking them a host would install and then fail to report
-# without a word, so that's unread (2), not a pass.
+# externalChecks when it lists none. A fleet whose hosts ship logs or
+# metrics or join a tailnet relies on users and keys outside this
+# repository, and with nothing checking them a host would install and then
+# fail to report without a word, so that's unread (2), not a pass.
 no_external_checks() {
   # jq -e: 0 true, 1 false, anything else couldn't read.
   local status=0
-  jq -e '.logs != null or .tailnet != null' "${FLEET_FLEET:?call fleet_load first}" >/dev/null || status=$?
+  jq -e '.logs != null or .tailnet != null or (.metrics // {}) != {}' "${FLEET_FLEET:?call fleet_load first}" >/dev/null || status=$?
   case "$status" in
   0)
-    echo "fleet.nix sends logs or joins a tailnet, and no externalChecks entry confirms the other side has each host's user and key: add one"
+    echo "fleet.nix sends logs or metrics or joins a tailnet, and no externalChecks entry confirms the other side has each host's user and key: add one"
     return 2
     ;;
-  1) echo "fleet.nix lists no external checks, and its hosts report nowhere outside it (logs and tailnet are null)" ;;
+  1) echo "fleet.nix lists no external checks, and its hosts report nowhere outside it (logs and tailnet are null, metrics empty)" ;;
   *)
-    echo "couldn't read fleet.nix's logs and tailnet"
+    echo "couldn't read fleet.nix's logs, metrics and tailnet"
     return 2
     ;;
   esac

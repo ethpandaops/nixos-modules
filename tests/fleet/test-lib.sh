@@ -119,7 +119,10 @@ case_ "no_external_checks: hosts that report outside with nothing checking that 
 echo '{"logs": {"endpoint": "https://logs.example.org", "userPrefix": "host-"}, "tailnet": null}' >"$WORK/fleet.json"
 expect_exit 2 env FLEET_FLEET="$WORK/fleet.json" bash -c "source '$ROOT/fleet/lib.sh'; no_external_checks"
 expect_out 'no externalChecks entry'
-echo '{"logs": null, "tailnet": null}' >"$WORK/fleet.json"
+echo '{"logs": null, "tailnet": null, "metrics": {"main": {"url": "https://metrics.example.org/api/v1/write", "userPrefix": "host-"}}}' >"$WORK/fleet.json"
+expect_exit 2 env FLEET_FLEET="$WORK/fleet.json" bash -c "source '$ROOT/fleet/lib.sh'; no_external_checks"
+expect_out 'no externalChecks entry'
+echo '{"logs": null, "tailnet": null, "metrics": {}}' >"$WORK/fleet.json"
 expect_exit 0 env FLEET_FLEET="$WORK/fleet.json" bash -c "source '$ROOT/fleet/lib.sh'; no_external_checks"
 expect_out 'report nowhere outside'
 expect_exit nonzero env FLEET_FLEET="$WORK/missing.json" bash -c "source '$ROOT/fleet/lib.sh'; no_external_checks"

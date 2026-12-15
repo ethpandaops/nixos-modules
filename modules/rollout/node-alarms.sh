@@ -135,8 +135,16 @@ alarms() {
     echo "failed-unit:check-failed"
   fi
 
-  if source_on logs && [ "$(prom nixhost_logs nixhost_logs_up)" != 1 ]; then
-    echo "logs-not-shipping"
+  # Each target whose fluent-bit doesn't answer. A file written before
+  # targets had labels (until the timer runs after a switch) holds one
+  # series for the lot.
+  if source_on logs; then
+    out=$(prom_series nixhost_logs nixhost_logs_up target)
+    if [ -n "$out" ]; then
+      awk -F'\t' '$2 != 1 { print "logs-not-shipping:" $1 }' <<<"$out"
+    elif [ "$(prom nixhost_logs nixhost_logs_up)" != 1 ]; then
+      echo "logs-not-shipping"
+    fi
   fi
   if source_on banlist && [ "$(prom nixhost_banlist nixhost_banlist_ready)" != 1 ]; then
     echo "banlist-not-ready"

@@ -152,7 +152,7 @@ trap 'rm -f "$terms" "$nets"' EXIT
     exit 2
   }
   # The endpoints fleet.nix points hosts at.
-  jq -r '(.tailnet.loginServer?, .logs.endpoint?) | select(. != null) | sub("^https?://"; "") | sub("[/:].*"; "")' "$FLEET_FLEET"
+  jq -r '(.tailnet.loginServer?, ((.logs // {})[] | .endpoint), ((.metrics // {})[] | .url)) | select(. != null) | sub("^https?://"; "") | sub("[/:].*"; "")' "$FLEET_FLEET"
   jq -r '.leakCheck.terms[]' "$FLEET_FLEET"
 } | awk 'length($0) >= 4' | sort -u >"$terms"
 [ -s "$terms" ] || {

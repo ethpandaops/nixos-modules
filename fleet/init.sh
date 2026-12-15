@@ -126,11 +126,20 @@ cat >fleet.nix <<EOF
     tags = [ "REPLACE" ];
   };
 
-  # Where each host ships its journal over OTLP, or null.
+  # Where each host ships its journal over OTLP, by target name, or null.
+  # Each host is user <userPrefix><configuration> at each, its password
+  # otlp-password-<target> in its secrets.yaml.
   logs = {
-    endpoint = "REPLACE";
-    userPrefix = "REPLACE";
+    main = {
+      endpoint = "REPLACE";
+      userPrefix = "REPLACE";
+    };
   };
+
+  # Where each host pushes its metrics with Prometheus remote write, by
+  # target name, as for logs (remote-write-password-<target>), besides being
+  # scraped over the tailnet.
+  metrics = { };
 
   vulnix = true;
 

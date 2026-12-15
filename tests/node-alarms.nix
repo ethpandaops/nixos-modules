@@ -100,7 +100,7 @@ pkgs.runCommand "node-alarms"
       printf 'nixhost_kernel_protection{check="lockdown"} 1\nnixhost_audit_rules_changed 0\nnixhost_audit_lost 0\n' >"$METRICS_DIR/nixhost_kernel.prom"
       echo '{"smartctl":{},"serial_number":"OK1","smart_status":{"passed":true}}' |
         jq -r --arg d sda --arg t sat --arg s "" --argjson accepted '[]' -f ${../modules/monitoring/smart.jq} >"$METRICS_DIR/smart.prom"
-      echo "nixhost_logs_up 1" >"$METRICS_DIR/nixhost_logs.prom"
+      printf 'nixhost_logs_up{target="main"} 1\nnixhost_logs_up{target="backup"} 1\n' >"$METRICS_DIR/nixhost_logs.prom"
       echo "nixhost_banlist_ready 1" >"$METRICS_DIR/nixhost_banlist.prom"
       printf 'Personalities : [raid1]\nmd0 : active raid1 nvme0n1p2[0] nvme1n1p2[1]\n      1046528 blocks [2/2] [UU]\n' >"$MDSTAT"
       printf 'Use%% Mounted on\n 41%% /\n 41%% /\n  9%% /boot\n' >"$TMPDIR/df"
@@ -152,7 +152,7 @@ pkgs.runCommand "node-alarms"
       echo '{"smartctl":{},"serial_number":"BAD","smart_status":{"passed":false}}' |
         jq -r --arg d sdd --arg t sat --arg s "" --argjson accepted '["ACCEPTED1","ACCEPTED2"]' -f ${../modules/monitoring/smart.jq}
     } >"$METRICS_DIR/smart.prom"
-    echo "nixhost_logs_up 0" >"$METRICS_DIR/nixhost_logs.prom"
+    printf 'nixhost_logs_up{target="main"} 1\nnixhost_logs_up{target="backup"} 0\n' >"$METRICS_DIR/nixhost_logs.prom"
     echo "nixhost_banlist_ready 0" >"$METRICS_DIR/nixhost_banlist.prom"
     printf 'md0 : active raid1 a[0]\n      1 blocks [2/1] [U_]\nmd1 : active raid1 b[0] c[1]\n      1 blocks [2/2] [UU]\n' >"$MDSTAT"
     printf 'Use%% Mounted on\n 98%% /\n 98%% /\n 97%% /srv/my disk\n  -  /proc\n' >"$TMPDIR/df"
@@ -162,12 +162,12 @@ pkgs.runCommand "node-alarms"
     expect "every kind" "$now" drift:unexpected_users drift:a_new_check ssh-unknown-key \
       kernel:lockdown kernel:audit_rules bpf-unknown-loader kernel:auditd smart:nvme1 smart:sdd \
       raid-degraded:md0 "disk-full:/" "disk-full:/srv/my disk" failed-unit:foo.service \
-      logs-not-shipping banlist-not-ready
+      logs-not-shipping:backup banlist-not-ready
     expect "30 min on: logins and BPF loads gone, files stale" "$((now + 1800))" \
       drift:{unexpected_users,a_new_check} kernel:{lockdown,audit_rules,auditd,stale} \
       bpf-unknown-loader:stale audit-lost:stale smart:{nvme1,sdd} raid-degraded:md0 \
       "disk-full:/" "disk-full:/srv/my disk" failed-unit:foo.service drift:stale \
-      ssh-unknown-key:stale logs-not-shipping{,:stale} banlist-not-ready{,:stale}
+      ssh-unknown-key:stale logs-not-shipping:{backup,stale} banlist-not-ready{,:stale}
 
     # Booted 10 minutes ago: smart's file is from before the boot, drift's
     # is past its age, kernel's is missing.
@@ -180,6 +180,12 @@ pkgs.runCommand "node-alarms"
     export VIRT=kvm
     expect "smart counts on bare metal only" "$now" drift:stale kernel:stale \
       bpf-unknown-loader:stale audit-lost:stale
+
+    host 7200
+    echo "nixhost_logs_up 1" >"$METRICS_DIR/nixhost_logs.prom"
+    expect "logs: a file from before targets that says up" "$now"
+    : >"$METRICS_DIR/nixhost_logs.prom"
+    expect "logs: a file that says nothing" "$now" logs-not-shipping
 
     host 7200
     rm "$MDSTAT"

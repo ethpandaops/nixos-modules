@@ -372,7 +372,9 @@ git -C "$pub" commit -q -m init
 git -C "$pub" update-ref refs/remotes/origin/master HEAD
 cat >"$WORK/fleet.json" <<'JSON'
 {"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
- "tailnet": {"loginServer": "https://login.internal.example.org", "tags": ["tag:x"]}, "logs": null,
+ "tailnet": {"loginServer": "https://login.internal.example.org", "tags": ["tag:x"]},
+ "logs": {"main": {"endpoint": "https://otlp.internal.example.org", "userPrefix": "h-"}, "archive": {"endpoint": "http://archive.internal.example.net:4318", "userPrefix": "h-"}},
+ "metrics": {"main": {"url": "https://vm.internal.example.org/api/v1/write", "userPrefix": "h-"}},
  "leakCheck": {"terms": ["Project Orion"], "patterns": ["example/nixos-[a-z0-9-]+"], "allow": ["example/nixos-modules", "server"]}}
 JSON
 cat >"$WORK/inventory.json" <<'JSON'
@@ -463,6 +465,8 @@ case_ "leak-check: a public address, an endpoint, a term, a pattern, an agent tr
 public=$(printf "%s." 8 8 4 4); public=${public%.}
 expect_exit 1 leak "seen from $public" && expect_out "$public"
 expect_exit 1 leak "joins login.internal.example.org" && expect_out 'LEAK'
+expect_exit 1 leak "ships to archive.internal.example.net" && expect_out 'LEAK'
+expect_exit 1 leak "pushes to vm.internal.example.org" && expect_out 'LEAK'
 expect_exit 1 leak "for Project Orion" && expect_out 'LEAK'
 expect_exit 1 leak "like example/nixos-otherfleet does" && expect_out 'nixos-otherfleet'
 expect_exit 1 leak "generic" $'a change\n\nAgent-Thread-''ID: T-1' && expect_out 'commit messages'

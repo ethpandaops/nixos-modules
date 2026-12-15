@@ -37,7 +37,7 @@
 #   raid-degraded:<md>    an md array missing a member
 #   disk-full:<mount>     /, /nix, /boot or /var's filesystem 97 % full or more
 #   failed-unit:<unit>    a systemd unit in the failed state
-#   logs-not-shipping     fluent-bit not answering (monitoring.logs)
+#   logs-not-shipping:<target>  a target's fluent-bit not answering (monitoring.logs)
 #   banlist-not-ready     the ban list's chain not in place (banlist)
 #   <kind>:stale          the metrics a kind is read from missing, older than
 #                         about five of their writer's periods, or written

@@ -33,10 +33,10 @@
 #   "empty" empties both.
 #
 # Nothing here names a host, address or range of ours: the list's URL and
-# credentials default to the host's log shipping ones (monitoring.logs). Our
-# own addresses belong in the publisher's allow list, so they never reach
-# the list; hosts only always allow the generic ranges in `allow`, and
-# whatever an optional allowFile adds.
+# credentials default to those of the host's log target, when it has just
+# one (monitoring.logs.targets). Our own addresses belong in the publisher's
+# allow list, so they never reach the list; hosts only always allow the
+# generic ranges in `allow`, and whatever an optional allowFile adds.
 #
 # Break-glass on one box: `systemctl stop nixhost-banlist-sets.service`
 # takes the chain out at once (and stops the puller); drift reports the
@@ -62,6 +62,13 @@
 let
   cfg = config.ethpandaops.banlist;
   logs = config.ethpandaops.monitoring.logs or { enable = false; };
+  # The list comes from the log target's endpoint by default, with its
+  # credentials, when there's only one; with several, nothing guesses which.
+  logTarget =
+    let
+      targets = lib.attrValues (logs.targets or { });
+    in
+    if logs.enable && lib.length targets == 1 then lib.head targets else null;
   ipv6 = config.networking.enableIPv6;
 
   # Fully matched (builtins.match). An address without a prefix is one host.
@@ -143,20 +150,21 @@ in
     };
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = if logs.enable then "${lib.removeSuffix "/" logs.endpoint}/banlist/v1" else null;
-      defaultText = lib.literalExpression ''"''${config.ethpandaops.monitoring.logs.endpoint}/banlist/v1"'';
+      default =
+        if logTarget != null then "${lib.removeSuffix "/" logTarget.endpoint}/banlist/v1" else null;
+      defaultText = lib.literalMD "the endpoint of monitoring.logs' only target, with /banlist/v1";
       description = "Where the signed list is, fetched with basic auth.";
     };
     user = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = if logs.enable then logs.user else null;
-      defaultText = lib.literalExpression "config.ethpandaops.monitoring.logs.user";
+      default = if logTarget != null then logTarget.user else null;
+      defaultText = lib.literalMD "the user of monitoring.logs' only target";
       description = "The basic auth user.";
     };
     passwordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
-      default = if logs.enable then logs.passwordFile else null;
-      defaultText = lib.literalExpression "config.ethpandaops.monitoring.logs.passwordFile";
+      default = if logTarget != null then logTarget.passwordFile else null;
+      defaultText = lib.literalMD "the passwordFile of monitoring.logs' only target";
       description = "A file holding the basic auth password.";
     };
     publicKeys = lib.mkOption {
@@ -217,7 +225,7 @@ in
       assertions = [
         {
           assertion = cfg.url != null && cfg.user != null && cfg.passwordFile != null;
-          message = "ethpandaops.banlist needs url, user and passwordFile (by default monitoring.logs').";
+          message = "ethpandaops.banlist needs url, user and passwordFile (by default those of monitoring.logs' target, when it has only one).";
         }
         {
           assertion = cfg.publicKeys != [ ];
