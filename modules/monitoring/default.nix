@@ -21,6 +21,7 @@ in
     ./drift.nix
     ./kernel.nix
     ./labels.nix
+    ./log-files.nix
     ./logs.nix
     ./remote-write.nix
     ./smart.nix

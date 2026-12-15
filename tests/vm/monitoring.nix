@@ -30,6 +30,8 @@
 # missed once it's up.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
+# A root-only log file's lines are copied into the journal and shipped, once
+# each, across a rotation and a restart of the copier, and reach every target.
 #
 # node-exporter answering on its interface only, not the public one, is the
 # digitalocean test's.
@@ -276,6 +278,7 @@ in
       metrics-sink-spare = sinkService 4321 "/var/lib/metrics-sink-spare.log" false;
     };
     environment.systemPackages = [ pkgs.curl ];
+    ethpandaops.monitoring.logs.files.app-log = "/var/lib/app-private/app.log";
   };
 
   testScript =
@@ -573,6 +576,36 @@ in
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
 
+      with subtest("a root-only log file's lines are shipped, once each, across a rotation and a restart"):
+          # As an apiserver's audit log: root's alone, in a directory root's
+          # alone, and made after the copier started.
+          app_log = "/var/lib/app-private/app.log"
+          logbox.succeed(
+              "install -d -m 0700 /var/lib/app-private",
+              f"(umask 077; echo marker-file-first >> {app_log})",
+          )
+          wait_shipped("marker-file-first")
+          assert shipped("nixhost-log-file-app-log.service"), "no systemd.unit"
+          # Renamed and made anew, with a line still going to the old file.
+          logbox.succeed(
+              f"mv {app_log} {app_log}.1",
+              f"echo marker-file-old >> {app_log}.1",
+              f"(umask 077; echo marker-file-new > {app_log})",
+          )
+          wait_shipped("marker-file-old")
+          wait_shipped("marker-file-new")
+          # What's written while the copier is down comes when it's back.
+          logbox.systemctl("stop nixhost-log-file-app-log.service")
+          logbox.succeed(f"echo marker-file-down >> {app_log}")
+          logbox.systemctl("start nixhost-log-file-app-log.service")
+          logbox.succeed(f"echo marker-file-after >> {app_log}")
+          wait_shipped("marker-file-down")
+          wait_shipped("marker-file-after")
+          lines = logbox.succeed("journalctl -o cat SYSLOG_IDENTIFIER=app-log").split()
+          assert sorted(lines) == sorted(
+              ["marker-file-first", "marker-file-old", "marker-file-new", "marker-file-down", "marker-file-after"]
+          ), lines
+
       # These two wait for retries, so they come after the module subtests:
       # drift's first ss, a minute after boot, loads the socket diag modules,
       # which would count as late loads there.
@@ -587,6 +620,9 @@ in
           spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
           assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
           assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to default"
+          # A log file's lines reach it too.
+          logbox.succeed(f"echo marker-file-spare >> {app_log}")
+          wait_shipped("marker-file-spare", "otlp-sink-spare")
 
       with subtest("the host's metrics reach a remote write target with its labels, one that's down holding up none"):
           # vmagent scrapes every 30 s.
