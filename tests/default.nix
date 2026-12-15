@@ -645,9 +645,10 @@ in
     );
 
   # lib.rolloutPlan over a small fleet made from the example server: the
-  # order it promises (canaries cheapest group first, groups in order with
-  # their lead host first, `last` groups at the end), and the JSON the
-  # promoter's tests check they can step through (promoter, PLAN_JSON).
+  # order it promises (canaries cheapest group first and a `last` group's
+  # after them, groups in order with their lead host first, a list of groups
+  # as one wave in the list's order, `last` groups at the end), and the JSON
+  # the promoter's tests check they can step through (promoter, PLAN_JSON).
   rollout-plan =
     let
       host =
@@ -672,11 +673,13 @@ in
         s-small-1 = host "s-small-1" "staging" "small" { };
         s-server = host "s-server" "staging" "server" { };
         p-large-1 = host "p-large-1" "production" "large" { canary = true; };
+        p-large-2 = host "p-large-2" "production" "large" { };
         p-small-1 = host "p-small-1" "production" "small" { canary = true; };
         p-small-2 = host "p-small-2" "production" "small" { };
         p-small-3 = host "p-small-3" "production" "small" { lead = true; };
         p-server = host "p-server" "production" "server" { };
         p-precious = host "p-precious" "production" "precious" { };
+        p-precious-0 = host "p-precious-0" "production" "precious" { canary = true; };
       };
       alarms = [
         "smart"
@@ -846,8 +849,10 @@ in
       plan = self.lib.rolloutPlan {
         inherit hosts alarms;
         groups = [
-          "small"
-          "large"
+          [
+            "small"
+            "large"
+          ]
           "server"
         ];
         last = [ "precious" ];
@@ -860,7 +865,7 @@ in
       expected = {
         staging = [
           [
-            "small"
+            "small+large"
             "s-small-1"
           ]
           [
@@ -873,11 +878,13 @@ in
             "canary"
             "p-small-1"
             "p-large-1"
+            "p-precious-0"
           ]
           [
-            "small"
+            "small+large"
             "p-small-3"
             "p-small-2"
+            "p-large-2"
           ]
           [
             "server"

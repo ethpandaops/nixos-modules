@@ -17,9 +17,11 @@
 # Order, outermost first: environment (ethpandaops.host.environment, in
 # `environments` order; a later one takes only commits the one before
 # converged on and soaked), then waves: the canaries (ethpandaops.rollout.
-# canary, cheapest group first), each group in `groups` order (its `lead`
-# host first), groups not listed, then the `last` groups, which are never
-# canaries. One host moves at a time per environment.
+# canary, cheapest group first, a `last` group's after the rest), each
+# element of `groups` in order (a group, its `lead` host first, or a list of
+# groups that roll as one wave, in the list's order), groups not listed,
+# then the `last` groups but their canaries. One host moves at a time per
+# environment.
 #
 # A change's class decides the soak. classify compares a host's fingerprint
 # (ethpandaops.fingerprint) at the commit it runs and at the target: none when
@@ -29,7 +31,7 @@
 # (`alone`). Every field a class names must be a key of every host's
 # fingerprint, or evaluation stops: a key a fleet adds (a k3s version, say)
 # comes from a module of its own. Soaks are minutes: per canary (and, with group canaries, per
-# group's first host, then one bake at the group's end), the extra for a later
+# wave's first host, then one bake at the wave's end), the extra for a later
 # environment's first canary, and the promote soak before the next
 # environment may take a commit.
 { lib }:
@@ -137,7 +139,10 @@ let
     }
   ) hosts;
 
-  groupIndex = g: lib.lists.findFirstIndex (x: x == g) (builtins.length groups) groups;
+  # Each element of `groups` is one wave: a group, or a list of groups.
+  waveGroups = map (g: if lib.isList g then g else [ g ]) groups;
+  order = lib.concatLists waveGroups ++ last;
+  groupIndex = g: lib.lists.findFirstIndex (x: x == g) (builtins.length order) order;
   byName = hs: lib.sort lib.lessThan (lib.attrNames hs);
   leadFirst =
     hs: lib.filter (h: hs.${h}.lead) (byName hs) ++ lib.filter (h: !hs.${h}.lead) (byName hs);
@@ -146,10 +151,8 @@ let
     env:
     let
       mine = lib.filterAttrs (_: h: h.env == env) info;
-      inLast = h: lib.elem h.group last;
-      early = lib.filterAttrs (_: h: !inLast h) mine;
-      canaries = lib.filterAttrs (_: h: h.canary) early;
-      rest = lib.filterAttrs (_: h: !h.canary) early;
+      canaries = lib.filterAttrs (_: h: h.canary) mine;
+      rest = lib.filterAttrs (_: h: !h.canary) mine;
       inGroup = g: lib.filterAttrs (_: h: h.group == g) rest;
       waves = [
         {
@@ -164,19 +167,19 @@ let
           );
         }
       ]
-      ++ map (g: {
-        name = g;
-        hosts = leadFirst (inGroup g);
-      }) groups
+      ++ map (gs: {
+        name = lib.concatStringsSep "+" gs;
+        hosts = lib.concatMap (g: leadFirst (inGroup g)) gs;
+      }) waveGroups
       ++ [
         {
           name = "other";
-          hosts = leadFirst (lib.filterAttrs (_: h: !(lib.elem h.group groups)) rest);
+          hosts = leadFirst (lib.filterAttrs (_: h: !(lib.elem h.group order)) rest);
         }
       ]
       ++ map (g: {
         name = g;
-        hosts = leadFirst (lib.filterAttrs (_: h: h.group == g) mine);
+        hosts = leadFirst (inGroup g);
         last = true;
       }) last;
     in
@@ -392,9 +395,6 @@ assert lib.assertMsg (lib.all (w: lib.elem w.fromClass classNames) (
 )) "rolloutPlan: a window's fromClass must be one of `classes`";
 assert lib.assertMsg (lib.sort lib.lessThan inWaves == lib.sort lib.lessThan (lib.attrNames info))
   "rolloutPlan: every host must be in exactly one wave; check each host's environment is in `environments`";
-assert lib.assertMsg (lib.all (h: !(h.canary && lib.elem h.group last)) (
-  lib.attrValues info
-)) "rolloutPlan: a host in a `last` group can't be a canary";
 assert lib.assertMsg (missing == [ ]) "rolloutPlan: soak has no minutes for ${toString missing}";
 assert lib.assertMsg (lib.all (
   c: canaryExtra' ? ${c} && promote' ? ${c}
