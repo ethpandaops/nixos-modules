@@ -19,6 +19,11 @@
 let
   encrypted = file: builtins.pathExists file && lib.hasInfix "\nsops:\n" (builtins.readFile file);
   src = lib.cleanSource root;
+  clusterSecretsFiles = lib.filter (f: baseNameOf f == "secrets.yaml") (
+    lib.optionals (builtins.pathExists (root + "/clusters")) (
+      lib.filesystem.listFilesRecursive (root + "/clusters")
+    )
+  );
 
   # Each secrets file a host reads, who must be able to decrypt it, and which
   # keys the configuration reads from it.
@@ -179,7 +184,12 @@ let
         builtins.readFile (root + "/.sops.yaml") == sops
       ) ".sops.yaml is stale: run `nix run .#fleet -- sops-config`";
       pkgs.writeText "sops-config" sops;
-
+  }
+  # A fleet with no host yet (every environment off) has no secrets file a
+  # host reads, so it gets no check of them, the way a fleet without shell
+  # scripts gets no shell check: either would pass on an empty list. With a
+  # host, each check fails on an empty one.
+  // lib.optionalAttrs (hosts != { }) {
     # Each secrets file an installed host reads is sops-encrypted, holds every
     # key the host's configuration reads from it, and is encrypted to exactly
     # the admins and the hosts .sops.yaml names: a host missing from it can't
@@ -252,7 +262,9 @@ let
           [ "$failed" = 0 ] || exit 1
           touch $out
         '';
-
+  }
+  # Any secrets.yaml under clusters/ is checked, a host's or not.
+  // lib.optionalAttrs (hosts != { } || clusterSecretsFiles != [ ]) {
     # A secrets.yaml that isn't encrypted holds only REPLACE placeholders: a
     # real value typed into one would be in git, readable from every host.
     secrets-plaintext = pkgs.runCommand "secrets-plaintext" { nativeBuildInputs = [ pkgs.yq-go ]; } ''

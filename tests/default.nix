@@ -1625,6 +1625,31 @@ in
                 ];
             saw = (fixture "example").fleetProblems;
           }
+          # Before its first host a fleet has no secrets file a host reads,
+          # so no check of them; a secrets.yaml under clusters/ is still
+          # checked for plaintext, and a fleet with hosts has both checks.
+          (
+            let
+              checksOf = name: (fixture name).checks.x86_64-linux;
+            in
+            {
+              name = "no-hosts";
+              ok =
+                (fixture "no-hosts").fleetProblems == [ ]
+                && (fixture "no-hosts").nixosConfigurations == { }
+                && !(checksOf "no-hosts" ? secrets)
+                && !(checksOf "no-hosts" ? secrets-plaintext)
+                && !(checksOf "no-hosts-secrets" ? secrets)
+                && checksOf "no-hosts-secrets" ? secrets-plaintext
+                && checksOf "example" ? secrets
+                && checksOf "example" ? secrets-plaintext;
+              saw = lib.concatMap (name: [ "${name}: ${toString (lib.attrNames (checksOf name))}" ]) [
+                "no-hosts"
+                "no-hosts-secrets"
+                "example"
+              ];
+            }
+          )
         ];
       bad = lib.filter (r: !r.ok) results;
     in
