@@ -1890,7 +1890,7 @@ in
                 "comin-deploy-key"
                 "otlp-password"
                 "otlp-password-archive"
-                "remote-write-password-main"
+                "remote-write-password-default"
                 "tailscale-authkey"
               ];
             }
@@ -1904,19 +1904,20 @@ in
           && example.inventory.staging-node-001.logsUser == null
           &&
             example.inventory.staging-node-001.metricUsers == {
-              main = "host-staging-node-001";
+              default = "host-staging-node-001";
             }
           &&
             lib.mapAttrs (_: s: s.restartUnits) (
               lib.getAttrs [
                 "otlp-password"
                 "otlp-password-archive"
-                "remote-write-password-main"
+                "remote-write-password-default"
               ] example.nixosConfigurations.staging-node-001.config.sops.secrets
             ) == {
               otlp-password = [ "fluent-bit.service" ];
               otlp-password-archive = [ "fluent-bit-archive.service" ];
-              remote-write-password-main = [ "vmagent-main.service" ];
+              # Only a log target named default has the key from before targets.
+              remote-write-password-default = [ "vmagent-default.service" ];
             }
           # banlist.logTarget: the ban list is fetched with that target's
           # endpoint and credentials, one of two.

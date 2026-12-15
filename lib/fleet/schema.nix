@@ -40,9 +40,9 @@ let
   };
 
   # A place every host ships to: its address, and each host's user and
-  # password there.
+  # password there, the password's key by target name.
   target =
-    address: what: secret:
+    address: what: passwordKey: passwordKeyText:
     types.submodule (
       { name, ... }:
       {
@@ -57,19 +57,22 @@ let
           };
           passwordSecret = mkOption {
             type = types.str;
-            # default's is the key one endpoint had before targets.
-            default = if name == "default" then secret else "${secret}-${name}";
-            defaultText = "${secret}-<target>, or ${secret} for the target default";
+            default = passwordKey name;
+            defaultText = passwordKeyText;
             description = "The key in each host's secrets.yaml that holds its password there.";
           };
         };
       }
     );
 
-  logTarget = target "endpoint" "The OTLP endpoint each host ships its journal to." "otlp-password";
-  metricTarget =
-    target "url" "The Prometheus remote write URL each host pushes its metrics to."
-      "remote-write-password";
+  logTarget =
+    target "endpoint" "The OTLP endpoint each host ships its journal to."
+      # default's is the key one endpoint had before targets.
+      (name: if name == "default" then "otlp-password" else "otlp-password-${name}")
+      "otlp-password-<target>, or otlp-password for the target default";
+  metricTarget = target "url" "The Prometheus remote write URL each host pushes its metrics to." (
+    name: "remote-write-password-${name}"
+  ) "remote-write-password-<target>";
   # logs as fleet.nix had it before it could list several: one endpoint,
   # which is the target default.
   oneEndpoint = types.addCheck types.attrs (l: builtins.isString (l.endpoint or null));
