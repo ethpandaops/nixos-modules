@@ -132,7 +132,9 @@ own signed commit (the pull request says how). host-deploy only
 fast-forwards a branch to a commit that's already there, so it works either
 way. With `push`, refresh-keys pushes only the keys gone from GitHub: a key
 new on GitHub logs in as its person once it lands, so it waits for a person
-in a proposal, as below (with `pr`, one pull request holds both). The jobs
+in a proposal, as below (with `pr`, one pull request holds both); with
+`--add push` it lands with the removals instead, for a caller that trusts
+the listed accounts' GitHub keys as they are. The jobs
 that only propose (cve-scan's whitelist, kernel-series, nixos-release, and
 refresh-keys' new keys) push the change to a branch, start its check and
 open a pull request in either mode; with `pr` it says how to land it signed,

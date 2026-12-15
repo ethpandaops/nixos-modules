@@ -896,6 +896,25 @@ for mode in $MODES; do
   [ "$(tip keys-added "$(proposal_of keys-added "$mode")" "${mode/updater/}")" = "$proposal" ] || fail_case "the proposal's branch moved"
   [ ! -e "$STUB/notices" ] || fail_case "posted a notice: $(cat "$STUB/notices")"
 done
+
+# The same key new on GitHub, with --add push: it lands on master, and the
+# proposal of it left open closes.
+seed keys-add-push && with_branch keys-add-push update/refresh-keys-abcdef012345 && checkouts keys-add-push
+if has updater; then
+  case_ "refresh-keys --add push under the updater, a key new on GitHub: the pusher moves master to it, and the proposal left open closes"
+  start=$(tip keys-add-push refs/heads/master)
+  run keys-add-push updater 0 WEBHOOK="$WEBHOOK" refresh-keys --host a --add push
+  [ "$(keys_at "$WORK/keys-add-push/origin.git" master)" = "alice-old alice-new" ] || fail_case "master's keys aren't GitHub's: $(keys_at "$WORK/keys-add-push/origin.git" master)"
+  [ "$(git -C "$WORK/keys-add-push/origin.git" rev-parse master~1)" = "$start" ] || fail_case "master didn't move by one commit"
+  expect_none keys-add-push updater '^updater-propose (.* )?--title'
+  expect_line keys-add-push updater "updater-propose $(q --task daily --close --head refs/heads/update/refresh-keys-abcdef012345 --base master --comment 'GitHub has no key left to add.')"
+  grep -q 'so landed; it deploys once check passes' "$STUB/notices" || fail_case "the notice doesn't say the key landed: $(cat "$STUB/notices" 2>/dev/null)"
+
+  case_ "refresh-keys --add push with --mode pr: refused before it reads or writes anything"
+  run keys-add-push updater 2 WEBHOOK="$WEBHOOK" refresh-keys --host a --mode pr --add push
+  expect_out '--add push lands the additions, which needs --mode push'
+  expect_none keys-add-push updater '^(gh|updater-push|updater-propose|nix) '
+fi
 cp "$STUB/alice-new.pub" "$STUB/github-alice.keys"
 
 if has gha; then

@@ -1,4 +1,5 @@
-# refresh-keys --host <host> [--branch master] [--mode push|pr]: refresh
+# refresh-keys --host <host> [--branch master] [--mode push|pr]
+# [--add propose|push]: refresh
 # keys/<login>.keys from github.com/<login>.keys for the people already
 # listed (never adding or removing anyone). A key gone from GitHub goes at
 # once; a key new on GitHub waits for a person, since whoever gets into a
@@ -7,7 +8,9 @@
 # start check) and the additions go to a pull request or issue on the
 # refresh-keys branch (lib.sh's propose), which the next run with nothing
 # left to add closes. With mode pr a person lands every change anyway, so
-# both go in that one proposal.
+# both go in that one proposal. --add push (mode push only) lands the
+# additions with the removals instead, for a caller that trusts the listed
+# accounts' GitHub keys as they are; a proposal left open then closes.
 #
 # WEBHOOK (a plain Discord webhook URL), or else the file WEBHOOK_FILE names
 # (an updater task's credential WEBHOOK), gets every change and problem;
@@ -20,7 +23,11 @@
 # A fetch that fails, returns lines that aren't SSH keys or returns no keys
 # at all (as after someone deletes theirs) keeps the pinned keys and fails
 # the run, for a person to decide.
-host="" branch=master mode=push
+host="" branch=master mode=push add=propose
+usage() {
+  echo "usage: refresh-keys --host <host> [--branch master] [--mode push|pr] [--add propose|push]" >&2
+  exit 2
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
   --host)
@@ -35,12 +42,18 @@ while [ "$#" -gt 0 ]; do
     mode=$2
     shift 2
     ;;
-  *)
-    echo "usage: refresh-keys --host <host> [--branch master] [--mode push|pr]" >&2
-    exit 2
+  --add)
+    add=$2
+    shift 2
     ;;
+  *) usage ;;
   esac
 done
+case "$add" in propose | push) ;; *) usage ;; esac
+if [ "$add" = push ] && [ "$mode" != push ]; then
+  echo "refresh-keys: --add push lands the additions, which needs --mode push" >&2
+  exit 2
+fi
 if [ -z "$host" ]; then
   echo "refresh-keys: --host is required" >&2
   exit 2
@@ -110,13 +123,29 @@ for file in keys/*.keys; do
   changed+=("$login")
 done
 
+# What lands on the branch: the removals, and with --add push the additions.
+cp "$work/removed" "$work/landing"
+[ "$add" = propose ] || cat "$work/added" >>"$work/landing"
 # removed: landed, failed, or nothing; proposed: new, already, failed, or nothing.
 removed="" proposed=""
-if [ "$mode" = push ] && [ -s "$work/removed" ]; then
+if [ "$mode" = push ] && [ -s "$work/landing" ]; then
   for login in "${changed[@]}"; do
-    cp "$work/$login.kept" "keys/$login.keys"
+    if [ "$add" = push ]; then
+      cp "$work/$login.new" "keys/$login.keys"
+    else
+      cp "$work/$login.kept" "keys/$login.keys"
+    fi
   done
-  { echo "keys: remove the keys gone from GitHub"; echo; cat "$work/removed"; } >"$work/remove-message"
+  if [ "$add" = push ]; then
+    {
+      echo "keys: refresh from GitHub"
+      echo
+      [ ! -s "$work/removed" ] || { echo "Removed:"; cat "$work/removed"; echo; }
+      [ ! -s "$work/added" ] || { echo "Added:"; cat "$work/added"; echo; }
+    } >"$work/remove-message"
+  else
+    { echo "keys: remove the keys gone from GitHub"; echo; cat "$work/removed"; } >"$work/remove-message"
+  fi
   cat "$work/remove-message"
   if build_hosts "$host" && git add keys && commit_as_bot "$work/remove-message" &&
     land push "$branch" "$work/remove-message"; then
@@ -126,7 +155,7 @@ if [ "$mode" = push ] && [ -s "$work/removed" ]; then
   fi
 fi
 
-if [ "$removed" != failed ] && { [ -s "$work/added" ] || { [ "$mode" = pr ] && [ -s "$work/removed" ]; }; }; then
+if [ "$removed" != failed ] && { { [ "$add" = propose ] && [ -s "$work/added" ]; } || { [ "$mode" = pr ] && [ -s "$work/removed" ]; }; }; then
   for login in "${changed[@]}"; do
     cp "$work/$login.new" "keys/$login.keys"
   done
@@ -183,12 +212,14 @@ text=""
 case "$removed" in
 landed)
   if [ -n "${dry_run:-}" ]; then
-    text+=$'Gone from GitHub; a dry run, so nothing was pushed (the updater doesn\'t apply this repository):\n'"$(cat "$work/removed")"$'\n'
+    text+=$'Gone from GitHub; a dry run, so nothing was pushed (the updater doesn\'t apply this repository):\n'"$(cat "$work/landing")"$'\n'
+  elif [ "$add" = push ]; then
+    text+=$'Changed on GitHub, so landed; it deploys once check passes:\n'"$(cat "$work/landing")"$'\n'
   else
     text+=$'Gone from GitHub, so removed; it deploys once check passes:\n'"$(cat "$work/removed")"$'\n'
   fi
   ;;
-failed) text+=$'Gone from GitHub, but the removal didn\'t land (the build, the push or starting check failed; the run says which):\n'"$(cat "$work/removed")"$'\n' ;;
+failed) text+=$'Gone from GitHub, but the removal didn\'t land (the build, the push or starting check failed; the run says which):\n'"$(cat "$work/landing")"$'\n' ;;
 esac
 case "$proposed" in
 new)
