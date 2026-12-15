@@ -491,6 +491,13 @@ in
       default = "https://github.com";
       description = "Where the repositories are, as <gitUrl>/<slug>.git.";
     };
+    jobs = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      readOnly = true;
+      default = import ../../ci { inherit pkgs lib; };
+      defaultText = lib.literalMD "the daily jobs' scripts (ci/) at this module's revision";
+      description = "The daily jobs (ci/) at this module's revision, such as jobs.refresh-keys: for a task that runs the host's own copy of a job rather than the one the repository's flake.lock pins.";
+    };
     repositories = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule repositoryOptions);
       default = { };
