@@ -23,8 +23,13 @@
 # logbox: the journal reaches the OTLP endpoint with the configured basic
 # auth: an ordinary entry, an audit record for a sudoers change, a command a
 # logged-in user runs as root and a BPF program load; container output
-# doesn't. Module loads after boot count by when they started. fluent-bit's
-# counters reach node-exporter's textfile directory.
+# doesn't, and the target default keeps its journal position where the one
+# endpoint before targets did. Module loads after boot count by when they
+# started. A second log target and a second metric target, each down until
+# late, hold up neither the first's shipping nor its own: each gets what it
+# missed once it's up.
+# The host's metrics reach the remote write endpoint with its labels and
+# basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
 # node-exporter answering on its interface only, not the public one, is the
 # digitalocean test's.
@@ -129,25 +134,34 @@ let
         time.sleep(0.1)
     subprocess.run(sys.argv[1:], check=True)
   '';
-  # Appends each request's Authorization header and its (gunzipped) protobuf
-  # body to /var/lib/otlp-sink.log. The strings the test looks for appear
-  # verbatim in the protobuf.
-  sink = pkgs.writeText "otlp-sink.py" ''
-    import gzip, http.server
+  # Listens on the port its first argument names and appends each request's
+  # path, Authorization header and (decompressed) protobuf body to the file
+  # its second names: OTLP logs (gzip) and remote write (vmagent's zstd).
+  # The strings the test looks for appear verbatim in the protobuf.
+  sink = pkgs.writeText "sink.py" ''
+    import compression.zstd, gzip, http.server, sys
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            if self.headers.get("Content-Encoding") == "gzip":
+            encoding = self.headers.get("Content-Encoding")
+            if encoding == "gzip":
                 body = gzip.decompress(body)
-            with open("/var/lib/otlp-sink.log", "ab") as log:
+            elif encoding == "zstd":
+                body = compression.zstd.decompress(body)
+            with open(sys.argv[2], "ab") as log:
                 log.write(f"{self.path} {self.headers.get('Authorization')}\n".encode() + body + b"\n")
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-    http.server.HTTPServer(("127.0.0.1", 4318), Handler).serve_forever()
+    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
   '';
+  # A sink on <port>, writing <file>; started at boot unless the test starts it.
+  sinkService = port: file: atBoot: {
+    wantedBy = lib.optional atBoot "multi-user.target";
+    serviceConfig.ExecStart = "${pkgs.python3.interpreter} ${sink} ${toString port} ${file}";
+  };
 in
 {
   name = "monitoring";
@@ -222,16 +236,38 @@ in
       fleet = "logfleet";
       environment = "staging";
     };
-    ethpandaops.monitoring.logs = {
-      enable = true;
-      endpoint = "http://127.0.0.1:4318";
-      user = "nixhost-test";
-      passwordFile = "${pkgs.writeText "otlp-password" "s3cret"}";
+    ethpandaops.monitoring = {
+      logs = {
+        enable = true;
+        targets.default = {
+          endpoint = "http://127.0.0.1:4318";
+          user = "nixhost-test";
+          passwordFile = "${pkgs.writeText "otlp-password" "s3cret"}";
+        };
+        # Down until the test starts its sink.
+        targets.spare = {
+          endpoint = "http://127.0.0.1:4319";
+          user = "nixhost-spare";
+          passwordFile = "${pkgs.writeText "otlp-password-spare" "sp4re"}";
+        };
+      };
+      metrics.targets = {
+        main = {
+          url = "http://127.0.0.1:4320/api/v1/write";
+          user = "nixhost-test";
+          passwordFile = "${pkgs.writeText "remote-write-password" "s3cret"}";
+        };
+        # Down until the test starts its sink.
+        spare.url = "http://127.0.0.1:4321/api/v1/write";
+      };
     };
-    systemd.services.otlp-sink = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "fluent-bit.service" ];
-      serviceConfig.ExecStart = "${pkgs.python3.interpreter} ${sink}";
+    systemd.services = {
+      otlp-sink = sinkService 4318 "/var/lib/otlp-sink.log" true // {
+        before = [ "fluent-bit.service" ];
+      };
+      otlp-sink-spare = sinkService 4319 "/var/lib/otlp-sink-spare.log" false;
+      metrics-sink = sinkService 4320 "/var/lib/metrics-sink.log" true;
+      metrics-sink-spare = sinkService 4321 "/var/lib/metrics-sink-spare.log" false;
     };
     environment.systemPackages = [ pkgs.curl ];
   };
@@ -290,12 +326,12 @@ in
       # Log shipping (logbox).
       auth = "Basic " + base64.b64encode(b"nixhost-test:s3cret").decode()
 
-      def shipped(text):
-          status, _ = logbox.execute(f"grep -q -a -F -- '{text}' /var/lib/otlp-sink.log")
+      def shipped(text, sink="otlp-sink"):
+          status, _ = logbox.execute(f"grep -q -a -F -- '{text}' /var/lib/{sink}.log")
           return status == 0
 
-      def wait_shipped(text):
-          retry(lambda _: shipped(text), timeout_seconds=60)
+      def wait_shipped(text, sink="otlp-sink", timeout=60):
+          retry(lambda _: shipped(text, sink), timeout_seconds=timeout)
 
       start_all()
       server.wait_for_unit("multi-user.target")
@@ -307,6 +343,7 @@ in
       server.succeed("systemctl stop nixhost-smart.timer")
       server.succeed("systemctl is-active nixhost-vulnix.timer")
       logbox.wait_for_unit("fluent-bit.service")
+      logbox.wait_for_unit("fluent-bit-spare.service")
       logbox.wait_for_unit("auditd.service")
       logbox.wait_for_unit("audit-rules-nixos.service")
 
@@ -436,6 +473,9 @@ in
           logbox.succeed("logger -t logtest -p user.err marker-ordinary-entry")
           wait_shipped("marker-ordinary-entry")
           assert shipped(f"/v1/logs {auth}"), "no request with the configured basic auth"
+          # The target default keeps its place in the journal where the one
+          # endpoint before targets kept it.
+          logbox.succeed("test -s /var/lib/fluent-bit/journal.db")
           for text in ["host.name", "logbox", "ethpandaops.fleet", "logfleet", "deployment.environment", "staging", "syslog.identifier", "logtest", "ERROR"]:
               assert shipped(text), text
 
@@ -517,15 +557,58 @@ in
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
 
-      with subtest("fluent-bit's counters reach node-exporter"):
-          logbox.succeed("systemctl start nixhost-logs-metrics.service")
-          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_logs.prom")
-          assert "nixhost_logs_up 1" in out, out
-          assert 'fluentbit_output_proc_records_total{name="opentelemetry.0"}' in out, out
-          logbox.systemctl("stop fluent-bit.service")
-          logbox.succeed("systemctl start nixhost-logs-metrics.service")
-          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_logs.prom")
-          assert "nixhost_logs_up 0" in out, out
+      # These two wait for retries, so they come after the module subtests:
+      # drift's first ss, a minute after boot, loads the socket diag modules,
+      # which would count as late loads there.
+      with subtest("a log target that's down holds up none of the others, and gets what it missed once it's up"):
+          # spare's endpoint has been down since boot; default had everything above.
+          logbox.succeed("logger -t logtest marker-while-spare-down")
+          wait_shipped("marker-while-spare-down")
+          logbox.fail("test -e /var/lib/otlp-sink-spare.log")
+          logbox.succeed("systemctl start otlp-sink-spare.service")
+          # fluent-bit retries after 5 to 10 s, then twice as long each time.
+          wait_shipped("marker-while-spare-down", "otlp-sink-spare", timeout=180)
+          spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
+          assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
+          assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to default"
+
+      with subtest("the host's metrics reach a remote write target with its labels, one that's down holding up none"):
+          # vmagent scrapes every 30 s.
+          wait_shipped("nixhost_info", "metrics-sink", timeout=120)
+          assert shipped(f"/api/v1/write {auth}", "metrics-sink"), "no push with the configured basic auth"
+          for text in ["nixhost", "logbox", "fleet", "logfleet", "environment", "staging", "job", "node"]:
+              assert shipped(text, "metrics-sink"), text
+          # spare's endpoint has been down since boot: its vmagent retries.
+          logbox.succeed("systemctl start nixhost-remote-write-metrics.service")
+          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_remote_write.prom")
+          retries = re.search(r'^vmagent_remotewrite_retries_count_total\{target="spare",[^}]*\} (\S+)$', out, re.M)
+          assert retries and float(retries.group(1)) > 0, out
+          logbox.fail("test -e /var/lib/metrics-sink-spare.log")
+          logbox.succeed("systemctl start metrics-sink-spare.service")
+          wait_shipped("nixhost_info", "metrics-sink-spare", timeout=120)
+          # No credentials for spare: none sent.
+          assert shipped("/api/v1/write None", "metrics-sink-spare"), "spare got credentials it wasn't given"
+
+      with subtest("fluent-bit's and vmagent's counters reach node-exporter, by target"):
+          logbox.succeed("systemctl start nixhost-logs-metrics.service nixhost-remote-write-metrics.service")
+          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_logs.prom /var/lib/node-exporter/nixhost_remote_write.prom")
+          for target in ["default", "spare"]:
+              assert f'nixhost_logs_up{{target="{target}"}} 1' in out, out
+              assert f'fluentbit_output_proc_records_total{{target="{target}",name="opentelemetry.0"}}' in out, out
+          for target in ["main", "spare"]:
+              assert f'nixhost_remote_write_up{{target="{target}"}} 1' in out, out
+              assert f'vmagent_remotewrite_pending_data_bytes{{target="{target}",' in out, out
+          # One family, every target's series under it.
+          assert out.count("# TYPE fluentbit_output_proc_records_total ") == 1, out
+          logbox.systemctl("stop fluent-bit-spare.service vmagent-spare.service")
+          logbox.succeed("systemctl start nixhost-logs-metrics.service nixhost-remote-write-metrics.service")
+          # node-exporter takes both files.
+          out = logbox.succeed("curl -sf --max-time 5 http://127.0.0.1:9100/metrics")
+          for up, first in [("nixhost_logs_up", "default"), ("nixhost_remote_write_up", "main")]:
+              assert f'{up}{{target="{first}"}} 1' in out, out
+              assert f'{up}{{target="spare"}} 0' in out, out
+          assert 'fluentbit_output_proc_records_total{name="opentelemetry.0",target="default"}' in out, out
+          assert 'vmagent_remotewrite_requests_total{status_code="2XX",target="main"' in out, out
 
       with subtest("every protection the configuration turns on is in force"):
           out = metrics()
@@ -537,7 +620,7 @@ in
           server.succeed("auditctl -s | grep -qx 'backlog_limit 8192'")
 
       with subtest("the audit source is the kernel metrics' own, without log shipping"):
-          server.fail("systemctl cat fluent-bit.service")
+          server.fail("systemctl list-unit-files --no-legend 'fluent-bit*' | grep -q .")
           server.succeed("systemctl is-active --quiet auditd.service")
           # Each rule key once per architecture, and nothing else.
           rules = server.succeed("auditctl -l").splitlines()

@@ -638,14 +638,16 @@ class Doctor:
 
     def no_external_checks(self, lines):
         """Stands in for fleet.nix's externalChecks when it lists none. A
-        fleet whose hosts ship logs or join a tailnet relies on users and
-        keys outside this repository, and with nothing checking them a host
-        would install and then fail to report without a word, so that's
-        unread, not a pass."""
-        if self.fleet.get("logs") is not None or self.fleet.get("tailnet") is not None:
-            lines.append("fleet.nix sends logs or joins a tailnet, and no externalChecks entry confirms the other side has each host's user and key: add one")
+        fleet whose hosts ship logs or metrics or join a tailnet relies on
+        users and keys outside this repository, and with nothing checking
+        them a host would install and then fail to report without a word, so
+        that's unread, not a pass."""
+        if self.fleet.get("logs") is not None or self.fleet.get("tailnet") is not None or self.fleet.get("metrics"):
+            lines.append(
+                "fleet.nix sends logs or metrics or joins a tailnet, and no externalChecks entry confirms the other side has each host's user and key: add one"
+            )
             return 2
-        lines.append("fleet.nix lists no external checks, and its hosts report nowhere outside it (logs and tailnet are null)")
+        lines.append("fleet.nix lists no external checks, and its hosts report nowhere outside it (logs and tailnet are null, metrics empty)")
         return 0
 
     def external(self, lines, spec):

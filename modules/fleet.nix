@@ -1,8 +1,9 @@
 # What every host of a fleet built with lib.mkFleet gets from the fleet's
 # fleet.nix: its name, where comin pulls from, its environment's admin
-# webhook, its labels, log shipping, the tailnet and vulnix. lib.mkFleet sets
-# ethpandaops.fleet.* from fleet.nix and the host's directory; every value
-# here is a default a cluster, pool or host file can override.
+# webhook, its labels, where its logs and metrics go and which log target
+# its ban list is fetched with, the tailnet and vulnix. lib.mkFleet sets ethpandaops.fleet.* from fleet.nix and the host's
+# directory; every value here is a default a cluster, pool or host file can
+# override.
 {
   config,
   lib,
@@ -14,6 +15,8 @@ let
   settings = cfg.settings;
   node = cfg.node;
   secrets = config.sops.secrets;
+  logs = config.ethpandaops.monitoring.logs;
+  logUsers = lib.optionalAttrs logs.enable (lib.mapAttrs (_: t: t.user) logs.targets);
 in
 {
   options.ethpandaops.fleet = {
@@ -122,13 +125,24 @@ in
         }
       ];
 
+      banlist.logTarget = lib.mkIf (settings.banlist.logTarget != null) (
+        lib.mkDefault settings.banlist.logTarget
+      );
+
       monitoring = {
         logs = lib.mkIf (settings.logs != null) {
           enable = true;
-          inherit (settings.logs) endpoint;
-          user = settings.logs.userPrefix + node.configName;
-          passwordFile = secrets.otlp-password.path;
+          targets = lib.mapAttrs (_: t: {
+            inherit (t) endpoint;
+            user = t.userPrefix + node.configName;
+            passwordFile = secrets.${t.passwordSecret}.path;
+          }) settings.logs;
         };
+        metrics.targets = lib.mapAttrs (_: t: {
+          inherit (t) url;
+          user = t.userPrefix + node.configName;
+          passwordFile = secrets.${t.passwordSecret}.path;
+        }) settings.metrics;
         tailscale =
           if settings.tailnet != null then
             {
@@ -145,14 +159,24 @@ in
       };
     };
 
-    sops.secrets = {
-      comin-deploy-key = lib.mkIf (settings.deployKey == "sops") { };
-      # One webhook per environment, for the hosts' notices.
-      admin-webhook.sopsFile = lib.mkDefault cfg.cluster.secretsFile;
-      # fluent-bit reads it when it starts.
-      otlp-password = lib.mkIf (settings.logs != null) { restartUnits = [ "fluent-bit.service" ]; };
-      tailscale-authkey = lib.mkIf (settings.tailnet != null) { };
-    };
+    sops.secrets = lib.mkMerge (
+      [
+        {
+          comin-deploy-key = lib.mkIf (settings.deployKey == "sops") { };
+          # One webhook per environment, for the hosts' notices.
+          admin-webhook.sopsFile = lib.mkDefault cfg.cluster.secretsFile;
+          tailscale-authkey = lib.mkIf (settings.tailnet != null) { };
+        }
+      ]
+      # Each target's password, which its fluent-bit or vmagent reads when
+      # it starts.
+      ++ lib.mapAttrsToList (name: t: {
+        ${t.passwordSecret}.restartUnits = [ "${logs.targets.${name}.unit}.service" ];
+      }) (if settings.logs == null then { } else settings.logs)
+      ++ lib.mapAttrsToList (name: t: {
+        ${t.passwordSecret}.restartUnits = [ "vmagent-${name}.service" ];
+      }) settings.metrics
+    );
 
     ethpandaops.fleet.inventory = {
       inherit (node)
@@ -167,7 +191,12 @@ in
       deployBranch = config.ethpandaops.deploy.branch;
       deployKey = settings.deployKey;
       deployKeyFile = config.ethpandaops.deploy.deployKeyFile;
-      logsUser = if settings.logs == null then null else config.ethpandaops.monitoring.logs.user;
+      # The host's user at each log and metric target, and at the log target
+      # when there's only one (null otherwise).
+      inherit logUsers;
+      logsUser =
+        if lib.length (lib.attrNames logUsers) == 1 then lib.head (lib.attrValues logUsers) else null;
+      metricUsers = lib.mapAttrs (_: t: t.user) config.ethpandaops.monitoring.metrics.targets;
       tailnet = settings.tailnet != null;
       # The keys the configuration reads from the host's own file and from its
       # environment's, so scripts can tell which are missing without

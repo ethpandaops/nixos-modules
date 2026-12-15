@@ -106,6 +106,9 @@ let
       lib.optional (!lib.elem fleet.layout layouts)
         "fleet.nix is for layout ${toString fleet.layout}; this nixos-modules builds layouts ${toString layouts}: run `fleet upgrade`, or bump nixos-modules"
     ++ map (e: "fleet.nix lists the environment ${e} more than once") dupEnvs
+    ++ lib.optional (
+      fleet.banlist.logTarget != null && !(fleet.logs != null && fleet.logs ? ${fleet.banlist.logTarget})
+    ) "fleet.nix: banlist.logTarget is ${fleet.banlist.logTarget}, which isn't one of its logs targets"
     ++ map (d: "clusters/${d} isn't an environment in fleet.nix: add it there or remove it") (
       lib.filter (d: !(lib.elem d envNames)) (dirsIn clusters)
     )

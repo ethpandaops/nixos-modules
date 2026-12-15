@@ -1,7 +1,9 @@
 # node-exporter (with the systemd and textfile collectors, which carry every
 # nixhost_* metric) and comin's exporter, reachable only over the tailnet
 # interface. The box joins the tailnet with a single-use tagged auth key, so
-# whatever scrapes it labels the series; nothing here names the box.
+# whatever scrapes it labels the series; nothing here names the box. Besides,
+# the box can push the same metrics to targets of its own
+# (monitoring.metrics.targets, remote-write.nix).
 {
   config,
   lib,
@@ -18,6 +20,7 @@ in
     ./kernel.nix
     ./labels.nix
     ./logs.nix
+    ./remote-write.nix
     ./smart.nix
     ./vulnix.nix
   ];

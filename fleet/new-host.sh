@@ -149,7 +149,8 @@ else
     echo "# A placeholder: \`fleet secrets\` replaces it with the sops-encrypted file."
     echo "# Never put a real value here (checks.secrets-plaintext fails on one)."
     [ "$(jq -r .deployKey <<<"$fleet")" != sops ] || echo "comin-deploy-key: REPLACE"
-    [ "$(jq -r .logs <<<"$fleet")" = null ] || echo "otlp-password: REPLACE"
+    # Each log and metric target's password.
+    jq -r '[(.logs // {})[], (.metrics // {})[]] | map(.passwordSecret) | unique[] | "\(.): REPLACE"' <<<"$fleet"
     [ "$(jq -r .tailnet <<<"$fleet")" = null ] || echo "tailscale-authkey: REPLACE"
   } >"$dir/secrets.yaml"
 fi

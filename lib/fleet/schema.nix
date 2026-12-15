@@ -39,6 +39,44 @@ let
     };
   };
 
+  # A place every host ships to: its address, and each host's user and
+  # password there, the password's key by target name.
+  target =
+    address: what: passwordKey: passwordKeyText:
+    types.submodule (
+      { name, ... }:
+      {
+        options = {
+          ${address} = mkOption {
+            type = types.str;
+            description = what;
+          };
+          userPrefix = mkOption {
+            type = types.str;
+            description = "Each host is user <userPrefix><configuration> there.";
+          };
+          passwordSecret = mkOption {
+            type = types.str;
+            default = passwordKey name;
+            defaultText = passwordKeyText;
+            description = "The key in each host's secrets.yaml that holds its password there.";
+          };
+        };
+      }
+    );
+
+  logTarget =
+    target "endpoint" "The OTLP endpoint each host ships its journal to."
+      # default's is the key one endpoint had before targets.
+      (name: if name == "default" then "otlp-password" else "otlp-password-${name}")
+      "otlp-password-<target>, or otlp-password for the target default";
+  metricTarget = target "url" "The Prometheus remote write URL each host pushes its metrics to." (
+    name: "remote-write-password-${name}"
+  ) "remote-write-password-<target>";
+  # logs as fleet.nix had it before it could list several: one endpoint,
+  # which is the target default.
+  oneEndpoint = types.addCheck types.attrs (l: builtins.isString (l.endpoint or null));
+
   externalCheck = types.submodule {
     options = {
       name = mkOption {
@@ -156,21 +194,35 @@ in
       description = "The tailnet each host joins with tailscale-authkey from its secrets, for its exporters; null when the hosts are scraped some other way.";
     };
     logs = mkOption {
-      type = types.nullOr (
-        types.submodule {
-          options = {
-            endpoint = mkOption {
-              type = types.str;
-              description = "The OTLP endpoint each host ships its journal to.";
-            };
-            userPrefix = mkOption {
-              type = types.str;
-              description = "Each host ships as user <userPrefix><configuration>, its password otlp-password in its secrets.";
-            };
-          };
+      type = types.nullOr (types.coercedTo oneEndpoint (l: { default = l; }) (types.attrsOf logTarget));
+      example = lib.literalExpression ''
+        {
+          default = { endpoint = "https://otlp.example.org"; userPrefix = "host-"; };
+          archive = { endpoint = "https://otlp.example.net"; userPrefix = "example-"; };
         }
-      );
-      description = "Journal shipping; null ships nothing.";
+      '';
+      description = ''
+        Where each host ships its journal, by target name, each target by a
+        fluent-bit of its own; null ships nothing. `{ endpoint; userPrefix; }`
+        alone is the target default. default keeps the unit, journal position
+        and buffer the one endpoint had before targets, and its password key,
+        otlp-password.
+      '';
+    };
+    banlist.logTarget = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "default";
+      description = ''
+        The logs target whose endpoint and credentials each host's ban list
+        is fetched with (ethpandaops.banlist.logTarget). null leaves it to
+        ethpandaops.banlist: the one log target, when there's just one.
+      '';
+    };
+    metrics = mkOption {
+      type = types.attrsOf metricTarget;
+      default = { };
+      description = "Where each host pushes its metrics, by target name, besides being scraped; {} pushes nothing.";
     };
     vulnix = mkOption {
       type = types.bool;
