@@ -596,6 +596,9 @@ in
           wait_shipped("marker-file-new")
           # What's written while the copier is down comes when it's back.
           logbox.systemctl("stop nixhost-log-file-app-log.service")
+          # It stopped on the SIGTERM, not at the timeout's SIGKILL.
+          result = logbox.succeed("systemctl show -p Result --value nixhost-log-file-app-log.service").strip()
+          assert result == "success", result
           logbox.succeed(f"echo marker-file-down >> {app_log}")
           logbox.systemctl("start nixhost-log-file-app-log.service")
           logbox.succeed(f"echo marker-file-after >> {app_log}")

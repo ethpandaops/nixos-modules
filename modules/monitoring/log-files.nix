@@ -58,13 +58,25 @@ let
         };
       };
     in
-    # fluent-bit is the main process, and a stop's SIGTERM reaches it alone
-    # (KillMode=process): it writes out what it has read, which it won't read
-    # again, and jq and systemd-cat finish copying it and end with the pipe.
+    # A stop's SIGTERM reaches this script alone (KillMode=mixed), which
+    # passes it on to fluent-bit, then waits for fluent-bit to write out what
+    # it has read (it won't read it again) and for jq and systemd-cat to
+    # finish copying it. fluent-bit mustn't get systemd's SIGCONT too: its
+    # handlers for both call localtime(), and when they interrupt each other
+    # it deadlocks and ignores the stop.
     pkgs.writeShellScript (unit name) ''
-      exec ${lib.getExe pkgs.fluent-bit} --quiet --config ${settings} \
-        > >(${lib.getExe pkgs.jq} --raw-output --unbuffered .log |
-          ${lib.getExe' config.systemd.package "systemd-cat"} --identifier=${name} --level-prefix=false)
+      lines=$RUNTIME_DIRECTORY/lines
+      rm -f "$lines"
+      ${lib.getExe' pkgs.coreutils "mkfifo"} -m 0600 "$lines"
+      ${lib.getExe pkgs.jq} --raw-output --unbuffered .log <"$lines" |
+        ${lib.getExe' config.systemd.package "systemd-cat"} --identifier=${name} --level-prefix=false &
+      ${lib.getExe pkgs.fluent-bit} --quiet --config ${settings} >"$lines" &
+      fluent_bit=$!
+      trap 'kill -TERM "$fluent_bit" 2>/dev/null' TERM INT
+      # Until the trap, or fluent-bit stopping on its own; then until the
+      # copy is done.
+      wait "$fluent_bit"
+      wait
     '';
 in
 {
@@ -97,9 +109,10 @@ in
           ExecStart = copier name path;
           Restart = "always";
           RestartSec = 5;
-          KillMode = "process";
+          KillMode = "mixed";
           DynamicUser = true;
           StateDirectory = unit name;
+          RuntimeDirectory = unit name;
           AmbientCapabilities = "CAP_DAC_READ_SEARCH";
           CapabilityBoundingSet = "CAP_DAC_READ_SEARCH";
           NoNewPrivileges = true;
