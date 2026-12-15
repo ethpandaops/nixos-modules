@@ -258,6 +258,7 @@ let
     "disk-full"
     "failed-unit"
     "logs-not-shipping"
+    "remote-write-not-shipping"
     "banlist-not-ready"
   ];
 

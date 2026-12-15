@@ -15,7 +15,10 @@
 # (fluent-bit-<target>.service) with its own place in the journal, its own
 # buffer on disk and its own retries, so a target that's down or
 # misconfigured holds up none of the others, and changing one restarts only
-# its own. (One fluent-bit with an output per target shares one task table:
+# its own. The target default keeps the unit and state the one endpoint had
+# before there were targets (fluent-bit.service, /var/lib/fluent-bit), so a
+# host that shipped then carries on from its place in the journal, its
+# buffer with it. (One fluent-bit with an output per target shares one task table:
 # an endpoint down for about a day can fill it, and then nothing reaches the
 # others either.) While its endpoint is unreachable a fluent-bit keeps
 # retrying and buffers up to 512 MB, dropping the oldest beyond that.
@@ -133,15 +136,29 @@ in
     enable = lib.mkEnableOption "shipping the journal, with audit records, over OTLP/HTTP";
     targets = lib.mkOption {
       type = lib.types.attrsOf (
-        lib.types.submodule {
-          options = target.options // {
-            endpoint = lib.mkOption {
-              type = lib.types.str;
-              example = "https://otlp.example.org";
-              description = "The OTLP/HTTP endpoint, without a path; logs go to its /v1/logs.";
+        lib.types.submodule (
+          { name, ... }:
+          {
+            options = target.options // {
+              endpoint = lib.mkOption {
+                type = lib.types.str;
+                example = "https://otlp.example.org";
+                description = "The OTLP/HTTP endpoint, without a path; logs go to its /v1/logs.";
+              };
+              unit = lib.mkOption {
+                type = lib.types.str;
+                readOnly = true;
+                default = if name == "default" then "fluent-bit" else "fluent-bit-${name}";
+                defaultText = "fluent-bit-<name>, or fluent-bit for default";
+                description = ''
+                  The unit that ships to the target (<unit>.service), and its
+                  state directory under /var/lib. default's are fluent-bit, as
+                  the one endpoint's were before targets.
+                '';
+              };
             };
-          };
-        }
+          }
+        )
       );
       default = { };
       example = lib.literalExpression ''
@@ -160,7 +177,8 @@ in
       description = ''
         Where the journal goes, each target by its own fluent-bit
         (fluent-bit-<name>.service): one down or misconfigured holds up none
-        of the others.
+        of the others. The target named default runs as fluent-bit.service,
+        with /var/lib/fluent-bit, as the one endpoint did before targets.
       '';
     };
     inputs = lib.mkOption {
@@ -221,7 +239,7 @@ in
     warnings = lib.optional (cfg.endpoint != null) (
       "ethpandaops.monitoring.logs.endpoint, user and passwordFile are superseded by "
       + "ethpandaops.monitoring.logs.targets.<name>: they set targets.default, so set "
-      + "targets.default.{endpoint,user,passwordFile} instead to keep fluent-bit-default.service as it is."
+      + "targets.default.{endpoint,user,passwordFile} instead."
     );
 
     ethpandaops.monitoring.logs.targets = lib.mkIf (cfg.endpoint != null) {
@@ -283,7 +301,7 @@ in
     systemd.services =
       lib.mapAttrs' (
         name: t:
-        lib.nameValuePair "fluent-bit-${name}" {
+        lib.nameValuePair t.unit {
           description = "Ship the journal to ${name}";
           wantedBy = [ "multi-user.target" ];
           after = [ "network-online.target" ];
@@ -292,7 +310,7 @@ in
             DynamicUser = true;
             # The whole journal, not only its own.
             SupplementaryGroups = "systemd-journal";
-            StateDirectory = "fluent-bit-${name}";
+            StateDirectory = t.unit;
             LoadCredential = target.credentials t;
             ExecStart = pkgs.writeShellScript "fluent-bit-${name}" ''
               ${lib.optionalString (t.passwordFile != null) ''

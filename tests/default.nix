@@ -327,8 +327,9 @@ in
 
   # monitoring.logs.targets and monitoring.metrics.targets: each target
   # gets a service of its own that shares no state, port or credential with
-  # another's, the options from before targets make targets.default, the
-  # ban list follows the one log target, what a target can't be is refused,
+  # another's, the options from before targets make targets.default, which
+  # keeps the unit and state directory they had, the ban list follows the
+  # one log target or the one it names, what a target can't be is refused,
   # and each service's own command passes fluent-bit's or vmagent's dry run.
   monitoring-targets =
     let
@@ -337,18 +338,20 @@ in
         (server.extendModules {
           modules = [ extra ];
         }).config;
+      # Two log targets, one with a password and a CA.
+      twoLogs = {
+        enable = true;
+        targets.main = {
+          endpoint = "https://otlp.example.org";
+          user = "host-example";
+          passwordFile = "/run/otlp-main";
+          tls.caFile = "/etc/ssl/example-ca.pem";
+        };
+        targets.archive.endpoint = "http://192.0.2.7:4318";
+      };
       two = host {
         ethpandaops.monitoring = {
-          logs = {
-            enable = true;
-            targets.main = {
-              endpoint = "https://otlp.example.org";
-              user = "host-example";
-              passwordFile = "/run/otlp-main";
-              tls.caFile = "/etc/ssl/example-ca.pem";
-            };
-            targets.archive.endpoint = "http://192.0.2.7:4318";
-          };
+          logs = twoLogs;
           metrics.targets.main = {
             url = "https://metrics.example.org/api/v1/write";
             user = "host-example";
@@ -415,10 +418,17 @@ in
         "ethpandaops.monitoring.metrics.targets.x.url must look like" = host {
           ethpandaops.monitoring.metrics.targets.x.url = "metrics.example.org/api/v1/write";
         };
+        "ethpandaops.banlist.logTarget is nowhere, which isn't one of" = host {
+          ethpandaops.monitoring.logs = twoLogs;
+          ethpandaops.banlist = {
+            mode = "shadow";
+            logTarget = "nowhere";
+          };
+        };
       };
       refused = message: c: lib.any (a: !a.assertion && lib.hasPrefix message a.message) c.assertions;
       results = {
-        "a service per target, no fluent-bit.service, and none without targets" =
+        "a service per target, and none without targets" =
           units two == [
             "fluent-bit-archive"
             "fluent-bit-main"
@@ -441,22 +451,37 @@ in
               "key:/run/client.key"
               "password:/run/remote-write-main"
             ];
-        "endpoint, user and passwordFile alone are targets.default, with a warning" =
-          units legacy == [ "fluent-bit-default" ]
+        # So a host that shipped before targets carries on from its journal
+        # position and buffer.
+        "endpoint, user and passwordFile alone are targets.default, as fluent-bit.service with its state, with a warning" =
+          units legacy == [ "fluent-bit" ]
+          && (unit legacy "fluent-bit").StateDirectory == "fluent-bit"
           && lib.attrNames legacy.ethpandaops.monitoring.logs.targets == [ "default" ]
           && legacy.ethpandaops.monitoring.logs.targets.default.endpoint == "https://otlp.example.org"
           && legacy.ethpandaops.monitoring.logs.targets.default.user == "host-example"
-          && (unit legacy "fluent-bit-default").LoadCredential == [ "password:/run/otlp-password" ]
+          && (unit legacy "fluent-bit").LoadCredential == [ "password:/run/otlp-password" ]
           && superseded legacy
           && !superseded two;
         # The ban list comes from the endpoint of the one log target; with
-        # two, nothing guesses which.
-        "the ban list's defaults are the one log target's, and none with two" =
+        # two, nothing guesses which, and logTarget names one.
+        "the ban list's defaults are the one log target's, none with two, and logTarget's" =
           legacy.ethpandaops.banlist.url == "https://otlp.example.org/banlist/v1"
           && legacy.ethpandaops.banlist.user == "host-example"
           && legacy.ethpandaops.banlist.passwordFile == "/run/otlp-password"
           && two.ethpandaops.banlist.url == null
-          && two.ethpandaops.banlist.user == null;
+          && two.ethpandaops.banlist.user == null
+          && (
+            let
+              named =
+                (host {
+                  ethpandaops.monitoring.logs = twoLogs;
+                  ethpandaops.banlist.logTarget = "main";
+                }).ethpandaops.banlist;
+            in
+            named.url == "https://otlp.example.org/banlist/v1"
+            && named.user == "host-example"
+            && named.passwordFile == two.ethpandaops.monitoring.logs.targets.main.passwordFile
+          );
       };
       failed =
         lib.attrNames (lib.filterAttrs (_: ok: !ok) results)
@@ -1754,6 +1779,7 @@ in
         duplicate-names = "two hosts are both configuration a";
         unknown-layout = "fleet.nix is for layout 2";
         unfilled = "fleet.nix: logs.default.endpoint is still REPLACE";
+        banlist-unknown-target = "fleet.nix: banlist.logTarget is main, which isn't one of its logs targets";
       };
       results =
         lib.mapAttrsToList (
@@ -1872,7 +1898,7 @@ in
           # its password restarts.
           &&
             example.inventory.staging-node-001.logUsers == {
-              main = "host-staging-node-001";
+              default = "host-staging-node-001";
               archive = "archive-staging-node-001";
             }
           && example.inventory.staging-node-001.logsUser == null
@@ -1888,16 +1914,27 @@ in
                 "remote-write-password-main"
               ] example.nixosConfigurations.staging-node-001.config.sops.secrets
             ) == {
-              otlp-password = [ "fluent-bit-main.service" ];
+              otlp-password = [ "fluent-bit.service" ];
               otlp-password-archive = [ "fluent-bit-archive.service" ];
               remote-write-password-main = [ "vmagent-main.service" ];
             }
+          # banlist.logTarget: the ban list is fetched with that target's
+          # endpoint and credentials, one of two.
+          && (
+            let
+              host = example.nixosConfigurations.staging-node-001.config;
+            in
+            host.ethpandaops.banlist.url == "https://logs.example.org/banlist/v1"
+            && host.ethpandaops.banlist.user == "host-staging-node-001"
+            && host.ethpandaops.banlist.passwordFile == host.sops.secrets.otlp-password.path
+          )
           # fleet.nix's logs as one { endpoint; userPrefix; }, from before it
-          # could list several: the target default, with otlp-password.
+          # could list several: the target default, with otlp-password and
+          # the unit it had.
           && external.inventory.staging-node-001.logsUser == "host-staging-node-001"
           &&
             external.nixosConfigurations.staging-node-001.config.sops.secrets.otlp-password.restartUnits == [
-              "fluent-bit-default.service"
+              "fluent-bit.service"
             ]
           && example.ci.autoTargets == [ ]
           && calledHash ".github/workflows/check.yaml" != calledHash ".github/workflows/cve-scan.yaml"

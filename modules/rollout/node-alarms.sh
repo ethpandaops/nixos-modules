@@ -30,6 +30,21 @@ positive() { [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -gt 0 ]; }
 recent() { [[ "${1:-}" =~ ^[0-9]+$ ]] && [ $(($2 - $1)) -lt "$WINDOW" ]; }
 source_on() { jq -e --arg s "$1" '.sources | has($s)' "$ALARMS" >/dev/null 2>&1; }
 
+# not_shipping <source> <file> <metric> <kind>: <kind>:<target> for each
+# target whose agent doesn't answer (<metric>{target=...} isn't 1). A file
+# without target labels, as logs wrote before targets (until its timer runs
+# after a switch), holds one series for the lot: <kind> unless it's 1.
+not_shipping() {
+  local out
+  source_on "$1" || return 0
+  out=$(prom_series "$2" "$3" target)
+  if [ -n "$out" ]; then
+    awk -F'\t' -v kind="$4" '$2 != 1 { print kind ":" $1 }' <<<"$out"
+  elif [ "$(prom "$2" "$3")" != 1 ]; then
+    echo "$4"
+  fi
+}
+
 # alarms <now>: the alarms, one per line, each kind[:detail].
 alarms() {
   local now=$1 file max_age bare_metal kinds kind mtime check v at lost uptime out
@@ -135,17 +150,8 @@ alarms() {
     echo "failed-unit:check-failed"
   fi
 
-  # Each target whose fluent-bit doesn't answer. A file written before
-  # targets had labels (until the timer runs after a switch) holds one
-  # series for the lot.
-  if source_on logs; then
-    out=$(prom_series nixhost_logs nixhost_logs_up target)
-    if [ -n "$out" ]; then
-      awk -F'\t' '$2 != 1 { print "logs-not-shipping:" $1 }' <<<"$out"
-    elif [ "$(prom nixhost_logs nixhost_logs_up)" != 1 ]; then
-      echo "logs-not-shipping"
-    fi
-  fi
+  not_shipping logs nixhost_logs nixhost_logs_up logs-not-shipping
+  not_shipping remoteWrite nixhost_remote_write nixhost_remote_write_up remote-write-not-shipping
   if source_on banlist && [ "$(prom nixhost_banlist nixhost_banlist_ready)" != 1 ]; then
     echo "banlist-not-ready"
   fi

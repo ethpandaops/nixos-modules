@@ -57,8 +57,9 @@ let
           };
           passwordSecret = mkOption {
             type = types.str;
-            default = "${secret}-${name}";
-            defaultText = "${secret}-<target>";
+            # default's is the key one endpoint had before targets.
+            default = if name == "default" then secret else "${secret}-${name}";
+            defaultText = "${secret}-<target>, or ${secret} for the target default";
             description = "The key in each host's secrets.yaml that holds its password there.";
           };
         };
@@ -70,14 +71,8 @@ let
     target "url" "The Prometheus remote write URL each host pushes its metrics to."
       "remote-write-password";
   # logs as fleet.nix had it before it could list several: one endpoint,
-  # which is the target default, with the password it had.
+  # which is the target default.
   oneEndpoint = types.addCheck types.attrs (l: builtins.isString (l.endpoint or null));
-  fromOneEndpoint = l: {
-    default = {
-      passwordSecret = "otlp-password";
-    }
-    // l;
-  };
 
   externalCheck = types.submodule {
     options = {
@@ -196,17 +191,29 @@ in
       description = "The tailnet each host joins with tailscale-authkey from its secrets, for its exporters; null when the hosts are scraped some other way.";
     };
     logs = mkOption {
-      type = types.nullOr (types.coercedTo oneEndpoint fromOneEndpoint (types.attrsOf logTarget));
+      type = types.nullOr (types.coercedTo oneEndpoint (l: { default = l; }) (types.attrsOf logTarget));
       example = lib.literalExpression ''
         {
-          main = { endpoint = "https://otlp.example.org"; userPrefix = "host-"; };
+          default = { endpoint = "https://otlp.example.org"; userPrefix = "host-"; };
           archive = { endpoint = "https://otlp.example.net"; userPrefix = "example-"; };
         }
       '';
       description = ''
         Where each host ships its journal, by target name, each target by a
         fluent-bit of its own; null ships nothing. `{ endpoint; userPrefix; }`
-        alone is the target default, with otlp-password.
+        alone is the target default. default keeps the unit, journal position
+        and buffer the one endpoint had before targets, and its password key,
+        otlp-password.
+      '';
+    };
+    banlist.logTarget = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "default";
+      description = ''
+        The logs target whose endpoint and credentials each host's ban list
+        is fetched with (ethpandaops.banlist.logTarget). null leaves it to
+        ethpandaops.banlist: the one log target, when there's just one.
       '';
     };
     metrics = mkOption {

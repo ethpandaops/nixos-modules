@@ -1,7 +1,7 @@
 # What every host of a fleet built with lib.mkFleet gets from the fleet's
 # fleet.nix: its name, where comin pulls from, its environment's admin
-# webhook, its labels, where its logs and metrics go, the tailnet and
-# vulnix. lib.mkFleet sets ethpandaops.fleet.* from fleet.nix and the host's
+# webhook, its labels, where its logs and metrics go and which log target
+# its ban list is fetched with, the tailnet and vulnix. lib.mkFleet sets ethpandaops.fleet.* from fleet.nix and the host's
 # directory; every value here is a default a cluster, pool or host file can
 # override.
 {
@@ -125,6 +125,10 @@ in
         }
       ];
 
+      banlist.logTarget = lib.mkIf (settings.banlist.logTarget != null) (
+        lib.mkDefault settings.banlist.logTarget
+      );
+
       monitoring = {
         logs = lib.mkIf (settings.logs != null) {
           enable = true;
@@ -167,7 +171,7 @@ in
       # Each target's password, which its fluent-bit or vmagent reads when
       # it starts.
       ++ lib.mapAttrsToList (name: t: {
-        ${t.passwordSecret}.restartUnits = [ "fluent-bit-${name}.service" ];
+        ${t.passwordSecret}.restartUnits = [ "${logs.targets.${name}.unit}.service" ];
       }) (if settings.logs == null then { } else settings.logs)
       ++ lib.mapAttrsToList (name: t: {
         ${t.passwordSecret}.restartUnits = [ "vmagent-${name}.service" ];

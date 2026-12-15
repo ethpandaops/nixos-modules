@@ -38,6 +38,8 @@
 #   disk-full:<mount>     /, /nix, /boot or /var's filesystem 97 % full or more
 #   failed-unit:<unit>    a systemd unit in the failed state
 #   logs-not-shipping:<target>  a target's fluent-bit not answering (monitoring.logs)
+#   remote-write-not-shipping:<target>  a target's vmagent not answering
+#                         (monitoring.metrics.targets)
 #   banlist-not-ready     the ban list's chain not in place (banlist)
 #   <kind>:stale          the metrics a kind is read from missing, older than
 #                         about five of their writer's periods, or written
@@ -57,6 +59,7 @@
 let
   k8s = config.ethpandaops.kubernetes;
   monitoring = name: lib.attrByPath [ "ethpandaops" "monitoring" name "enable" ] false config;
+  metricTargets = lib.attrByPath [ "ethpandaops" "monitoring" "metrics" "targets" ] { } config;
   banlist = lib.attrByPath [ "ethpandaops" "banlist" ] { } config;
 
   # The textfile sources the alarms read, each only when its module is on,
@@ -100,6 +103,12 @@ let
             enable = monitoring "logs";
             file = "nixhost_logs";
             kinds = [ "logs-not-shipping" ];
+            maxAge = 300;
+          };
+          remoteWrite = {
+            enable = metricTargets != { };
+            file = "nixhost_remote_write";
+            kinds = [ "remote-write-not-shipping" ];
             maxAge = 300;
           };
           banlist = {

@@ -474,8 +474,9 @@ a plain gh token too, outside the updater.
 ([modules/rollout/node-report.nix](modules/rollout/node-report.nix) lists
 them): drift, a protection off, an unknown SSH key or BPF loader, lost audit
 records, a failing drive, a degraded array, a full system disk, a failed
-unit, logs or the ban list down, and `<kind>:stale` or `<kind>:check-failed`
-when what a kind is read from stopped writing or failed. `rolloutPlan`'s
+unit, a log or metric target's agent or the ban list down, and
+`<kind>:stale` or `<kind>:check-failed` when what a kind is read from
+stopped writing or failed. `rolloutPlan`'s
 `alarms` lists the kinds a host must not report to move or settle. Gate on
 what makes a move unsafe and a deploy can't fix, such as
 `[ "smart" "raid-degraded" "disk-full" ]`: drift, a failed unit or logs down

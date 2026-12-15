@@ -23,9 +23,11 @@
 # logbox: the journal reaches the OTLP endpoint with the configured basic
 # auth: an ordinary entry, an audit record for a sudoers change, a command a
 # logged-in user runs as root and a BPF program load; container output
-# doesn't. Module loads after boot count by when they started. A second log
-# target and a second metric target, each down until late, hold up neither
-# the first's shipping nor its own: each gets what it missed once it's up.
+# doesn't, and the target default keeps its journal position where the one
+# endpoint before targets did. Module loads after boot count by when they
+# started. A second log target and a second metric target, each down until
+# late, hold up neither the first's shipping nor its own: each gets what it
+# missed once it's up.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
@@ -237,7 +239,7 @@ in
     ethpandaops.monitoring = {
       logs = {
         enable = true;
-        targets.main = {
+        targets.default = {
           endpoint = "http://127.0.0.1:4318";
           user = "nixhost-test";
           passwordFile = "${pkgs.writeText "otlp-password" "s3cret"}";
@@ -261,7 +263,7 @@ in
     };
     systemd.services = {
       otlp-sink = sinkService 4318 "/var/lib/otlp-sink.log" true // {
-        before = [ "fluent-bit-main.service" ];
+        before = [ "fluent-bit.service" ];
       };
       otlp-sink-spare = sinkService 4319 "/var/lib/otlp-sink-spare.log" false;
       metrics-sink = sinkService 4320 "/var/lib/metrics-sink.log" true;
@@ -340,7 +342,7 @@ in
       server.wait_for_unit("smartd.service")
       server.succeed("systemctl stop nixhost-smart.timer")
       server.succeed("systemctl is-active nixhost-vulnix.timer")
-      logbox.wait_for_unit("fluent-bit-main.service")
+      logbox.wait_for_unit("fluent-bit.service")
       logbox.wait_for_unit("fluent-bit-spare.service")
       logbox.wait_for_unit("auditd.service")
       logbox.wait_for_unit("audit-rules-nixos.service")
@@ -471,6 +473,9 @@ in
           logbox.succeed("logger -t logtest -p user.err marker-ordinary-entry")
           wait_shipped("marker-ordinary-entry")
           assert shipped(f"/v1/logs {auth}"), "no request with the configured basic auth"
+          # The target default keeps its place in the journal where the one
+          # endpoint before targets kept it.
+          logbox.succeed("test -s /var/lib/fluent-bit/journal.db")
           for text in ["host.name", "logbox", "ethpandaops.fleet", "logfleet", "deployment.environment", "staging", "syslog.identifier", "logtest", "ERROR"]:
               assert shipped(text), text
 
@@ -556,7 +561,7 @@ in
       # drift's first ss, a minute after boot, loads the socket diag modules,
       # which would count as late loads there.
       with subtest("a log target that's down holds up none of the others, and gets what it missed once it's up"):
-          # spare's endpoint has been down since boot; main had everything above.
+          # spare's endpoint has been down since boot; default had everything above.
           logbox.succeed("logger -t logtest marker-while-spare-down")
           wait_shipped("marker-while-spare-down")
           logbox.fail("test -e /var/lib/otlp-sink-spare.log")
@@ -565,7 +570,7 @@ in
           wait_shipped("marker-while-spare-down", "otlp-sink-spare", timeout=180)
           spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
           assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
-          assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to main"
+          assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to default"
 
       with subtest("the host's metrics reach a remote write target with its labels, one that's down holding up none"):
           # vmagent scrapes every 30 s.
@@ -587,9 +592,10 @@ in
       with subtest("fluent-bit's and vmagent's counters reach node-exporter, by target"):
           logbox.succeed("systemctl start nixhost-logs-metrics.service nixhost-remote-write-metrics.service")
           out = logbox.succeed("cat /var/lib/node-exporter/nixhost_logs.prom /var/lib/node-exporter/nixhost_remote_write.prom")
-          for target in ["main", "spare"]:
+          for target in ["default", "spare"]:
               assert f'nixhost_logs_up{{target="{target}"}} 1' in out, out
               assert f'fluentbit_output_proc_records_total{{target="{target}",name="opentelemetry.0"}}' in out, out
+          for target in ["main", "spare"]:
               assert f'nixhost_remote_write_up{{target="{target}"}} 1' in out, out
               assert f'vmagent_remotewrite_pending_data_bytes{{target="{target}",' in out, out
           # One family, every target's series under it.
@@ -598,10 +604,10 @@ in
           logbox.succeed("systemctl start nixhost-logs-metrics.service nixhost-remote-write-metrics.service")
           # node-exporter takes both files.
           out = logbox.succeed("curl -sf --max-time 5 http://127.0.0.1:9100/metrics")
-          for up in ["nixhost_logs_up", "nixhost_remote_write_up"]:
-              assert f'{up}{{target="main"}} 1' in out, out
+          for up, first in [("nixhost_logs_up", "default"), ("nixhost_remote_write_up", "main")]:
+              assert f'{up}{{target="{first}"}} 1' in out, out
               assert f'{up}{{target="spare"}} 0' in out, out
-          assert 'fluentbit_output_proc_records_total{name="opentelemetry.0",target="main"}' in out, out
+          assert 'fluentbit_output_proc_records_total{name="opentelemetry.0",target="default"}' in out, out
           assert 'vmagent_remotewrite_requests_total{status_code="2XX",target="main"' in out, out
 
       with subtest("every protection the configuration turns on is in force"):

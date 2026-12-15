@@ -33,10 +33,11 @@
 #   "empty" empties both.
 #
 # Nothing here names a host, address or range of ours: the list's URL and
-# credentials default to those of the host's log target, when it has just
-# one (monitoring.logs.targets). Our own addresses belong in the publisher's
-# allow list, so they never reach the list; hosts only always allow the
-# generic ranges in `allow`, and whatever an optional allowFile adds.
+# credentials default to those of a log target (logTarget, by default the
+# host's one target in monitoring.logs.targets). Our own addresses belong in
+# the publisher's allow list, so they never reach the list; hosts only always
+# allow the generic ranges in `allow`, and whatever an optional allowFile
+# adds.
 #
 # Break-glass on one box: `systemctl stop nixhost-banlist-sets.service`
 # takes the chain out at once (and stops the puller); drift reports the
@@ -62,13 +63,9 @@
 let
   cfg = config.ethpandaops.banlist;
   logs = config.ethpandaops.monitoring.logs or { enable = false; };
-  # The list comes from the log target's endpoint by default, with its
-  # credentials, when there's only one; with several, nothing guesses which.
-  logTarget =
-    let
-      targets = lib.attrValues (logs.targets or { });
-    in
-    if logs.enable && lib.length targets == 1 then lib.head targets else null;
+  logTargets = if logs.enable then logs.targets else { };
+  # The log target url, user and passwordFile come from, if any.
+  logTarget = if cfg.logTarget == null then null else logTargets.${cfg.logTarget} or null;
   ipv6 = config.networking.enableIPv6;
 
   # Fully matched (builtins.match). An address without a prefix is one host.
@@ -148,23 +145,35 @@ in
         reboot-detect reports.
       '';
     };
+    logTarget = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default =
+        if lib.length (lib.attrNames logTargets) == 1 then lib.head (lib.attrNames logTargets) else null;
+      defaultText = lib.literalMD "the name of monitoring.logs' target, when it has just one";
+      example = "default";
+      description = ''
+        The log target (monitoring.logs.targets) whose endpoint and
+        credentials url, user and passwordFile default to. With several
+        targets nothing guesses which: name one here, or set those three.
+      '';
+    };
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default =
         if logTarget != null then "${lib.removeSuffix "/" logTarget.endpoint}/banlist/v1" else null;
-      defaultText = lib.literalMD "the endpoint of monitoring.logs' only target, with /banlist/v1";
+      defaultText = lib.literalMD "logTarget's endpoint, with /banlist/v1";
       description = "Where the signed list is, fetched with basic auth.";
     };
     user = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = if logTarget != null then logTarget.user else null;
-      defaultText = lib.literalMD "the user of monitoring.logs' only target";
+      defaultText = lib.literalMD "logTarget's user";
       description = "The basic auth user.";
     };
     passwordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = if logTarget != null then logTarget.passwordFile else null;
-      defaultText = lib.literalMD "the passwordFile of monitoring.logs' only target";
+      defaultText = lib.literalMD "logTarget's passwordFile";
       description = "A file holding the basic auth password.";
     };
     publicKeys = lib.mkOption {
@@ -224,8 +233,12 @@ in
     (lib.mkIf (cfg.mode != "off") {
       assertions = [
         {
+          assertion = cfg.logTarget == null || logTargets ? ${cfg.logTarget};
+          message = "ethpandaops.banlist.logTarget is ${toString cfg.logTarget}, which isn't one of monitoring.logs.targets (${toString (lib.attrNames logTargets)}).";
+        }
+        {
           assertion = cfg.url != null && cfg.user != null && cfg.passwordFile != null;
-          message = "ethpandaops.banlist needs url, user and passwordFile (by default those of monitoring.logs' target, when it has only one).";
+          message = "ethpandaops.banlist needs url, user and passwordFile (by default logTarget's: monitoring.logs' target, when it has just one).";
         }
         {
           assertion = cfg.publicKeys != [ ];

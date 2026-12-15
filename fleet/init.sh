@@ -128,9 +128,11 @@ cat >fleet.nix <<EOF
 
   # Where each host ships its journal over OTLP, by target name, or null.
   # Each host is user <userPrefix><configuration> at each, its password
-  # otlp-password-<target> in its secrets.yaml.
+  # otlp-password-<target> in its secrets.yaml (otlp-password for default).
+  # With a second target, banlist.logTarget names the one the ban list is
+  # fetched with.
   logs = {
-    main = {
+    default = {
       endpoint = "REPLACE";
       userPrefix = "REPLACE";
     };

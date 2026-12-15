@@ -92,11 +92,13 @@ checkout.
    says.
 5. **What the hosts report to (person).** Each host ships its journal to
    each target in `fleet.nix` `logs` as `<userPrefix><config>`, with
-   `otlp-password-<target>` from its secrets (`otlp-password` for a
-   `logs` that's one `{ endpoint; userPrefix; }`), pushes its metrics to
-   each target in `metrics` the same way (`remote-write-password-<target>`),
-   and joins the tailnet with a single-use `tailscale-authkey`; whatever
-   runs those endpoints needs the user and the key first. The inventory
+   `otlp-password-<target>` from its secrets (`otlp-password` for the
+   target `default`, which is what a `logs` that's one
+   `{ endpoint; userPrefix; }` becomes), pushes its metrics to each target
+   in `metrics` the same way (`remote-write-password-<target>`), and joins
+   the tailnet with a single-use `tailscale-authkey`; whatever runs those
+   endpoints needs the user and the key first. With more than one log
+   target, `banlist.logTarget` names the one the ban list is fetched with. The inventory
    lists each host's users (`logUsers`, `metricUsers`). Write a script that
    checks your side of it (the user exists, the host is scraped) and list
    it in `fleet.nix` `externalChecks`: `fleet doctor` and `fleet install`'s
