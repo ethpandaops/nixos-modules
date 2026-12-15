@@ -101,6 +101,8 @@ in
       ;
   };
 
+  shell-commands = import ./shell-commands.nix { inherit pkgs lib; };
+
   # The k3s module's agents and joining servers, which the VM test's single
   # server doesn't show. Evaluated, not built.
   k3s-roles =

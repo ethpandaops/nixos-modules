@@ -22,7 +22,8 @@
 #
 # logbox: the journal reaches the OTLP endpoint with the configured basic
 # auth: an ordinary entry, an audit record for a sudoers change, a command a
-# logged-in user runs as root and a BPF program load; container output
+# logged-in user runs as root, the lines typed at an interactive shell, a
+# secret on them redacted, and a BPF program load; container output
 # doesn't, and the target default keeps its journal position where the one
 # endpoint before targets did. Module loads after boot count by when they
 # started. A second log target and a second metric target, each down until
@@ -256,6 +257,7 @@ in
           passwordFile = "/etc/test-password-spare";
         };
       };
+      shellCommands.enable = true;
       metrics.targets = {
         main = {
           url = "http://127.0.0.1:4320/api/v1/write";
@@ -515,6 +517,17 @@ in
           wait_shipped("marker-after-service")
           assert not shipped("marker-service-exec"), "a service's command was recorded"
 
+      with subtest("the lines typed at an interactive shell are shipped, a secret on them redacted"):
+          logbox.succeed(
+              "printf 'export API_TOKEN=marker-typed-secret\\necho marker-typed-line\\nexit\\n' > /tmp/typed",
+              "sh -c 'echo 1001 > /proc/self/loginuid && exec script -qec \"bash -i\" /dev/null < /tmp/typed > /dev/null'",
+          )
+          wait_shipped("echo marker-typed-line")
+          for text in ["shell-command", "shell.cwd", "API_TOKEN=[REDACTED]"]:
+              assert shipped(text), text
+          assert not shipped("marker-typed-secret"), "the secret was shipped"
+          logbox.succeed("journalctl -o cat SYSLOG_IDENTIFIER=shell-command | grep -q marker-typed-secret")
+
       with subtest("a BPF program load is shipped with the process and login uid"):
           logbox.succeed("sh -c 'echo 1001 > /proc/self/loginuid && exec ${pkgs.python3.interpreter} ${bpfLoad}'")
           wait_shipped('comm="bpf-marker"')
@@ -584,6 +597,10 @@ in
           logbox.succeed("systemctl start otlp-sink-spare.service")
           # fluent-bit retries after 5 to 10 s, then twice as long each time.
           wait_shipped("marker-while-spare-down", "otlp-sink-spare", timeout=180)
+          # A line typed at a shell reaches it too, redacted as for default.
+          logbox.succeed("sh -c 'echo 1001 > /proc/self/loginuid && exec script -qec \"bash -i\" /dev/null < /tmp/typed > /dev/null'")
+          wait_shipped("API_TOKEN=[REDACTED]", "otlp-sink-spare")
+          assert not shipped("marker-typed-secret", "otlp-sink-spare"), "the secret was shipped to spare"
           spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
           assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
           assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to default"

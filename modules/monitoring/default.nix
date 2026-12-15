@@ -23,6 +23,7 @@ in
     ./labels.nix
     ./logs.nix
     ./remote-write.nix
+    ./shell-commands.nix
     ./smart.nix
     ./vulnix.nix
   ];
