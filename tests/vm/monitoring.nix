@@ -474,35 +474,6 @@ in
           for text in ["host.name", "logbox", "ethpandaops.fleet", "logfleet", "deployment.environment", "staging", "syslog.identifier", "logtest", "ERROR"]:
               assert shipped(text), text
 
-      with subtest("a log target that's down holds up none of the others, and gets what it missed once it's up"):
-          # spare's endpoint has been down since boot; main had everything above.
-          logbox.succeed("logger -t logtest marker-while-spare-down")
-          wait_shipped("marker-while-spare-down")
-          logbox.fail("test -e /var/lib/otlp-sink-spare.log")
-          logbox.succeed("systemctl start otlp-sink-spare.service")
-          # fluent-bit retries after 5 to 10 s, then twice as long each time.
-          wait_shipped("marker-while-spare-down", "otlp-sink-spare", timeout=180)
-          spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
-          assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
-          assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to main"
-
-      with subtest("the host's metrics reach a remote write target with its labels, one that's down holding up none"):
-          # vmagent scrapes every 30 s.
-          wait_shipped("nixhost_info", "metrics-sink", timeout=120)
-          assert shipped(f"/api/v1/write {auth}", "metrics-sink"), "no push with the configured basic auth"
-          for text in ["nixhost", "logbox", "fleet", "logfleet", "environment", "staging", "job", "node"]:
-              assert shipped(text, "metrics-sink"), text
-          # spare's endpoint has been down since boot: its vmagent retries.
-          logbox.succeed("systemctl start nixhost-remote-write-metrics.service")
-          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_remote_write.prom")
-          retries = re.search(r'^vmagent_remotewrite_retries_count_total\{target="spare",[^}]*\} (\S+)$', out, re.M)
-          assert retries and float(retries.group(1)) > 0, out
-          logbox.fail("test -e /var/lib/metrics-sink-spare.log")
-          logbox.succeed("systemctl start metrics-sink-spare.service")
-          wait_shipped("nixhost_info", "metrics-sink-spare", timeout=120)
-          # No credentials for spare: none sent.
-          assert shipped("/api/v1/write None", "metrics-sink-spare"), "spare got credentials it wasn't given"
-
       with subtest("a sudoers change is shipped as an audit record"):
           logbox.succeed("echo '# audit test' >> /etc/sudoers")
           wait_shipped('key="sudoers"')
@@ -580,6 +551,38 @@ in
           wait_shipped("marker-after-docker")
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
+
+      # These two wait for retries, so they come after the module subtests:
+      # drift's first ss, a minute after boot, loads the socket diag modules,
+      # which would count as late loads there.
+      with subtest("a log target that's down holds up none of the others, and gets what it missed once it's up"):
+          # spare's endpoint has been down since boot; main had everything above.
+          logbox.succeed("logger -t logtest marker-while-spare-down")
+          wait_shipped("marker-while-spare-down")
+          logbox.fail("test -e /var/lib/otlp-sink-spare.log")
+          logbox.succeed("systemctl start otlp-sink-spare.service")
+          # fluent-bit retries after 5 to 10 s, then twice as long each time.
+          wait_shipped("marker-while-spare-down", "otlp-sink-spare", timeout=180)
+          spare = "Basic " + base64.b64encode(b"nixhost-spare:sp4re").decode()
+          assert shipped(f"/v1/logs {spare}", "otlp-sink-spare"), "no request with spare's own basic auth"
+          assert not shipped(f"/v1/logs {spare}"), "spare's credentials went to main"
+
+      with subtest("the host's metrics reach a remote write target with its labels, one that's down holding up none"):
+          # vmagent scrapes every 30 s.
+          wait_shipped("nixhost_info", "metrics-sink", timeout=120)
+          assert shipped(f"/api/v1/write {auth}", "metrics-sink"), "no push with the configured basic auth"
+          for text in ["nixhost", "logbox", "fleet", "logfleet", "environment", "staging", "job", "node"]:
+              assert shipped(text, "metrics-sink"), text
+          # spare's endpoint has been down since boot: its vmagent retries.
+          logbox.succeed("systemctl start nixhost-remote-write-metrics.service")
+          out = logbox.succeed("cat /var/lib/node-exporter/nixhost_remote_write.prom")
+          retries = re.search(r'^vmagent_remotewrite_retries_count_total\{target="spare",[^}]*\} (\S+)$', out, re.M)
+          assert retries and float(retries.group(1)) > 0, out
+          logbox.fail("test -e /var/lib/metrics-sink-spare.log")
+          logbox.succeed("systemctl start metrics-sink-spare.service")
+          wait_shipped("nixhost_info", "metrics-sink-spare", timeout=120)
+          # No credentials for spare: none sent.
+          assert shipped("/api/v1/write None", "metrics-sink-spare"), "spare got credentials it wasn't given"
 
       with subtest("fluent-bit's and vmagent's counters reach node-exporter, by target"):
           logbox.succeed("systemctl start nixhost-logs-metrics.service nixhost-remote-write-metrics.service")
