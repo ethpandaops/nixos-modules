@@ -460,6 +460,23 @@ class Promote(Fleet):
         _, out = self.run_env("staging", apply=False)
         self.assertIn("staging: advance s1 reboot", out)
 
+    def test_a_report_made_while_the_run_classified_isnt_dated_in_the_future(self):
+        # The run started 10 minutes before it classified s1 and read the
+        # Nodes again; s1 reported in between, with no alarm.
+        self.plan["alarms"] = ["smart"]
+        self.write("plan.json", self.plan)
+        cluster = json.loads((self.fake / "cluster.json").read_text())
+        for n in cluster["nodes"]:
+            n["metadata"]["annotations"]["nixos.ethpandaops.io/alarms"] = ""
+        self.write("cluster.json", cluster)
+        p = self.promoter("staging", apply=False)
+        p.now -= 600
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            p.step()
+        self.assertNotIn("in the future", out.getvalue())
+        self.assertIn("staging: advance s1 switch", out.getvalue())
+
     def moved_by_hand(self, hosts):
         """c2, a commit past c1 whose check passed, on the hosts' branches as
         a person pushed it, and running on them, as their reports from 5

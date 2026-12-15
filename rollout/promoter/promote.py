@@ -1050,6 +1050,8 @@ class Promoter:
                         # Classifying can take minutes, so decide on what the hosts report now.
                         self.cluster.nodes = {n["metadata"]["name"]: n for n in kubectl_get(self.args.context, "nodes")["nodes"]}
                         self.nodes.update(views(self.plan, self.cluster, self.hosts))
+                        # Judge those reports against now, not the run's start.
+                        self.now = snap.now = int(time.time())
                         continue
                 elif need == "provenance":
                     snap.provenance[action.host] = self.provenance(action.host, snap)
