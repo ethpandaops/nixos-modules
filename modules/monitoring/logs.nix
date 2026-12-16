@@ -35,6 +35,7 @@ let
   cfg = config.ethpandaops.monitoring.logs;
   kernel = config.ethpandaops.monitoring.kernel;
   target = import ./target.nix { inherit lib; };
+  fluentBit = import ./fluent-bit.nix;
 
   # scheme, host, port
   parse = builtins.match "(https?)://([^:/@]+)(:([0-9]+))?/?";
@@ -329,28 +330,19 @@ in
             SupplementaryGroups = "systemd-journal";
             StateDirectory = t.unit;
             LoadCredential = target.credentials t;
-            # A stop's SIGTERM, and the SIGCONT systemd sends after it, reach
-            # this script alone (KillMode=mixed), which passes only the
-            # SIGTERM on and waits for fluent-bit to flush and exit.
-            # fluent-bit's SIGCONT handler calls localtime(), as fluent-bit
-            # does on its way out after a SIGTERM; run during that call, it
-            # deadlocks fluent-bit until the SIGKILL at TimeoutStopSec, which
-            # still reaches the whole unit.
+            # So a stop can't deadlock fluent-bit (fluent-bit.nix).
             ExecStart = pkgs.writeShellScript "fluent-bit-${name}" ''
               ${lib.optionalString (t.passwordFile != null) ''
                 OTLP_PASSWORD=$(<"$CREDENTIALS_DIRECTORY/password")
                 export OTLP_PASSWORD
               ''}
               # "$@": tests add --dry-run.
-              ${lib.getExe pkgs.fluent-bit} --config ${
+              ${fluentBit.run ''${lib.getExe pkgs.fluent-bit} --config ${
                 (pkgs.formats.yaml { }).generate "fluent-bit-${name}.yaml" (settings name t)
-              } "$@" &
-              fluent_bit=$!
-              trap 'kill -TERM "$fluent_bit"; wait "$fluent_bit"; exit $?' TERM
-              # fluent-bit's exit status, stopped or not.
-              wait "$fluent_bit"
+              } "$@"''}
+              exit "$status"
             '';
-            KillMode = "mixed";
+            KillMode = fluentBit.killMode;
             Restart = "always";
             # Past fluent-bit's own grace (service.grace), so it can flush.
             TimeoutStopSec = 30;
