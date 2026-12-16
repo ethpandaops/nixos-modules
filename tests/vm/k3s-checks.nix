@@ -233,13 +233,16 @@ in
 
     with subtest("with every check off, the every-minute run still rewrites the status, so the Node stays healthy and ready"):
         machine.succeed("/run/booted-system/specialisation/no-checks/bin/switch-to-configuration test")
+        # The switch may start the every-minute run: hold its timer and let
+        # that run finish, so the deploy check writes last.
+        machine.succeed("systemctl stop nixhost-checks.timer")
+        machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-checks.service | grep -qx inactive")
         # A deploy check writes the status once; the Node reporter takes it
         # as unknown five minutes later unless something rewrites it.
         machine.succeed("systemctl start nixhost-health-check.service")
         deployed = status()
         assert deployed["phase"] == "deploy" and deployed["checks"] == {}, deployed
         assert deployed["health"] == deployed["readiness"] == "ok", deployed
-        # The test stopped the timer above.
         machine.succeed("systemctl start nixhost-checks.timer")
         retry(lambda _: status()["phase"] == "periodic", timeout_seconds=150)
         s = status()
