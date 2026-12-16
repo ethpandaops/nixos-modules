@@ -37,13 +37,9 @@ let
   target = import ./target.nix { inherit lib; };
 
   # scheme, host, port
-  parse = builtins.match "(https?)://([^:/]+)(:([0-9]+))?/?";
+  parse = builtins.match "(https?)://([^:/@]+)(:([0-9]+))?/?";
 
-  # Each target's fluent-bit serves its counters on a port of its own: 2020
-  # for the first target by name, 2021 for the next.
-  ports = lib.listToAttrs (
-    lib.imap0 (i: name: lib.nameValuePair name (2020 + i)) (lib.attrNames cfg.targets)
-  );
+  ports = lib.mapAttrs (_: t: t.metricsPort) cfg.targets;
 
   settings =
     name: t:
@@ -145,6 +141,17 @@ in
                 example = "https://otlp.example.org";
                 description = "The OTLP/HTTP endpoint, without a path; logs go to its /v1/logs.";
               };
+              metricsPort = lib.mkOption {
+                # fluent-bit runs as a dynamic user, which can't bind below 1024.
+                type = lib.types.ints.between 1024 65535;
+                default =
+                  if name == "default" then
+                    2020
+                  else
+                    20000 + lib.fromHexString (builtins.substring 0 3 (builtins.hashString "sha256" name));
+                defaultText = "2020 for default, otherwise a stable port in 20000–24095 derived from the name";
+                description = "Loopback port serving this target's counters. Set explicitly if ports collide.";
+              };
               unit = lib.mkOption {
                 type = lib.types.str;
                 readOnly = true;
@@ -215,6 +222,10 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = lib.allUnique (lib.attrValues ports);
+        message = "ethpandaops.monitoring.logs: duplicate metrics ports (${builtins.toJSON ports}). Set a distinct metricsPort for each target.";
+      }
+      {
         assertion = cfg.targets != { };
         message = "ethpandaops.monitoring.logs is on with no targets: list at least one in ethpandaops.monitoring.logs.targets.";
       }
@@ -229,10 +240,10 @@ in
         [
           {
             assertion = url != null;
-            message = "${where}.endpoint must look like https://host[:port], not ${t.endpoint}.";
+            message = "${where}.endpoint must look like https://host[:port] without embedded credentials.";
           }
         ]
-        ++ target.assertions where (url != null && lib.elemAt url 0 == "https") name t
+        ++ target.assertions where (lib.hasPrefix "https://" t.endpoint) name t
       ) cfg.targets
     );
 

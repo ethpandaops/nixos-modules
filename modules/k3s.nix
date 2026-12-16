@@ -9,6 +9,7 @@
   ...
 }:
 let
+  inherit (import ../lib/credentials.nix { inherit lib; }) outsideStore;
   cfg = config.ethpandaops.k3s;
   k3s = config.services.k3s;
   isServer = cfg.role == "server";
@@ -193,6 +194,8 @@ in
 
   config = {
     assertions = [
+      (outsideStore "ethpandaops.k3s.tokenFile" "secret" cfg.tokenFile)
+      (outsideStore "ethpandaops.k3s.agentTokenFile" "secret" cfg.agentTokenFile)
       {
         assertion = !snapshots || config.services.k3s.configPath == null;
         message = "ethpandaops.k3s.etcdSnapshots writes a drop-in next to k3s's default config file; leave services.k3s.configPath unset.";

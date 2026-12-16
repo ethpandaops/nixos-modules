@@ -111,7 +111,7 @@
 }:
 let
   info = lib.mapAttrs (
-    name: host:
+    _: host:
     let
       c = host.config;
       readiness = lib.filter (check: check.enable && check.kind == "readiness") (
@@ -321,6 +321,7 @@ let
   # aren't read here.
   ownKeys = [
     "toplevel"
+    "rebootInputs"
     "kernel"
     "kernelVersion"
     "initrd"

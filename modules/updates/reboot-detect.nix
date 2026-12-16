@@ -54,21 +54,7 @@ in
 
   options.ethpandaops.reboot.detect.components = lib.mkOption {
     type = lib.types.listOf lib.types.str;
-    default = [
-      "kernel"
-      "initrd"
-      "kernel-modules"
-      "kernel-params"
-      "systemd"
-    ]
-    # With module loading locked after boot, a module added to
-    # boot.kernelModules loads only at the next boot.
-    ++ lib.optional config.security.lockKernelModules "etc/modules-load.d/nixos.conf"
-    # A locked audit rule set takes a changed rule only at the next boot:
-    # the unit names the rules file, so it changes with any rule.
-    ++ lib.optional (
-      config.security.audit.enable == "lock"
-    ) "etc/systemd/system/audit-rules-nixos.service";
+    default = lib.attrNames (import ./reboot-inputs.nix { inherit config lib; });
     defaultText = lib.literalExpression ''
       [ "kernel" "initrd" "kernel-modules" "kernel-params" "systemd" ]
       ++ lib.optional config.security.lockKernelModules "etc/modules-load.d/nixos.conf"

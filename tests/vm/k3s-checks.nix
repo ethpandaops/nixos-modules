@@ -175,6 +175,15 @@ in
         assert s["readiness"] == "ok" and s["health"] == "ok", s
         assert s["checks"]["pod"]["message"] == "1 of 1 pods app=nixhost-test in default on machine are Ready", s
 
+    with subtest("a different system or an old result cannot report success"):
+        path = "/run/nixhost/checks/status.json"
+        verdict = {k: s[k] for k in ("system", "revision", "updatedAt", "health", "readiness")}
+        for change in ({"system": "old"}, {"revision": "old"}, {"updatedAt": 1}):
+            machine.succeed(f"echo '{json.dumps(verdict | change)}' >{path}", "systemctl start nixhost-node-report.service")
+            a = annotations()
+            assert a["health"] == a["readiness"] == "unknown", a
+        machine.succeed("systemctl start nixhost-checks.service")
+
     with subtest("the Node reporter's annotations, with the kubelet's boot ID and kernel"):
         machine.succeed("systemctl start nixhost-node-report.service")
         n = node()

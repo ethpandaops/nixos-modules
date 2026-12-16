@@ -97,7 +97,6 @@ let
       config.networking.firewall.allowedTCPPorts ++ config.services.openssh.ports
     else
       config.networking.firewall.allowedUDPPorts;
-  arg = lib.escapeShellArg;
 
   # Pairs of a guest's egress entries that overlap: the same protocol, and
   # addresses and ports that meet. Of overlapping elements of an interval
@@ -171,7 +170,7 @@ let
   # the first disk, its uplink matched by MAC.
   guestProfile =
     guest:
-    { lib, modulesPath, ... }:
+    { lib, ... }:
     {
       boot.loader.grub.enable = false;
       boot.initrd.availableKernelModules = [

@@ -10,7 +10,7 @@ shipping over a tailnet. Every module is tested in a NixOS VM in CI.
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixos-modules = {
       url = "github:ethpandaops/nixos-modules";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -61,6 +61,14 @@ is [tests/server.nix](tests/server.nix).
 
 Every box-side check writes `nixhost_*` metrics through node-exporter's
 textfile collector; alert rules live with the scraper.
+
+Log and remote write targets using basic auth require HTTPS. The ban list
+requires it too, including when it takes its endpoint from a log target.
+For a separately protected connection, set `allowInsecureHttp = true` on
+each affected target or on `ethpandaops.banlist` itself. Keep passwords
+and private keys in runtime files such as sops secrets. Each log target's
+`metricsPort` defaults to a stable loopback port based on its name (2020
+for `default`). Override it if two ports collide.
 
 ## Fleets
 
@@ -328,9 +336,16 @@ log where it isn't a GitHub Actions run.
   PodDisruptionBudget blocks its drain, its workloads are ready, nothing in
   the cluster is worse than when the roll started, and, with `alarms`, the
   host's own recent report lists none of the alarms of the kinds listed
-  (below). The host tells the promoter about itself on its Node; nothing
+  (below). Health and readiness are unknown if the last checks belong
+  to another system or revision or are over five minutes old.
+  The host tells the promoter about itself on its Node; nothing
   outside the cluster is asked. A canary one of these blocks waits for it;
   any other host is deferred behind the rest of the roll.
+- **Reboot checks** include the kernel module tree and the audit service
+  when its rules are locked. Even a custom class list applies the reboot
+  gate when these inputs change. From a fingerprint without them, the
+  kernel, initrd, systemd, kernel parameters and modules it has decide, and
+  a host with locked audit rules takes the gate.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot
@@ -542,7 +557,7 @@ Pull requests only: `master` needs a green `check`. It checks every flake
 check, on pull requests and master alike, and builds only those whose exact
 derivation hasn't passed before, on master or earlier on the same pull
 request; one that failed always runs. Each VM test builds in a job of its
-own, the rest (the example server, formatting, workflow lint and the like)
+own, the rest (the example server, formatting, deadnix, statix and workflow lint)
 together, so a change that touches nothing a check tests starts no build.
 master's runs queue rather than pile up: of the commits that land while one
 runs, only the newest is checked next. `nix flake check -L` runs them all

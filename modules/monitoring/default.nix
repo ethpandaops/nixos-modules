@@ -12,6 +12,8 @@
 let
   cfg = config.ethpandaops.monitoring;
   ts = cfg.tailscale;
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore;
+  dir = config.ethpandaops.metrics.textfileDir;
 in
 {
   imports = [
@@ -63,6 +65,15 @@ in
   };
 
   config = {
+    assertions = [
+      (outsideStore "ethpandaops.monitoring.tailscale.authKeyFile" "key" ts.authKeyFile)
+    ];
+
+    # With the last target gone there is no timer to replace the old series.
+    systemd.tmpfiles.rules =
+      lib.optional (!cfg.logs.enable) "r ${dir}/nixhost_logs.prom"
+      ++ lib.optional (cfg.metrics.targets == { }) "r ${dir}/nixhost_remote_write.prom";
+
     services.prometheus.exporters.node = {
       enable = true;
       port = cfg.nodeExporterPort;
@@ -71,7 +82,7 @@ in
         "systemd"
         "textfile"
       ];
-      extraFlags = [ "--collector.textfile.directory=${config.ethpandaops.metrics.textfileDir}" ];
+      extraFlags = [ "--collector.textfile.directory=${dir}" ];
     };
 
     # comin's exporter (from the deploy module) listens everywhere; only this

@@ -46,14 +46,27 @@ if [ "$(field "$BOOT_STATUS" .bootId "")" = "$boot_id" ]; then
   check=$(field "$BOOT_STATUS" '.check // "none"' none)
 fi
 
+# Read one snapshot. A switch can finish before its checks do, and a
+# stopped timer must not keep a previous success alive. Allow five periods.
+system=$(readlink -f /run/current-system)
+rev=$(revision "$system")
+verdict=$(jq -er --arg system "$system" --arg rev "$rev" --argjson now "$now" '
+  select(.system == $system and .revision == $rev and
+    (.updatedAt | type == "number") and .updatedAt <= $now and .updatedAt >= $now - 300)
+  | [.health // "unknown", .readiness // "unknown",
+     ([.checks // {} | to_entries[] | select(.value.kind == "readiness" and .value.ok != true) | .key] | join(","))]
+  | @tsv
+' "$CHECKS_STATUS" 2>/dev/null) || verdict=$'unknown\tunknown'
+IFS=$'\t' read -r health readiness failing <<<"$verdict"
+
 annotations=(
-  "${PREFIX}revision=$(revision /run/current-system)"
+  "${PREFIX}revision=$rev"
   "${PREFIX}boot-revision=$(revision "${boot:-/run/current-system}")"
   "${PREFIX}reboot-required=$(field "$REBOOT" 'if .required == true then "true" else "false" end' false)"
   "${PREFIX}reboot-held=$(field "$REBOOT" '.held // ""' "")"
-  "${PREFIX}health=$(field "$CHECKS_STATUS" '.health // "unknown"' unknown)"
-  "${PREFIX}readiness=$(field "$CHECKS_STATUS" '.readiness // "unknown"' unknown)"
-  "${PREFIX}readiness-failing=$(field "$CHECKS_STATUS" '[.checks // {} | to_entries[] | select(.value.kind == "readiness" and .value.ok != true) | .key] | join(",")' "")"
+  "${PREFIX}health=$health"
+  "${PREFIX}readiness=$readiness"
+  "${PREFIX}readiness-failing=$failing"
   "${PREFIX}rollbacks=$(($(metric nixhost_healthcheck_rollbacks_total nixhost_healthcheck) + $(metric nixhost_boot_reverts_total nixhost_boot)))"
   "${PREFIX}rollback-breaker=$(field "$BREAKER" 'if .open == true then "open" else "closed" end' closed)"
   "${PREFIX}boot-id=$boot_id"
@@ -81,7 +94,7 @@ fi
 give_up=$(($(cut -d. -f1 /proc/uptime) + 180))
 until err=$(kubectl --kubeconfig "$KUBECONFIG_FILE" --request-timeout=10s --cache-dir=/run/nixhost/kubectl-cache \
   annotate node "$NODE" --overwrite "${annotations[@]}" \
-  "${PREFIX}reported-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>&1 >/dev/null); do
+  "${PREFIX}reported-at=$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)" 2>&1 >/dev/null); do
   if [ "$(cut -d. -f1 /proc/uptime)" -ge "$give_up" ]; then
     echo "$err" >&2
     exit 1

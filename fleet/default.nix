@@ -21,7 +21,7 @@ let
 
   # The CI scripts `fleet deploy` runs from a person's checkout, so a
   # deploy by hand takes the deploy workflow's gates and builds as it does.
-  ci = import ../ci { inherit pkgs lib; };
+  ci = import ../ci { inherit pkgs; };
 
   # The nixpkgs branch this nixos-modules is locked to, which `fleet init`
   # starts a new fleet on.

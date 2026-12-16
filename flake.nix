@@ -135,7 +135,7 @@
       # and `fleet`, the command for fleet repositories (fleet/), which
       # also builds for an Apple Silicon Mac.
       packages = {
-        ${system} = import ./ci { inherit pkgs lib; } // {
+        ${system} = import ./ci { inherit pkgs; } // {
           fleet = (import ./fleet { inherit pkgs lib; }).fleet;
         };
         aarch64-darwin.fleet =

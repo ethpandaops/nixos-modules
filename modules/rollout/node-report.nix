@@ -10,7 +10,8 @@
 #   reboot-required   true or false (true while held too), from reboot-detect
 #   reboot-held       why the reboot is held (trial-reverted, trial-not-armed), or empty
 #   health            ok, failed or unknown: the checks' status
-#                     (/run/nixhost/checks/status.json)
+#                     (/run/nixhost/checks/status.json), unknown if over five
+#                     minutes old or for a different system or revision
 #   readiness         ok, pending, failed or unknown, from the same
 #   readiness-failing the readiness checks failing, comma-separated
 #   rollbacks         deploy rollbacks plus trial reverts
@@ -21,7 +22,7 @@
 #   boot-check        this boot's boot check (none, pending, ok, failed)
 #   alarms            what the host finds wrong with itself, comma-separated,
 #                     or empty: what a rollout shouldn't move it onto (below)
-#   reported-at       when it last wrote, UTC (2026-11-25T10:00:00Z)
+#   reported-at       when it sampled the report, UTC (2026-11-25T10:00:00Z)
 #
 # alarms, each kind[:detail], from the host's own textfile metrics and state
 # (node-alarms.sh); lib.rolloutPlan's `alarms` names the kinds a rollout

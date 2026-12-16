@@ -213,7 +213,7 @@ in
     };
 
     host =
-      { config, ... }:
+      { ... }:
       {
         imports = [
           self.nixosModules.base

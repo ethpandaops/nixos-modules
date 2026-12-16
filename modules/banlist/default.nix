@@ -62,6 +62,7 @@
 }:
 let
   cfg = config.ethpandaops.banlist;
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore allowInsecureHttp;
   logs = config.ethpandaops.monitoring.logs or { enable = false; };
   logTargets = if logs.enable then logs.targets else { };
   # The log target url, user and passwordFile come from, if any.
@@ -157,6 +158,7 @@ in
         targets nothing guesses which: name one here, or set those three.
       '';
     };
+    inherit allowInsecureHttp;
     url = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default =
@@ -232,6 +234,14 @@ in
 
     (lib.mkIf (cfg.mode != "off") {
       assertions = [
+        (outsideStore "ethpandaops.banlist.passwordFile" "password" cfg.passwordFile)
+        {
+          assertion =
+            cfg.url == null
+            || builtins.match "https://[^/@]+(/.*)?" cfg.url != null
+            || (cfg.allowInsecureHttp && builtins.match "http://[^/@]+(/.*)?" cfg.url != null);
+          message = "ethpandaops.banlist.url needs HTTPS without embedded credentials. Only set allowInsecureHttp for a separately protected HTTP connection.";
+        }
         {
           assertion = cfg.logTarget == null || logTargets ? ${cfg.logTarget};
           message = "ethpandaops.banlist.logTarget is ${toString cfg.logTarget}, which isn't one of monitoring.logs.targets (${toString (lib.attrNames logTargets)}).";
