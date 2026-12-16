@@ -75,6 +75,19 @@ def differs(old: dict, new: dict, field: str, by=lambda v: v) -> bool:
     return field in old and field in new and by(old[field]) != by(new[field])
 
 
+# What a fingerprint from before rebootInputs can still answer: the
+# modules tree is in the initrd, but a locked audit rule set is nowhere.
+LEGACY_REBOOT_FIELDS = ("kernel", "initrd", "systemd", "kernelParams", "kernelModules")
+LOCKED_AUDIT = "etc/systemd/system/audit-rules-nixos.service"
+
+
+def reboot_inputs_differ(old: dict, new: dict) -> bool:
+    if "rebootInputs" in old and "rebootInputs" in new:
+        return old["rebootInputs"] != new["rebootInputs"]
+    either = {**old.get("rebootInputs", {}), **new.get("rebootInputs", {})}
+    return any(differs(old, new, f) for f in LEGACY_REBOOT_FIELDS) or LOCKED_AUDIT in either
+
+
 def classify(plan: dict, old: dict | None, new: dict) -> str:
     """The most disruptive class between two fingerprints of one host.
 
@@ -89,8 +102,8 @@ def classify(plan: dict, old: dict | None, new: dict) -> str:
         changed = any(differs(old, new, f) for f in c.get("fields", []))
         changed = changed or any(differs(old, new, f, series) for f in c.get("series", []))
         # Even a custom class list must drain for changes the host itself
-        # detects. Crossing from an older fingerprint is conservative once.
-        if c["name"] == "reboot" and old.get("rebootInputs") != new.get("rebootInputs"):
+        # detects.
+        if c["name"] == "reboot" and reboot_inputs_differ(old, new):
             changed = True
         if changed:
             found = c["name"]

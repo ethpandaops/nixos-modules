@@ -343,8 +343,9 @@ log where it isn't a GitHub Actions run.
   any other host is deferred behind the rest of the roll.
 - **Reboot checks** include the kernel module tree and the audit service
   when its rules are locked. Even a custom class list applies the reboot
-  gate when these inputs change. A move across the introduction of this
-  fingerprint field also takes that gate once.
+  gate when these inputs change. From a fingerprint without them, the
+  kernel, initrd, systemd, kernel parameters and modules it has decide, and
+  a host with locked audit rules takes the gate.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot

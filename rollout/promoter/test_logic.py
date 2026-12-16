@@ -251,7 +251,14 @@ class Classify(unittest.TestCase):
         old = fp(rebootInputs={"kernel-modules": "a"})
         new = fp(toplevel="2", rebootInputs={"kernel-modules": "b"})
         self.assertEqual(logic.classify(PLAN, old, new), "reboot")
-        self.assertEqual(logic.classify(PLAN, fp(), new), "reboot")
+        # From a fingerprint without rebootInputs, what both have decides,
+        # and a locked audit rule set always counts.
+        custom = {**PLAN, "classes": [{"name": "switch"}, {"name": "reboot", "fields": ["inhibitors"]}]}
+        self.assertEqual(logic.classify(custom, fp(), new), "switch")
+        self.assertEqual(logic.classify(custom, fp(), {**new, "kernel": "k2"}), "reboot")
+        locked = {**new, "rebootInputs": {"etc/systemd/system/audit-rules-nixos.service": "u"}}
+        self.assertEqual(logic.classify(custom, fp(), locked), "reboot")
+        self.assertEqual(logic.classify(custom, locked, fp(toplevel="3")), "reboot")
 
     def test_unknown_start_is_reboot(self):
         self.assertEqual(logic.classify(PLAN, None, fp()), "reboot")
