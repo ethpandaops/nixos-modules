@@ -486,7 +486,7 @@ in
     jobs = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
       readOnly = true;
-      default = import ../../ci { inherit pkgs lib; };
+      default = import ../../ci { inherit pkgs; };
       defaultText = lib.literalMD "the daily jobs' scripts (ci/) at this module's revision";
       description = "The daily jobs (ci/) at this module's revision, such as jobs.refresh-keys: for a task that runs the host's own copy of a job rather than the one the repository's flake.lock pins.";
     };

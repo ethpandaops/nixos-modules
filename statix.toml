@@ -1,0 +1,2 @@
+# Group related settings by purpose and allow explicit assignments.
+disabled = ["repeated_keys", "manual_inherit_from"]

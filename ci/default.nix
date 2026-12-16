@@ -10,7 +10,7 @@
 # Nix settings apply. workflows-read-only is behind one of lib.mkFleet's
 # checks instead, and `fleet deploy` runs fleet-deploy-plan and host-deploy
 # from a person's checkout.
-{ pkgs, lib }:
+{ pkgs }:
 let
   script =
     name: runtimeInputs:

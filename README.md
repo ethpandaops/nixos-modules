@@ -10,7 +10,7 @@ shipping over a tailnet. Every module is tested in a NixOS VM in CI.
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixos-modules = {
       url = "github:ethpandaops/nixos-modules";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -556,7 +556,7 @@ Pull requests only: `master` needs a green `check`. It checks every flake
 check, on pull requests and master alike, and builds only those whose exact
 derivation hasn't passed before, on master or earlier on the same pull
 request; one that failed always runs. Each VM test builds in a job of its
-own, the rest (the example server, formatting, workflow lint and the like)
+own, the rest (the example server, formatting, deadnix, statix and workflow lint)
 together, so a change that touches nothing a check tests starts no build.
 master's runs queue rather than pile up: of the commits that land while one
 runs, only the newest is checked next. `nix flake check -L` runs them all

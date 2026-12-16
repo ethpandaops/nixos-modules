@@ -2066,11 +2066,22 @@ in
         touch $out
       '';
 
-  formatting = pkgs.runCommand "formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
-    cd ${source (lib.fileset.fileFilter (f: f.hasExt "nix") ../.)}
-    find . -name '*.nix' -print0 | xargs -0 nixfmt --check
-    touch $out
-  '';
+  formatting =
+    pkgs.runCommand "formatting"
+      {
+        nativeBuildInputs = [
+          pkgs.nixfmt
+          pkgs.deadnix
+          pkgs.statix
+        ];
+      }
+      ''
+        cd ${source (lib.fileset.fileFilter (f: f.hasExt "nix") ../.)}
+        find . -name '*.nix' -print0 | xargs -0 nixfmt --check
+        deadnix --fail .
+        statix check --config ${../statix.toml} .
+        touch $out
+      '';
 
   workflows =
     pkgs.runCommand "workflows"
