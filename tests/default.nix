@@ -578,6 +578,18 @@ in
           && port (logsTo (named "main")) "main" == port (logsTo (named "archive" // named "main")) "main"
           && port (logsTo (named "main")) "main" >= 20000
           && port (logsTo (named "main")) "main" != port (logsTo (named "archive")) "archive";
+        "a metricsPort below 1024, which fluent-bit can't bind, is refused" =
+          let
+            at =
+              p:
+              port (logsTo {
+                x = {
+                  endpoint = "https://otlp.example.org";
+                  metricsPort = p;
+                };
+              }) "x";
+          in
+          !(builtins.tryEval (at 1023)).success && at 1024 == 1024;
       };
       failed =
         lib.attrNames (lib.filterAttrs (_: ok: !ok) results)

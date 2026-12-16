@@ -142,7 +142,8 @@ in
                 description = "The OTLP/HTTP endpoint, without a path; logs go to its /v1/logs.";
               };
               metricsPort = lib.mkOption {
-                type = lib.types.ints.between 1 65535;
+                # fluent-bit runs as a dynamic user, which can't bind below 1024.
+                type = lib.types.ints.between 1024 65535;
                 default =
                   if name == "default" then
                     2020
