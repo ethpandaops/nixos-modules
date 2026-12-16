@@ -27,7 +27,9 @@
 # endpoint before targets did. Module loads after boot count by when they
 # started. A second log target and a second metric target, each down until
 # late, hold up neither the first's shipping nor its own: each gets what it
-# missed once it's up.
+# missed once it's up. A log target's fluent-bit, stopped with its endpoint
+# down and a backlog to requeue, gets the SIGTERM without systemd's SIGCONT
+# and stops before the timeout.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
@@ -561,6 +563,24 @@ in
           wait_shipped("marker-after-docker")
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
+
+      with subtest("a fluent-bit gets a stop's SIGTERM without the SIGCONT, and stops before the timeout"):
+          # As its stops hung: its endpoint down (spare's, since boot) and a
+          # stop soon after a start, while it requeues the backlog on disk.
+          # A SIGCONT during its way out after the SIGTERM deadlocked it.
+          logbox.succeed("systemctl restart fluent-bit-spare.service")
+          invocation = logbox.succeed("systemctl show -P InvocationID fluent-bit-spare.service").strip()
+          logbox.wait_for_open_port(${toString nodes.logbox.ethpandaops.monitoring.logs.targets.spare.metricsPort}, "127.0.0.1")
+          logbox.succeed("systemctl stop fluent-bit-spare.service")
+          result = logbox.succeed("systemctl show -P Result fluent-bit-spare.service").strip()
+          assert result == "success", f"the stop ended in {result}"
+          journal = f"journalctl -o cat _SYSTEMD_INVOCATION_ID={invocation}"
+          # Its last line, after any signal's.
+          logbox.wait_until_succeeds(f"{journal} | grep -qF 'service has stopped'", timeout=30)
+          out = logbox.succeed(journal)
+          assert "caught signal (SIGTERM)" in out, out
+          assert "caught signal (SIGCONT)" not in out, out
+          logbox.systemctl("start fluent-bit-spare.service")
 
       # These two wait for retries, so they come after the module subtests:
       # drift's first ss, a minute after boot, loads the socket diag modules,
