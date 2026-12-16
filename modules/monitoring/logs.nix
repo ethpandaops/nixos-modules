@@ -243,7 +243,7 @@ in
             message = "${where}.endpoint must look like https://host[:port] without embedded credentials.";
           }
         ]
-        ++ target.assertions where (url != null && lib.elemAt url 0 == "https") name t
+        ++ target.assertions where (lib.hasPrefix "https://" t.endpoint) name t
       ) cfg.targets
     );
 

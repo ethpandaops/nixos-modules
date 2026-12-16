@@ -590,6 +590,16 @@ in
               }) "x";
           in
           !(builtins.tryEval (at 1023)).success && at 1024 == 1024;
+        "credentials in an https endpoint are refused for that, not as basic auth over HTTP" =
+          let
+            c = logsTo {
+              creds = plainAuth // {
+                endpoint = "https://secret-token@otlp.example.org";
+              };
+            };
+          in
+          refused "ethpandaops.monitoring.logs.targets.creds.endpoint must look like" c
+          && !refused "ethpandaops.monitoring.logs.targets.creds: basic auth needs HTTPS" c;
       };
       failed =
         lib.attrNames (lib.filterAttrs (_: ok: !ok) results)
