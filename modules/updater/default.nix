@@ -258,15 +258,7 @@ let
         }
     );
 
-  # A secret's file on the host (what: its option; noun: what it holds), as
-  # systemd loads it: never a Nix path or a path in the store, which every
-  # user on the host can read.
-  outsideStore = what: noun: path: {
-    assertion = !builtins.isPath path && !lib.hasPrefix "${builtins.storeDir}/" path;
-    message = "${what} is ${
-      if builtins.isPath path then "a Nix path, which goes to the store" else "in the Nix store"
-    }, where every user on the host can read it. Give the ${noun}'s path on the host, such as a sops secret's.";
-  };
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore;
 
   # Every secret's file: the keys, and every task's credentials. No task can
   # reach any of them: systemd reads a task's own credentials before it

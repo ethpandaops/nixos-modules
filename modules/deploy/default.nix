@@ -15,6 +15,7 @@
   ...
 }:
 let
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore;
   cfg = config.ethpandaops.deploy;
   branches = import ./branches.nix;
   hc = cfg.healthCheck;
@@ -268,6 +269,9 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      (outsideStore "ethpandaops.deploy.deployKeyFile" "secret" cfg.deployKeyFile)
+    ];
     services.comin = {
       enable = true;
       remotes = [

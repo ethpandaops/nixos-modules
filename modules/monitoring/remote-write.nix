@@ -155,8 +155,8 @@ in
         in
         [
           {
-            assertion = builtins.match "https?://[^/]+.*" t.url != null;
-            message = "${where}.url must look like https://host[:port]/path, not ${t.url}.";
+            assertion = builtins.match "https?://[^/@]+(/.*)?" t.url != null;
+            message = "${where}.url must look like https://host[:port]/path without embedded credentials.";
           }
         ]
         ++ target.assertions where (lib.hasPrefix "https://" t.url) name t

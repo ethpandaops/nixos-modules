@@ -20,6 +20,7 @@
 }:
 let
   cfg = config.ethpandaops.notify;
+  inherit (import ../lib/credentials.nix { inherit lib; }) outsideStore;
   target = import ./notify-target.nix { inherit lib; };
 
   settings = pkgs.writeText "nixhost-notify.json" (
@@ -67,10 +68,13 @@ in
   };
 
   config = {
-    assertions = map (t: {
-      assertion = (t.url == null) != (t.urlFile == null);
-      message = "ethpandaops.notify: set exactly one of url and urlFile on every target.";
-    }) (cfg.admins ++ lib.concatMap (u: u.notify) (lib.attrValues config.ethpandaops.users));
+    assertions = lib.concatMap (t: [
+      (outsideStore "ethpandaops.notify.urlFile" "secret" t.urlFile)
+      {
+        assertion = (t.url == null) != (t.urlFile == null);
+        message = "ethpandaops.notify: set exactly one of url and urlFile on every target.";
+      }
+    ]) (cfg.admins ++ lib.concatMap (u: u.notify) (lib.attrValues config.ethpandaops.users));
     environment.systemPackages = [ package ];
 
     systemd.services.nixhost-notify-check = {

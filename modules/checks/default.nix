@@ -38,6 +38,7 @@
   ...
 }:
 let
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore;
   k8s = config.ethpandaops.kubernetes;
   enabled = lib.filterAttrs (_: c: c.enable) config.ethpandaops.checks;
   kinds = [
@@ -384,6 +385,7 @@ in
         ]) enabled
       )
       ++ [
+        (outsideStore "ethpandaops.kubernetes.kubeconfig" "secret" k8s.kubeconfig)
         {
           assertion =
             !lib.any isK8s (lib.attrValues enabled) || (k8s.kubeconfig != null && k8s.nodeName != null);

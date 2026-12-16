@@ -62,6 +62,14 @@ is [tests/server.nix](tests/server.nix).
 Every box-side check writes `nixhost_*` metrics through node-exporter's
 textfile collector; alert rules live with the scraper.
 
+Log and remote write targets using basic auth require HTTPS. The ban list
+requires it too, including when it takes its endpoint from a log target.
+For a separately protected connection, set `allowInsecureHttp = true` on
+each affected target or on `ethpandaops.banlist` itself. Keep passwords
+and private keys in runtime files such as sops secrets. Each log target's
+`metricsPort` defaults to a stable loopback port based on its name (2020
+for `default`). Override it if two ports collide.
+
 ## Fleets
 
 `lib.mkFleet` builds a whole fleet repository's flake from its `fleet.nix`

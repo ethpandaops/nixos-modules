@@ -231,6 +231,8 @@ in
       self.nixosModules.monitoring
     ];
     networking.hostName = "logbox";
+    environment.etc."test-password".text = "s3cret";
+    environment.etc."test-password-spare".text = "sp4re";
     ethpandaops.monitoring.tailscale.enable = false;
     ethpandaops.host = {
       fleet = "logfleet";
@@ -242,20 +244,23 @@ in
         targets.default = {
           endpoint = "http://127.0.0.1:4318";
           user = "nixhost-test";
-          passwordFile = "${pkgs.writeText "otlp-password" "s3cret"}";
+          allowInsecureHttp = true;
+          passwordFile = "/etc/test-password";
         };
         # Down until the test starts its sink.
         targets.spare = {
           endpoint = "http://127.0.0.1:4319";
           user = "nixhost-spare";
-          passwordFile = "${pkgs.writeText "otlp-password-spare" "sp4re"}";
+          allowInsecureHttp = true;
+          passwordFile = "/etc/test-password-spare";
         };
       };
       metrics.targets = {
         main = {
           url = "http://127.0.0.1:4320/api/v1/write";
           user = "nixhost-test";
-          passwordFile = "${pkgs.writeText "remote-write-password" "s3cret"}";
+          allowInsecureHttp = true;
+          passwordFile = "/etc/test-password";
         };
         # Down until the test starts its sink.
         spare.url = "http://127.0.0.1:4321/api/v1/write";

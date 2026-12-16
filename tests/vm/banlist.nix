@@ -13,7 +13,6 @@
 {
   self,
   pkgs,
-  lib,
   ...
 }:
 let
@@ -43,11 +42,13 @@ let
       self.nixosModules.base
       self.nixosModules.banlist
     ];
+    environment.etc."banlist-password".text = "secret";
     ethpandaops.banlist = {
       inherit mode;
       url = "http://client:8080/banlist/v1";
       user = "test";
-      passwordFile = "${pkgs.writeText "banlist-password" "secret"}";
+      allowInsecureHttp = true;
+      passwordFile = "/etc/banlist-password";
       # Active and standby.
       publicKeys = [
         keys.snakeOilEd25519PublicKey
@@ -68,7 +69,7 @@ in
     {
       imports = [ (banlist "shadow") ];
       # The list's server: allowed here, whatever the list says.
-      ethpandaops.banlist.allowFile = pkgs.writeText "banlist-allow" ''
+      ethpandaops.banlist.allowFile = builtins.toFile "banlist-allow" ''
         # the client
         ${nodes.client.networking.primaryIPAddress}
         ${nodes.client.networking.primaryIPv6Address}/128
@@ -87,7 +88,7 @@ in
   # ip_set and xt_set were loaded at boot (for something else), not
   # ip_set_hash_net.
   nodes.locked =
-    { nodes, lib, ... }:
+    { lib, ... }:
     {
       imports = [ (banlist "off") ];
       ethpandaops.kernelModules = {

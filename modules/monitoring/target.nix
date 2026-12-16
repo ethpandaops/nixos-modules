@@ -5,9 +5,11 @@
 let
   inherit (lib) mkOption types;
   file = types.nullOr types.str;
+  inherit (import ../../lib/credentials.nix { inherit lib; }) outsideStore allowInsecureHttp;
 in
 {
   options = {
+    inherit allowInsecureHttp;
     user = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -61,6 +63,12 @@ in
     {
       assertion = (t.user == null) == (t.passwordFile == null);
       message = "${where}: user and passwordFile go together.";
+    }
+    (outsideStore "${where}.passwordFile" "password" t.passwordFile)
+    (outsideStore "${where}.tls.keyFile" "key" t.tls.keyFile)
+    {
+      assertion = https || t.user == null || t.allowInsecureHttp;
+      message = "${where}: basic auth needs HTTPS unless allowInsecureHttp is set.";
     }
     {
       assertion = (t.tls.certFile == null) == (t.tls.keyFile == null);
