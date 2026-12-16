@@ -431,7 +431,74 @@ in
             logTarget = "nowhere";
           };
         };
+        "ethpandaops.monitoring.logs.targets.x: basic auth needs HTTPS" = logsTo {
+          x = plainAuth // {
+            endpoint = "http://otlp.example.org";
+          };
+        };
+        "ethpandaops.monitoring.metrics.targets.x: basic auth needs HTTPS" = host {
+          ethpandaops.monitoring.metrics.targets.x = plainAuth // {
+            url = "http://metrics.example.org/api/v1/write";
+          };
+        };
+        # The target's allowInsecureHttp isn't the ban list's.
+        "ethpandaops.banlist.url needs HTTPS" = host {
+          ethpandaops.monitoring.logs = insecureLogs;
+          ethpandaops.banlist.mode = "shadow";
+        };
+        "ethpandaops.monitoring.logs.targets.creds.endpoint must look like" = logsTo {
+          creds.endpoint = "https://secret-token@otlp.example.org";
+        };
+        "ethpandaops.monitoring.metrics.targets.creds.url must look like" = host {
+          ethpandaops.monitoring.metrics.targets.creds.url =
+            "https://host-example:secret@metrics.example.org/api/v1/write";
+        };
+        "ethpandaops.monitoring.logs.targets.x.passwordFile is in the Nix store" = logsTo {
+          x = plainAuth // {
+            endpoint = "https://otlp.example.org";
+            passwordFile = "${builtins.storeDir}/00000000000000000000000000000000-otlp-password";
+          };
+        };
+        "ethpandaops.monitoring.metrics.targets.x.tls.keyFile is in the Nix store" = host {
+          ethpandaops.monitoring.metrics.targets.x = {
+            url = "https://metrics.example.org/api/v1/write";
+            tls = {
+              certFile = "/run/client.pem";
+              keyFile = "${builtins.storeDir}/00000000000000000000000000000000-client.key";
+            };
+          };
+        };
+        "ethpandaops.banlist.passwordFile is in the Nix store" = host {
+          ethpandaops.banlist = {
+            mode = "shadow";
+            url = "https://otlp.example.org/banlist/v1";
+            user = "host-example";
+            passwordFile = "${builtins.storeDir}/00000000000000000000000000000000-otlp-password";
+          };
+        };
+        "ethpandaops.monitoring.logs: duplicate metrics ports" = logsTo {
+          default.endpoint = "https://otlp.example.org";
+          archive = {
+            endpoint = "https://otlp.example.net";
+            metricsPort = 2020;
+          };
+        };
       };
+      plainAuth = {
+        user = "host-example";
+        passwordFile = "/run/otlp-password";
+      };
+      insecureLogs = {
+        enable = true;
+        targets.x = plainAuth // {
+          endpoint = "http://otlp.example.org";
+          allowInsecureHttp = true;
+        };
+      };
+      port = c: name: c.ethpandaops.monitoring.logs.targets.${name}.metricsPort;
+      named = name: { ${name}.endpoint = "https://otlp.example.org"; };
+      # default with a target whose name sorts before it.
+      paired = logsTo (named "default" // named "archive");
       refused = message: c: lib.any (a: !a.assertion && lib.hasPrefix message a.message) c.assertions;
       results = {
         "a service per target, and none without targets" =
@@ -488,6 +555,29 @@ in
             && named.user == "host-example"
             && named.passwordFile == two.ethpandaops.monitoring.logs.targets.main.passwordFile
           );
+        # allowInsecureHttp on the target and on the ban list each accept
+        # the HTTP address they're set on.
+        "allowInsecureHttp lets basic auth over HTTP, the ban list's separately" =
+          let
+            c = host {
+              ethpandaops.monitoring.logs = insecureLogs;
+              ethpandaops.banlist = {
+                mode = "shadow";
+                allowInsecureHttp = true;
+              };
+            };
+          in
+          !refused "ethpandaops.monitoring.logs.targets.x: basic auth needs HTTPS" c
+          && !refused "ethpandaops.banlist.url needs HTTPS" c
+          && c.ethpandaops.banlist.url == "http://otlp.example.org/banlist/v1";
+        # A target's port is its own: no other target, added or removed,
+        # moves it, so its alarms and counters stay put.
+        "default serves its counters on 2020 and each other target on a port its name alone decides" =
+          port (logsTo (named "default")) "default" == 2020
+          && port paired "default" == 2020
+          && port (logsTo (named "main")) "main" == port (logsTo (named "archive" // named "main")) "main"
+          && port (logsTo (named "main")) "main" >= 20000
+          && port (logsTo (named "main")) "main" != port (logsTo (named "archive")) "archive";
       };
       failed =
         lib.attrNames (lib.filterAttrs (_: ok: !ok) results)
@@ -510,6 +600,15 @@ in
         cut -d' ' -f2 | xargs grep -h 'http_port:' | sort -u | wc -l)
       if [ "$ports" != 2 ]; then
         echo "monitoring-targets failed: the two fluent-bits share a port"
+        exit 1
+      fi
+      # Each fluent-bit serves on its target's metricsPort.
+      served() {
+        grep -ho -- '--config [^ ]*' "$1" | cut -d' ' -f2 | xargs grep -h 'http_port:' | awk '{ print $2 }'
+      }
+      if [ "$(served ${(unit paired "fluent-bit").ExecStart})" != 2020 ] ||
+        [ "$(served ${(unit paired "fluent-bit-archive").ExecStart})" != ${toString (port paired "archive")} ]; then
+        echo "monitoring-targets failed: a fluent-bit doesn't serve on its target's metricsPort"
         exit 1
       fi
       touch $out
