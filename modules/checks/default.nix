@@ -79,14 +79,14 @@ let
         runtimeInputs = [ pkgs.curl ];
         text = ''
           url=${arg c.http}
-          out=$(curl --silent --output /dev/null --max-time 10 --write-out '%{http_code} %{errormsg}' "$url" || true)
+          # A partial response or timeout can still have a 2xx status.
+          if ! out=$(curl --silent --output /dev/null --max-time 10 --write-out '%{http_code} %{errormsg}' "$url"); then
+            echo "$url transfer failed: ''${out#* }"
+            exit 1
+          fi
           code=''${out%% *}
           case $code in
           2??) echo "$url answered $code" ;;
-          000 | "")
-            echo "$url doesn't answer: ''${out#* }"
-            exit 1
-            ;;
           *)
             echo "$url answered $code"
             exit 1
@@ -191,6 +191,7 @@ let
         echo "failing:$failures"
       fi
       write_status periodic
+      [ -r "$CHECKS_STATUS" ] || exit 0
       jq -r '"health \(.health), readiness \(.readiness)"' "$CHECKS_STATUS"
     '';
   };

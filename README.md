@@ -328,9 +328,15 @@ log where it isn't a GitHub Actions run.
   PodDisruptionBudget blocks its drain, its workloads are ready, nothing in
   the cluster is worse than when the roll started, and, with `alarms`, the
   host's own recent report lists none of the alarms of the kinds listed
-  (below). The host tells the promoter about itself on its Node; nothing
+  (below). Health and readiness are unknown if the last checks belong
+  to another system or revision or are over five minutes old.
+  The host tells the promoter about itself on its Node; nothing
   outside the cluster is asked. A canary one of these blocks waits for it;
   any other host is deferred behind the rest of the roll.
+- **Reboot checks** include the kernel module tree and the audit service
+  when its rules are locked. Even a custom class list applies the reboot
+  gate when these inputs change. A move across the introduction of this
+  fingerprint field also takes that gate once.
 - **When it's done:** it reports the target from its current boot (trusted
   only when the annotations' boot ID and kernel match what the kubelet
   reports), healthy, ready, no reboot pending or held, its trial boot

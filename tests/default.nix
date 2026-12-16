@@ -298,7 +298,13 @@ in
           && !locked.systemd.services.audit-rules-nixos.restartIfChanged;
         "a change to a locked rule set needs a reboot, an unlocked one doesn't" =
           lib.elem "etc/systemd/system/audit-rules-nixos.service" locked.ethpandaops.reboot.detect.components
-          && !lib.elem "etc/systemd/system/audit-rules-nixos.service" plain.ethpandaops.reboot.detect.components;
+          && !lib.elem "etc/systemd/system/audit-rules-nixos.service" plain.ethpandaops.reboot.detect.components
+          &&
+            locked.ethpandaops.fingerprint.rebootInputs != (host {
+              imports = [ logs ];
+              security.audit.enable = "lock";
+              security.audit.rules = [ "-w /etc/example -p wa -k example" ];
+            }).ethpandaops.fingerprint.rebootInputs;
         "each rule once with log shipping" = lib.allUnique (host logs).security.audit.rules;
         # runc loads a BPF program for every container it starts.
         "a k3s host knows runc, containerd and k3s as BPF loaders, a host without k3s doesn't" =

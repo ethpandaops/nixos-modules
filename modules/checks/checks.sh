@@ -15,6 +15,11 @@ declare -A check_result=()
 run_checks() {
   local dir i rc ok message name kind outside command
   local -a names=() outsides=() pids=()
+  # A retry after a deliberate rollback starts a new set of results.
+  # Readiness alone completes the set started by the last health run.
+  if [[ " $* " == *" health "* ]]; then
+    checked_system=$(readlink -f /run/current-system)
+  fi
   failures=""
   local_failures=""
   dir=$(mktemp -d)
@@ -62,7 +67,7 @@ run_checks() {
 write_status() {
   local phase=$1 now system revision since deployed_at prev deployment=/run/nixhost-deploy/deployment.json
   now=$(date +%s)
-  system=$(readlink -f /run/current-system)
+  system=$checked_system
   revision=$("$system/sw/bin/nixos-version" --configuration-revision 2>/dev/null) || revision=unknown
   # Since the boot, or since the running system was deployed.
   since=$(awk '$1 == "btime" { print $2 }' /proc/stat)
@@ -75,6 +80,10 @@ write_status() {
   mkdir -p "${CHECKS_STATUS%/*}"
   {
     flock 9
+    if [ "$(readlink -f /run/current-system)" != "$system" ]; then
+      echo "system changed during checks; discarding results for $system"
+      return 0
+    fi
     prev=$(jq -c . "$CHECKS_STATUS" 2>/dev/null) || prev='{}'
     printf '%s\n' "${check_result[@]}" | jq -s \
       --slurpfile config "$CHECKS" \

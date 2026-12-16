@@ -88,6 +88,10 @@ def classify(plan: dict, old: dict | None, new: dict) -> str:
     for c in plan["classes"]:
         changed = any(differs(old, new, f) for f in c.get("fields", []))
         changed = changed or any(differs(old, new, f, series) for f in c.get("series", []))
+        # Even a custom class list must drain for changes the host itself
+        # detects. Crossing from an older fingerprint is conservative once.
+        if c["name"] == "reboot" and old.get("rebootInputs") != new.get("rebootInputs"):
+            changed = True
         if changed:
             found = c["name"]
     return found
@@ -208,7 +212,14 @@ def pdb_blockers(node: str, cluster: Cluster) -> list[str]:
             for p in evictable
             if p["metadata"]["namespace"] == ns and labels_match(pdb["spec"].get("selector"), p["metadata"].get("labels") or {})
         ]
-        allowed = pdb.get("status", {}).get("disruptionsAllowed", 0)
+        if not hit:
+            continue
+        status = pdb.get("status") or {}
+        generation = pdb["metadata"].get("generation")
+        if generation is None or status.get("observedGeneration") != generation:
+            out.append(f"{ns}/{pdb['metadata']['name']} is waiting for the disruption controller to observe its current generation")
+            continue
+        allowed = status.get("disruptionsAllowed", 0)
         if len(hit) > allowed:
             out.append(f"{ns}/{pdb['metadata']['name']} allows {allowed}, node has {len(hit)}: {' '.join(hit)}")
     return out

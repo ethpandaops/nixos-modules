@@ -18,6 +18,9 @@
   extendModules,
   ...
 }:
+let
+  rebootInputs = import ./updates/reboot-inputs.nix { inherit config lib; };
+in
 {
   options.ethpandaops.fingerprint = lib.mkOption {
     # Lazy: listing the keys (lib.rolloutPlan checks every class's) mustn't
@@ -40,11 +43,12 @@
           }
         ];
       }).config.system.build.toplevel.drvPath;
-    kernel = config.boot.kernelPackages.kernel.drvPath;
+    # The complete set also covers the module tree and locked audit rules.
+    # Keep the individual fields for classes that compare them by name.
+    inherit rebootInputs;
+    inherit (rebootInputs) kernel initrd systemd;
     kernelVersion = config.boot.kernelPackages.kernel.version;
-    initrd = config.system.build.initialRamdisk.drvPath;
-    systemd = config.systemd.package.drvPath;
-    kernelParams = config.boot.kernelParams;
+    kernelParams = rebootInputs.kernel-params;
     kernelModules = config.boot.kernelModules;
     nixosRelease = config.system.nixos.release;
     inherit (config.system.switch) inhibitors;
