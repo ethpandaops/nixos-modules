@@ -175,20 +175,26 @@ case "$*" in
 esac
 EOF
 
-# vulnix updates NVD's feeds first, on every run: it fails as NVD timing
-# out does as many times as $STUB/nvd-failures says. Then, with
-# --from-file /dev/null, it reports nothing; otherwise it reports the case's
-# report, less what a whitelist file names.
+# vulnix, each run counted in $STUB/vulnix-runs, asks NVD for its feeds
+# first, as it does on every run while NVD answers "not modified": NVD times
+# out on a run when the next line of $STUB/nvd says timeout, and answers
+# otherwise. Then it fails as a closure it can't read does when
+# $STUB/vulnix-fails exists, or reports the case's report, less what a
+# whitelist file names.
 stub_file vulnix <<'EOF'
-failures=$(cat "$STUB/nvd-failures" 2>/dev/null || echo 0)
-if [ "$failures" -gt 0 ]; then
-  echo $((failures - 1)) >"$STUB/nvd-failures"
+echo "$*" >>"$STUB/vulnix-runs"
+answer=$(head -n 1 "$STUB/nvd" 2>/dev/null || true)
+if [ -s "$STUB/nvd" ]; then
+  tail -n +2 "$STUB/nvd" >"$STUB/nvd.rest" && mv "$STUB/nvd.rest" "$STUB/nvd"
+fi
+if [ "$answer" = timeout ]; then
+  echo "Traceback (most recent call last):" >&2
   echo "requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='nvd.nist.gov', port=443): Read timed out. (read timeout=10)" >&2
   exit 1
 fi
-if [[ " $* " == *" --from-file /dev/null "* ]]; then
-  echo '[]'
-  exit 0
+if [ -e "$STUB/vulnix-fails" ]; then
+  echo "vulnix: the closure can't be read" >&2
+  exit 2
 fi
 for a in "$@"; do
   if [[ $a == *.toml ]] && grep -q CVE-2026-0001 "$a"; then
@@ -978,19 +984,37 @@ fi
 
 seed cve-nvd && checkouts cve-nvd
 if has updater; then
-  case_ "cve-scan with NVD timing out twice: tries a third time, and scans"
-  echo 2 >"$STUB/nvd-failures"
+  # A scan that relied on NVD's first answer to cover the next run would
+  # fail on the second timeout.
+  case_ "cve-scan with NVD timing out, answering, then timing out again: tries each run that timed out again, and scans"
+  printf '%s\n' timeout answer timeout >"$STUB/nvd"
+  rm -f "$STUB/vulnix-runs"
   run cve-nvd updater 0 VULNIX_REPORT="$STUB/vulnix-clear.json" cve-scan --hosts a
-  expect_out "::warning::try 2 of 3 to update vulnix's NVD cache failed: requests.exceptions.ReadTimeout"
+  expect_out "::warning::try 1 of 5: vulnix couldn't reach NVD \(requests.exceptions.ReadTimeout: .*\); trying again in 60 s"
   expect_out 'Critical CVEs left: 0'
+  [ ! -s "$STUB/nvd" ] || fail_case "NVD's last answer went unasked: vulnix ran $(wc -l <"$STUB/vulnix-runs") times"
+  rm -f "$STUB/nvd"
 
-  case_ "cve-scan with NVD timing out 3 times: fails, saying so, and scans nothing"
-  echo 3 >"$STUB/nvd-failures"
+  case_ "cve-scan with NVD timing out 5 times, each wait twice the last: fails, saying so, and reports nothing"
+  printf '%s\n' timeout timeout timeout timeout timeout >"$STUB/nvd"
+  rm -f "$STUB/vulnix-runs"
   run cve-nvd updater 1 cve-scan --hosts a
-  expect_out "::error::couldn't update vulnix's NVD cache in 3 tries"
+  expect_out "trying again in 480 s"
+  expect_out "::error::vulnix couldn't reach NVD in 5 tries"
+  expect_out '::error::vulnix produced no report for a'
   expect_no_out 'Critical CVEs left'
-  [ "$(cat "$STUB/nvd-failures")" = 0 ] || fail_case "vulnix ran $((3 - $(cat "$STUB/nvd-failures"))) times, not 3"
+  [ "$(wc -l <"$STUB/vulnix-runs")" = 5 ] || fail_case "vulnix ran $(wc -l <"$STUB/vulnix-runs") times, not 5"
   expect_none cve-nvd updater '^updater-(push|propose)'
+  rm -f "$STUB/nvd"
+
+  case_ "cve-scan with vulnix failing otherwise: fails at once, without trying again"
+  touch "$STUB/vulnix-fails"
+  rm -f "$STUB/vulnix-runs"
+  run cve-nvd updater 1 cve-scan --hosts a
+  expect_out '::error::vulnix produced no report for a'
+  expect_no_out "couldn't reach NVD"
+  [ "$(wc -l <"$STUB/vulnix-runs")" = 1 ] || fail_case "vulnix ran $(wc -l <"$STUB/vulnix-runs") times, not once"
+  rm "$STUB/vulnix-fails"
 fi
 
 # ---------------------------------------------------------------- kernel-series
