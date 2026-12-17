@@ -1,9 +1,10 @@
 # Kubernetes checks and the Node reporter on a single-node k3s server with
 # no network (its one image is preloaded): a k8sNode health check and a
 # k8sPod readiness check through the kubelet's own credentials, readiness
-# pending until the pod on this node is Ready, and the
+# pending until the pod on this node is Ready, the
 # nixos.ethpandaops.io/* annotations on the Node, whose boot-id and kernel
-# match what the kubelet reports.
+# match what the kubelet reports, and, with every check off, the
+# every-minute run keeping the status fresh so the Node reports healthy.
 {
   self,
   lib,
@@ -97,6 +98,14 @@ in
     # The same system without the Node reporter's timer, to switch from.
     specialisation.no-report.configuration.systemd.timers.nixhost-node-report.enable =
       lib.mkForce false;
+    # The same system with every check off.
+    specialisation.no-checks.configuration.ethpandaops.checks = {
+      default-route.enable = false;
+      firewall.enable = false;
+      node.enable = false;
+      node-ready.enable = false;
+      pod.enable = false;
+    };
     ethpandaops.checks = {
       # No sshd in this VM: a fleet turns a built-in check off like this.
       sshd.enable = false;
@@ -221,5 +230,25 @@ in
         machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-node-report.service | grep -qx inactive", timeout=200)
         assert sh("systemctl show -p Result --value nixhost-node-report.service") == "success"
         assert annotations()["reported-at"] != before, annotations()
+
+    with subtest("with every check off, the every-minute run still rewrites the status, so the Node stays healthy and ready"):
+        machine.succeed("/run/booted-system/specialisation/no-checks/bin/switch-to-configuration test")
+        # The switch may start the every-minute run: hold its timer and let
+        # that run finish, so the deploy check writes last.
+        machine.succeed("systemctl stop nixhost-checks.timer")
+        machine.wait_until_succeeds("systemctl show -p ActiveState --value nixhost-checks.service | grep -qx inactive")
+        # A deploy check writes the status once; the Node reporter takes it
+        # as unknown five minutes later unless something rewrites it.
+        machine.succeed("systemctl start nixhost-health-check.service")
+        deployed = status()
+        assert deployed["phase"] == "deploy" and deployed["checks"] == {}, deployed
+        assert deployed["health"] == deployed["readiness"] == "ok", deployed
+        machine.succeed("systemctl start nixhost-checks.timer")
+        retry(lambda _: status()["phase"] == "periodic", timeout_seconds=150)
+        s = status()
+        assert s["checks"] == {} and s["health"] == s["readiness"] == "ok", s
+        machine.succeed("systemctl start nixhost-node-report.service")
+        a = annotations()
+        assert a["health"] == a["readiness"] == "ok" and a["readiness-failing"] == "", a
   '';
 }
