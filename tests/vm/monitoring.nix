@@ -279,6 +279,13 @@ in
     };
     environment.systemPackages = [ pkgs.curl ];
     ethpandaops.monitoring.logs.files.app-log = "/var/lib/app-private/app.log";
+    # The test VM copies every journal entry to its serial console, which
+    # holds journald to a few hundred lines a second, under its default
+    # rate limit. A low default lets a burst reach it, as a fast disk would.
+    services.journald.settings.Journal = {
+      RateLimitIntervalSec = "30s";
+      RateLimitBurst = 1000;
+    };
   };
 
   testScript =
@@ -609,14 +616,14 @@ in
               ["marker-file-first", "marker-file-old", "marker-file-new", "marker-file-down", "marker-file-after"]
           ), lines
 
-      with subtest("a burst of 100,000 lines reaches the journal whole"):
-          # journald's default limit is 10,000 lines in 30 s, raised a few
-          # times over with free disk space; this is well past it.
-          logbox.succeed(f"seq -f 'marker-burst-%g' 1 100000 >> {app_log}")
+      with subtest("a burst well past journald's default rate limit reaches the journal whole"):
+          # logbox's default, 1,000 lines in 30 s scaled up a few times with
+          # free disk space, kept half of these with the unit's limit unset.
+          logbox.succeed(f"seq -f 'marker-burst-%g' 1 20000 >> {app_log}")
           logbox.wait_until_succeeds(
-              "test $(journalctl -o cat SYSLOG_IDENTIFIER=app-log | grep -c '^marker-burst-') -eq 100000", timeout=120
+              "test $(journalctl -o cat SYSLOG_IDENTIFIER=app-log | grep -c '^marker-burst-') -eq 20000", timeout=240
           )
-          wait_shipped("marker-burst-100000", timeout=120)
+          wait_shipped("marker-burst-20000", timeout=120)
 
       # These two wait for retries, so they come after the module subtests:
       # drift's first ss, a minute after boot, loads the socket diag modules,
