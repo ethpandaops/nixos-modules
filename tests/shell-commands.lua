@@ -79,7 +79,20 @@ local cases = {
     "cat > key <<'EOF'\\n-----BEGIN OPENSSH PRIVATE KEY-----\\nabc\\n-----END OPENSSH PRIVATE KEY-----\\nEOF",
     "cat > key <<'EOF'\\n[REDACTED]\\nEOF",
   },
+  { [[curl -d '{"password":"hunter2"}' https://example.org]], [[curl -d '{"password":"[REDACTED]"}' https://example.org]] },
+  {
+    [[curl -d '{"user": "someone", "api_key": "abc", "n": 1}']],
+    [[curl -d '{"user": "someone", "api_key": "[REDACTED]", "n": 1}']],
+  },
+  { [[curl -d '{"password":"a\"b c","x":1}']], [[curl -d '{"password":"[REDACTED]","x":1}']] },
+  { [[curl -d '{"client_secret": 1234, "id": 5}']], [[curl -d '{"client_secret": [REDACTED], "id": 5}']] },
+  { [[curl -d '{"credentials": {"password": "x"}}']], [[curl -d '{"credentials": {"password": "[REDACTED]"}}']] },
+  { [==[curl -d '{"password":"abc]==], [==[curl -d '{"password":"[REDACTED]]==] },
+  -- JSON in a double-quoted shell word, an escaped quote in its value.
+  { [[curl -d "{\"token\":\"abc\",\"x\":1}"]], [[curl -d "{\"token\":\"[REDACTED]\",\"x\":1}"]] },
+  { [[curl -d "{\"secret\":\"a\\\"b\"}"]], [[curl -d "{\"secret\":\"[REDACTED]\"}"]] },
   -- Left as typed.
+  { [[curl -d '{"name":"x","author":"y"}' https://example.org]], same },
   { "echo $API_TOKEN", same },
   { "docker login --password-stdin -u someone", same },
   { "docker run -u 1000:1000 example", same },

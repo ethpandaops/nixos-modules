@@ -33,13 +33,13 @@ local fields = {
 
 -- A command line a person typed (monitoring.shellCommands) with what looks
 -- like a secret replaced: the value of a name or option that sounds like one
--- (API_TOKEN=x, --password x, 'Authorization: Bearer x'), a URL's or curl
--- -u's password, a private key, and long tokens of known shapes. It's a
--- guess: it misses a secret it can't tell from an argument, such as
--- sshpass -p x, and replaces some that aren't, such as sort --key 2. Every
--- pattern starts at the start of a word or at a quote, and nothing
--- recurses, so a long line (a pasted heredoc) takes time in proportion to
--- its length.
+-- (API_TOKEN=x, --password x, 'Authorization: Bearer x', a JSON member
+-- {"password":"x"}), a URL's or curl -u's password, a private key, and long
+-- tokens of known shapes. It's a guess: it misses a secret it can't tell
+-- from an argument, such as sshpass -p x, and replaces some that aren't,
+-- such as sort --key 2. Every pattern starts at the start of a word or at a
+-- quote, and nothing recurses, so a long line (a pasted heredoc) takes time
+-- in proportion to its length.
 local redacted = "[REDACTED]"
 
 local function secret_name(name)
@@ -81,6 +81,61 @@ local function assignments(s)
   )
 end
 
+-- The closing quote of a JSON string whose value starts at pos: for ", the
+-- next one not escaped by a backslash; for \" (JSON inside a double-quoted
+-- shell word), the next \" that isn't \\\", an escaped quote in the JSON.
+-- nil when there's none, as when the line ends inside the string.
+local function closing(s, pos, quote)
+  while true do
+    local at = s:find('"', pos, true)
+    if not at then
+      return nil
+    end
+    local slashes = at - 1
+    while slashes >= pos and s:sub(slashes, slashes) == "\\" do
+      slashes = slashes - 1
+    end
+    slashes = at - 1 - slashes
+    if quote == '"' and slashes % 2 == 0 then
+      return at
+    end
+    if quote == '\\"' and slashes == 1 then
+      return at - 1
+    end
+    pos = at + 1
+  end
+end
+
+-- "name": value in JSON, and \"name\": value as inside a double-quoted shell
+-- word: a string to its closing quote, or a number, true, false or null.
+-- Not an object or an array: the names in it say what's secret.
+local function json_members(s)
+  local parts, pos = {}, 1
+  while true do
+    local _, stop, quote, name = s:find('(\\?")([%w_%.%-]+)%1%s*:%s*', pos)
+    if not stop then
+      break
+    end
+    table.insert(parts, s:sub(pos, stop))
+    pos = stop + 1
+    if secret_name(name) then
+      if s:sub(pos, pos + #quote - 1) == quote then
+        local close = closing(s, pos + #quote, quote)
+        table.insert(parts, quote .. redacted .. (close and quote or ""))
+        pos = close and close + #quote or #s + 1
+      else
+        local bare = s:match("^[%w%.%+%-]+", pos)
+        if bare then
+          table.insert(parts, redacted)
+          pos = pos + #bare
+        end
+      end
+    end
+  end
+  table.insert(parts, s:sub(pos))
+  return table.concat(parts)
+end
+
 -- Each starts where a run of the characters a token is made of starts.
 local key_shapes = {
   "%f[%w_%-]gh[pousr]_%w+",
@@ -114,6 +169,7 @@ local function redact(s)
   s = " " .. s
   s = private_keys(s)
   s = s:gsub("(%f[%w+.%-][%w+.%-]+://[^/%s:@'\"]*:)[^/%s@'\"]+@", "%1" .. redacted .. "@")
+  s = json_members(s)
   -- A header, quoted as a whole.
   s = s:gsub("(['\"])([%w_%-]+)(:%s*)[^'\"]*%1", function(quote, name, colon)
     if secret_name(name) then
