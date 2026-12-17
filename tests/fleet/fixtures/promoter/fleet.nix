@@ -1,4 +1,7 @@
-import ../base.nix
+let
+  base = import ../base.nix;
+in
+base
 // {
   environments = [
     {
@@ -12,4 +15,9 @@ import ../base.nix
       deploy = "promoter";
     }
   ];
+  ci = base.ci // {
+    runners = base.ci.runners // {
+      check = ''["shared", "large"]'';
+    };
+  };
 }

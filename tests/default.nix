@@ -2174,6 +2174,24 @@ in
         write "$promoterFilesPath" promoter
         write "$promoterOffFilesPath" promoter-off
         write "$externalFilesPath" external
+        expect() {
+          got=$(yq -o json -I0 "$3" "$4") || { echo "$4: $3 doesn't read"; exit 1; }
+          [ "$got" = "$2" ] || { echo "$1: $3 in $4 is $got, want $2"; exit 1; }
+        }
+        expect "check runs on large unless ci.runners.check is set" '"[\"self-hosted\", \"large\"]"' \
+          '.jobs.check.with["runs-on"]' repo/.github/workflows/check.yaml
+        expect "check runs on ci.runners.check" '"[\"shared\", \"large\"]"' \
+          '.jobs.check.with["runs-on"]' promoter/.github/workflows/check.yaml
+        expect "the promoter stays on large" '"[\"self-hosted\", \"large\"]"' \
+          '.jobs.promote.with["runs-on"]' promoter/.github/workflows/promote.yaml
+        expect "the daily jobs stay on large" '"[\"self-hosted\", \"large\"]"' \
+          '.jobs["bump-modules"].with["runs-on"]' promoter/.github/workflows/bump-modules.yaml
+        expect "an auto environment keeps check's plan and deploy" '["check","deploy","plan"]' \
+          '.jobs | keys | sort' repo/.github/workflows/check.yaml
+        expect "with no auto environment, check only checks" '["check"]' \
+          '.jobs | keys | sort' promoter/.github/workflows/check.yaml
+        expect "actionlint knows ci.runners.check's labels" '["ubuntu-latest","self-hosted","large","shared"]' \
+          '.["self-hosted-runner"].labels' promoter/.github/actionlint.yaml
         # checks.workflows-read-only passes what an external fleet
         # generates, and fails what a fleet whose workflows push generates.
         ${lib.getExe self.packages.x86_64-linux.workflows-read-only} external
