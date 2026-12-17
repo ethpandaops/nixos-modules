@@ -119,8 +119,13 @@ in
           PrivateNetwork = true;
           RestrictAddressFamilies = "AF_UNIX";
           SystemCallFilter = "@system-service";
-          # A busy file mustn't lose lines to journald's rate limit.
-          LogRateLimitIntervalSec = 0;
+          # A busy file mustn't lose lines to journald's rate limit, 10,000
+          # lines in 30 s unless the unit sets its own; 0 means that default,
+          # not none. A million a second is more than the copy can write.
+          # journald scales the burst up with free disk space, multiplying
+          # it in 32 bits by as much as 48, so it stays well below 2^32 / 48.
+          LogRateLimitIntervalSec = "1s";
+          LogRateLimitBurst = 1000000;
         };
       }
     ) files;
