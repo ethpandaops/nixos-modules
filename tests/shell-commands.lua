@@ -91,6 +91,18 @@ local cases = {
   -- JSON in a double-quoted shell word, an escaped quote in its value.
   { [[curl -d "{\"token\":\"abc\",\"x\":1}"]], [[curl -d "{\"token\":\"[REDACTED]\",\"x\":1}"]] },
   { [[curl -d "{\"secret\":\"a\\\"b\"}"]], [[curl -d "{\"secret\":\"[REDACTED]\"}"]] },
+  -- A value ending in an escaped backslash, then the next member: in JSON,
+  -- and with the JSON's quotes and backslashes escaped in a shell word.
+  {
+    [[curl -d '{"token":"x\\","password":"hunter2"}']],
+    [[curl -d '{"token":"[REDACTED]","password":"[REDACTED]"}']],
+  },
+  {
+    [[curl -d "{\"token\":\"x\\\\\",\"password\":\"hunter2\"}"]],
+    [[curl -d "{\"token\":\"[REDACTED]\",\"password\":\"[REDACTED]\"}"]],
+  },
+  -- An escaped backslash and then an escaped quote, inside the value.
+  { [[curl -d "{\"secret\":\"a\\\\\\\"b\",\"x\":1}"]], [[curl -d "{\"secret\":\"[REDACTED]\",\"x\":1}"]] },
   -- Left as typed.
   { [[curl -d '{"name":"x","author":"y"}' https://example.org]], same },
   { "echo $API_TOKEN", same },

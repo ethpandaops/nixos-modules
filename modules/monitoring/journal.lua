@@ -82,9 +82,11 @@ local function assignments(s)
 end
 
 -- The closing quote of a JSON string whose value starts at pos: for ", the
--- next one not escaped by a backslash; for \" (JSON inside a double-quoted
--- shell word), the next \" that isn't \\\", an escaped quote in the JSON.
--- nil when there's none, as when the line ends inside the string.
+-- next one after an even number of backslashes; for \" (JSON inside a
+-- double-quoted shell word, where each of the JSON's backslashes is two),
+-- the next one after 4k+1: \" closes, \\\" is an escaped quote in the JSON,
+-- \\\\\" an escaped backslash and then the close. nil when there's none, as
+-- when the line ends inside the string.
 local function closing(s, pos, quote)
   while true do
     local at = s:find('"', pos, true)
@@ -99,7 +101,7 @@ local function closing(s, pos, quote)
     if quote == '"' and slashes % 2 == 0 then
       return at
     end
-    if quote == '\\"' and slashes == 1 then
+    if quote == '\\"' and slashes % 4 == 1 then
       return at - 1
     end
     pos = at + 1
