@@ -167,13 +167,14 @@ upgrade` is run and committed with it. A revision that moves files bumps
 ## When nothing in GitHub Actions may push
 
 By default (`ci.writer = "workflows"`) the generated workflows push with
-`GITHUB_TOKEN`'s `contents: write`: check's deploy job and the deploy
-workflow move deploy branches, the daily jobs land their commits, and the
-promoter moves its environments. Whoever can change what a runner runs can
-then move a host. A fleet that doesn't trust its runners with that sets
-`ci.writer = "external"`, and an external writer does the pushing instead:
-a person running `fleet deploy` from their own checkout, or a service
-outside GitHub Actions that holds its own credentials.
+`GITHUB_TOKEN`'s `contents: write`: check's deploy job (with an `auto`
+environment) and the deploy workflow move deploy branches, the daily jobs
+land their commits, and the promoter moves its environments. Whoever can
+change what a runner runs can then move a host. A fleet that doesn't trust
+its runners with that sets `ci.writer = "external"`, and an external writer
+does the pushing instead: a person running `fleet deploy` from their own
+checkout, or a service outside GitHub Actions that holds its own
+credentials.
 
 - `fleet upgrade` generates only `check.yaml` (its check job alone, with
   top-level `permissions: contents: read`) and `actionlint.yaml`, and
