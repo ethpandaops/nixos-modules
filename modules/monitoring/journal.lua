@@ -36,7 +36,10 @@ local fields = {
 -- (API_TOKEN=x, --password x, 'Authorization: Bearer x'), a URL's or curl
 -- -u's password, a private key, and long tokens of known shapes. It's a
 -- guess: it misses a secret it can't tell from an argument, such as
--- sshpass -p x, and replaces some that aren't, such as sort --key 2.
+-- sshpass -p x, and replaces some that aren't, such as sort --key 2. Every
+-- pattern starts at the start of a word or at a quote, and nothing
+-- recurses, so a long line (a pasted heredoc) takes time in proportion to
+-- its length.
 local redacted = "[REDACTED]"
 
 local function secret_name(name)
@@ -52,41 +55,65 @@ local function secret_name(name)
   return false
 end
 
--- name=value, and a name=value inside a value (--from-literal=password=x).
+-- name=value, and a name=value inside a value (--from-literal=password=x),
+-- however deep: from the first name on, the value's own names are read
+-- left to right until one sounds like a secret.
 local function assignments(s)
   local function quoted(name)
     if secret_name(name) then
       return name .. "=" .. redacted
     end
   end
-  s = s:gsub("([%w_%.%-]+)=(%b'')", quoted)
-  s = s:gsub('([%w_%.%-]+)=(%b"")', quoted)
-  s = s:gsub("([%w_%.%-]+)=([^%s;&|'\"]*)", function(name, value)
-    if secret_name(name) then
-      return name .. "=" .. redacted
-    end
-    return name .. "=" .. assignments(value)
-  end)
-  return s
+  s = s:gsub("%f[%w_%.%-]([%w_%.%-]+)=(%b'')", quoted)
+  s = s:gsub('%f[%w_%.%-]([%w_%.%-]+)=(%b"")', quoted)
+  return (
+    s:gsub("%f[%w_%.%-]([%w_%.%-]+)=([^%s;&|'\"]*)", function(first, value)
+      local name, pos = first, 1
+      while not secret_name(name) do
+        local _, stop, inner = value:find("%f[%w_%.%-]([%w_%.%-]+)=", pos)
+        if not stop then
+          return nil
+        end
+        name, pos = inner, stop + 1
+      end
+      return first .. "=" .. value:sub(1, pos - 1) .. redacted
+    end)
+  )
 end
 
+-- Each starts where a run of the characters a token is made of starts.
 local key_shapes = {
-  "%f[%w]gh[pousr]_%w+",
-  "%f[%w]github_pat_[%w_]+",
-  "%f[%w]glpat%-[%w_%-]+",
-  "%f[%w]xox[abeprs]%-[%w%-]+",
-  "%f[%w]AKIA[%u%d]+",
-  "%f[%w]sk%-[%w_%-]+",
-  "%f[%w]AGE%-SECRET%-KEY%-1[%u%d]+",
-  "%f[%w]eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]+",
+  "%f[%w_%-]gh[pousr]_%w+",
+  "%f[%w_%-]github_pat_[%w_]+",
+  "%f[%w_%-]glpat%-[%w_%-]+",
+  "%f[%w_%-]xox[abeprs]%-[%w%-]+",
+  "%f[%w_%-]AKIA[%u%d]+",
+  "%f[%w_%-]sk%-[%w_%-]+",
+  "%f[%w_%-]AGE%-SECRET%-KEY%-1[%u%d]+",
+  "%f[%w_%-]eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]+",
 }
+
+-- A private key, from its BEGIN line to its END line or the end of the line.
+local function private_keys(s)
+  local parts, pos = {}, 1
+  while true do
+    local start, stop = s:find("%-%-%-%-%-BEGIN [%u ]*PRIVATE KEY%-%-%-%-%-", pos)
+    if not start then
+      break
+    end
+    table.insert(parts, s:sub(pos, start - 1) .. redacted)
+    local _, finish = s:find("%-%-%-%-%-END [%u ]*PRIVATE KEY%-%-%-%-%-", stop + 1)
+    pos = (finish or #s) + 1
+  end
+  table.insert(parts, s:sub(pos))
+  return table.concat(parts)
+end
 
 local function redact(s)
   -- A space first, so %f[%S] finds an option at the start too.
   s = " " .. s
-  s = s:gsub("%-%-%-%-%-BEGIN [%u ]*PRIVATE KEY%-%-%-%-%-.-%-%-%-%-%-END [%u ]*PRIVATE KEY%-%-%-%-%-", redacted)
-  s = s:gsub("%-%-%-%-%-BEGIN [%u ]*PRIVATE KEY%-%-%-%-%-.*", redacted)
-  s = s:gsub("(%a[%w+.%-]*://[^/%s:@'\"]*:)[^/%s@'\"]+@", "%1" .. redacted .. "@")
+  s = private_keys(s)
+  s = s:gsub("(%f[%w+.%-][%w+.%-]+://[^/%s:@'\"]*:)[^/%s@'\"]+@", "%1" .. redacted .. "@")
   -- A header, quoted as a whole.
   s = s:gsub("(['\"])([%w_%-]+)(:%s*)[^'\"]*%1", function(quote, name, colon)
     if secret_name(name) then

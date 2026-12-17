@@ -89,10 +89,21 @@ local cases = {
   { "kubectl -n sk-prod get pods", same },
   { "ssh git@example.org", same },
 }
+-- A name=value thousands deep, which once overflowed the stack.
+local chain = string.rep("a=", 5000)
+table.insert(cases, { chain .. "password=x", chain .. "password=[REDACTED]" })
+table.insert(cases, { "echo " .. chain .. "b", same })
+-- A line of a megabyte, as a pasted heredoc makes, in runs that once took
+-- time in the square of their length (the check runs under a timeout).
+local runs = string.rep("a", 300000) .. " " .. string.rep("a.", 150000) .. " " .. string.rep("ab", 150000) .. "://"
+table.insert(cases, { "echo " .. runs .. " API_TOKEN=x", "echo " .. runs .. " API_TOKEN=[REDACTED]" })
+local function short(text)
+  return #text > 200 and text:sub(1, 100) .. " ... " .. text:sub(-100) or text
+end
 for _, case in ipairs(cases) do
   local typed, shipped = case[1], case[2] == same and case[1] or case[2]
   local body = ship({ MESSAGE = typed, SYSLOG_IDENTIFIER = "shell-command" }).body
-  check(body == shipped, "typed: " .. typed .. "\n  shipped: " .. body .. "\n  want:    " .. shipped)
+  check(body == shipped, "typed: " .. short(typed) .. "\n  shipped: " .. short(body) .. "\n  want:    " .. short(shipped))
 end
 -- Only a shell's records.
 local other = ship({ MESSAGE = "export API_TOKEN=abc123", SYSLOG_IDENTIFIER = "example" }).body

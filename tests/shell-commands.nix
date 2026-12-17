@@ -1,7 +1,7 @@
 # monitoring.shellCommands' hooks in an interactive bash and zsh on a
 # terminal: each line typed reaches logger once, one journal field per line,
 # and journal.lua ships it with what looks like a secret redacted
-# (shell-commands.lua). Built, not a VM.
+# (shell-commands.lua), however long the line. Built, not a VM.
 { pkgs, lib }:
 let
   # Writes what the hook gives it to a file of its own in $RECORDS.
@@ -78,6 +78,8 @@ pkgs.runCommand "shell-commands"
       [ "$(ls records | wc -l)" -ge ${toString (lib.length shipped)} ] && break
       sleep 0.1
     done
-    luajit ${./shell-commands.lua} ${../modules/monitoring/journal.lua} ${lines "shipped" shipped} records/*
+    # Seconds where it takes a fraction of one; a line whose redaction takes
+    # time in the square of its length takes hours.
+    timeout 60 luajit ${./shell-commands.lua} ${../modules/monitoring/journal.lua} ${lines "shipped" shipped} records/*
     touch $out
   ''
