@@ -136,6 +136,7 @@ let
         pkgs.writeText "vulnix-triage-until.json" (builtins.toJSON (lib.mapAttrs (_: e: e.until) triage))
       }
       MAX_SERIES=20
+      TRIES=5
       RETRY_SECONDS=${toString cfg.updateRetrySeconds}
       ${config.ethpandaops.lib.shell}
       ${builtins.readFile ./vulnix.sh}
@@ -193,7 +194,7 @@ in
     updateRetrySeconds = lib.mkOption {
       type = lib.types.ints.positive;
       default = 60;
-      description = "How long the scan waits before its second try to update NVD's feeds when the first fails; the third waits twice that. After three failed tries the scan fails.";
+      description = "How long the scan waits to run vulnix again when it couldn't reach NVD (no answer within 10 s, or an error); each later wait is twice the one before. After 5 tries (by default 1, 2, 4 and 8 minutes apart) the scan fails.";
     };
     memoryMax = lib.mkOption {
       type = lib.types.str;
