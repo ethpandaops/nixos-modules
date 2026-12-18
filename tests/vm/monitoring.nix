@@ -28,8 +28,8 @@
 # started. A second log target and a second metric target, each down until
 # late, hold up neither the first's shipping nor its own: each gets what it
 # missed once it's up. A log target's fluent-bit, stopped with its endpoint
-# down and a backlog to requeue, gets the SIGTERM without systemd's SIGCONT
-# and stops before the timeout.
+# down and a backlog to requeue, handles the SIGTERM but never systemd's
+# SIGCONT, and stops before the timeout.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
@@ -575,7 +575,7 @@ in
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
 
-      with subtest("a fluent-bit gets a stop's SIGTERM without the SIGCONT, and stops before the timeout"):
+      with subtest("a fluent-bit handles a stop's SIGTERM but not the SIGCONT, and stops before the timeout"):
           # As its stops hung: its endpoint down (spare's, since boot) and a
           # stop soon after a start, while it requeues the backlog on disk.
           # A SIGCONT during its way out after the SIGTERM deadlocked it.

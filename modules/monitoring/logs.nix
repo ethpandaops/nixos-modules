@@ -35,7 +35,6 @@ let
   cfg = config.ethpandaops.monitoring.logs;
   kernel = config.ethpandaops.monitoring.kernel;
   target = import ./target.nix { inherit lib; };
-  fluentBit = import ./fluent-bit.nix;
 
   # scheme, host, port
   parse = builtins.match "(https?)://([^:/@]+)(:([0-9]+))?/?";
@@ -330,19 +329,22 @@ in
             SupplementaryGroups = "systemd-journal";
             StateDirectory = t.unit;
             LoadCredential = target.credentials t;
-            # So a stop can't deadlock fluent-bit (fluent-bit.nix).
+            # systemd stops a unit with SIGTERM and then SIGCONT. fluent-bit's
+            # SIGCONT handler calls localtime(), as fluent-bit does on its way
+            # out after a SIGTERM; run during that call, it deadlocks
+            # fluent-bit until the SIGKILL at TimeoutStopSec. So fluent-bit
+            # runs with SIGCONT blocked and never handles it, which also
+            # means kill -CONT doesn't dump its engine state.
             ExecStart = pkgs.writeShellScript "fluent-bit-${name}" ''
               ${lib.optionalString (t.passwordFile != null) ''
                 OTLP_PASSWORD=$(<"$CREDENTIALS_DIRECTORY/password")
                 export OTLP_PASSWORD
               ''}
               # "$@": tests add --dry-run.
-              ${fluentBit.run ''${lib.getExe pkgs.fluent-bit} --config ${
+              exec ${lib.getExe' pkgs.coreutils "env"} --block-signal=CONT ${lib.getExe pkgs.fluent-bit} --config ${
                 (pkgs.formats.yaml { }).generate "fluent-bit-${name}.yaml" (settings name t)
-              } "$@"''}
-              exit "$status"
+              } "$@"
             '';
-            KillMode = fluentBit.killMode;
             Restart = "always";
             # Past fluent-bit's own grace (service.grace), so it can flush.
             TimeoutStopSec = 30;
