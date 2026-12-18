@@ -28,12 +28,13 @@
 # started. A second log target and a second metric target, each down until
 # late, hold up neither the first's shipping nor its own: each gets what it
 # missed once it's up.
-# Every command a person who logged in over SSH runs is recorded with their
-# login uid: after sudo -i, in a bash without its rc files, run with
-# execveat, and after root tries to change the login uid, which the kernel
-# refuses. A PATH lookup that misses isn't recorded, another failed run is,
-# and an excluded executable isn't, though what it runs is, and run as root
-# it is.
+# The programs a person who logged in over SSH starts are recorded with
+# their login uid: after sudo -i, in a bash without its rc files, run with
+# execveat, as root or not, and after root tries to change the login uid,
+# which the kernel refuses. A program systemd-run starts for them isn't, as
+# it has no login uid; systemd-run is. A PATH lookup that misses isn't
+# recorded, another failed run is, and an excluded executable isn't, though
+# what it runs is, and run as root it is.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
@@ -590,7 +591,7 @@ in
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
 
-      with subtest("every command a person runs carries their login uid, which root can't change"):
+      with subtest("the programs a person starts carry their login uid, which a root shell can't change"):
           logbox.succeed(
               "install -m 600 ${keys.snakeOilPrivateKey} /root/key",
               "install -m 644 /dev/null /tmp/marker-noexec",
@@ -624,6 +625,15 @@ in
               assert len(found) == count, found
               for r in found:
                   assert (r["_AUDIT_LOGINUID"], r["_UID"], r["_AUDIT_FIELD_KEY"]) == ("1042", uid, f'"{key}"'), r
+              return found
+
+          # Runs true with fexecve, which calls execveat. Python puts the
+          # marker together, so that only true's arguments hold it.
+          def fexecve(marker):
+              return (
+                  "${pkgs.python3.interpreter} -c 'import os; os.execve(os.open(\"/run/current-system/sw/bin/true\", os.O_RDONLY),"
+                  + f" [\"true\", \"marker-\" + \"{marker}\"], {{}})'"
+              )
 
           logbox.succeed("auditctl -s | grep -qx 'loginuid_immutable 1 locked'")
           # In the root shell sudo -i starts, writing the login uid fails.
@@ -632,12 +642,22 @@ in
               "/run/current-system/sw/bin/true marker-after-sudo",
               "if echo 4294967295 > /proc/self/loginuid || echo 0 > /proc/self/loginuid; then exit 1; fi",
               "/run/current-system/sw/bin/true marker-after-change",
+              # A program systemd starts has no login uid.
+              "/run/current-system/sw/bin/systemd-run --wait --quiet /run/current-system/sw/bin/true marker-sysrun",
+              fexecve("root-execveat"),
               "${pkgs.findutils}/bin/xargs -I marker-xargs-root /run/current-system/sw/bin/true < /dev/null",
           ]))
           recorded("marker-after-sudo", "0", "root-exec")
           recorded("marker-after-change", "0", "root-exec")
           # An excluded executable run as root is still root-exec's.
           recorded("marker-xargs-root", "0", "root-exec")
+          # Records arrive in order, so those of the runs before xargs's
+          # are in by now. systemd-run's own run is recorded, but not the
+          # one it asked systemd for: a service has no login uid.
+          [sysrun] = recorded("marker-sysrun", "0", "root-exec")
+          assert sysrun["_EXE"].endswith("/bin/systemd-run"), sysrun
+          [root_execveat] = recorded("marker-root-execveat", "0", "root-exec")
+          assert root_execveat["_AUDIT_FIELD_SYSCALL"] == "322", root_execveat
 
           # A bash that reads no rc file, where a shell hook would never run.
           as_alice("/run/current-system/sw/bin/bash --norc --noprofile -i", "\n".join([
@@ -647,12 +667,11 @@ in
               "/run/current-system/sw/bin/env PATH=/marker-missing:/run/current-system/sw/bin true marker-lookup",
               "/tmp/marker-noexec || true",
               "echo marker-xargs-child | ${pkgs.findutils}/bin/xargs -I marker-xargs-self /run/current-system/sw/bin/true marker-xargs-self",
-              # fexecve, which runs the program with execveat.
-              "${pkgs.python3.interpreter} -c 'import os; os.execve(os.open(\"/run/current-system/sw/bin/true\", os.O_RDONLY), [\"true\", \"marker-execveat\"], {})'",
+              fexecve("execveat"),
           ]))
           recorded("marker-norc", "1042", "user-exec")
-          recorded("marker-execveat", "1042", "user-exec")
-          assert runs("marker-execveat")[0]["_AUDIT_FIELD_SYSCALL"] == "322", runs("marker-execveat")
+          [execveat] = recorded("marker-execveat", "1042", "user-exec")
+          assert execveat["_AUDIT_FIELD_SYSCALL"] == "322", execveat
           # env's run and true's.
           recorded("marker-lookup", "1042", "user-exec", count=2)
           # What an excluded executable runs is recorded, but not the executable.
