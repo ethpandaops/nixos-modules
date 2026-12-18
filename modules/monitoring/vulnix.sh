@@ -7,39 +7,37 @@ report=$(mktemp)
 err=$(mktemp)
 trap 'rm -f "$report" "$err"' EXIT
 
-# update_nvd: bring vulnix's copy of NVD's feeds up to date, trying 3 times,
-# RETRY_SECONDS and then twice that apart: NVD's feed server times out now
-# and then, more often on a cold cache's full download, and vulnix gives up
-# on the first read timeout. vulnix commits an update only once it has every
-# feed, so a failed try leaves the cache as it was. Given no derivations, it
-# only updates and reports nothing ([]); the scan then downloads no feed
-# again, as vulnix skips its update for 2 hours after one.
-update_nvd() {
-  local try
-  for try in 1 2 3; do
-    if vulnix --json --cache-dir "$CACHE_DIRECTORY" --from-file /dev/null >"$report" 2>"$err" &&
-      jq -e 'type == "array"' "$report" >/dev/null 2>&1; then
-      return 0
-    fi
-    cat "$err" >&2
-    if [ "$try" -lt 3 ]; then
-      echo "try $try of 3 to update vulnix's NVD cache failed: $(tail -n 1 "$err")" >&2
-      sleep $((RETRY_SECONDS * try))
-    fi
-  done
-  echo "couldn't update vulnix's NVD cache in 3 tries, so nothing was scanned" >&2
-  return 1
-}
+args=(--closure --json --cache-dir "$CACHE_DIRECTORY")
+[ -z "$TRIAGE" ] || args+=(--whitelist "$TRIAGE")
+[ -z "$WHITELIST" ] || args+=(--whitelist "$WHITELIST")
+system=$(readlink -f /run/current-system)
 
-if update_nvd; then
-  args=(--closure --json --cache-dir "$CACHE_DIRECTORY")
-  [ -z "$TRIAGE" ] || args+=(--whitelist "$TRIAGE")
-  [ -z "$WHITELIST" ] || args+=(--whitelist "$WHITELIST")
+# vulnix asks NVD for its feeds before it scans (unless it recorded an update
+# in the last 2 hours), and fails on the first request NVD doesn't answer
+# within 10 s or answers with an error. NVD's feed server does that now and
+# then, so a run that fails that way is tried again, TRIES times in all,
+# waiting RETRY_SECONDS and then twice as long each time. The retry covers
+# the run that scans, not an update before it: vulnix records an update only
+# when a feed has changed, so while NVD answers "not modified" every run asks
+# again. A failed update leaves the cache as it was (vulnix commits one only
+# once it has every feed). Any other failure, such as a closure vulnix can't
+# read, isn't tried again.
+for ((try = 1; ; try++)); do
   # 0: nothing found, 2: something found (or an error, which prints no JSON).
-  vulnix "${args[@]}" "$(readlink -f /run/current-system)" >"$report" || true
-else
-  : >"$report"
-fi
+  vulnix "${args[@]}" "$system" >"$report" 2>"$err" || true
+  cat "$err" >&2
+  jq -e 'type == "array"' "$report" >/dev/null 2>&1 && break
+  # vulnix doesn't catch requests' errors, so its traceback ends with one.
+  last=$(tail -n 1 "$err")
+  [[ $last == requests.exceptions.* ]] || break
+  if [ "$try" -ge "$TRIES" ]; then
+    echo "vulnix couldn't reach NVD in $TRIES tries, so nothing was scanned" >&2
+    break
+  fi
+  delay=$((RETRY_SECONDS << (try - 1)))
+  echo "try $try of $TRIES: vulnix couldn't reach NVD ($last); trying again in $delay s" >&2
+  sleep "$delay"
+done
 
 ok=0
 if jq -e 'type == "array"' "$report" >/dev/null 2>&1; then

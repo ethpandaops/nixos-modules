@@ -2,7 +2,7 @@
 # something of the fleet's own (its repository, people, endpoints, runners,
 # webhook names) is required and has no default, so a fleet states it and
 # nothing here guesses it. A misspelt key or a wrong type stops evaluation.
-{ lib, ... }:
+{ lib, config, ... }:
 let
   inherit (lib) mkOption types;
   name = types.strMatching "[a-z0-9][a-z0-9-]*";
@@ -320,6 +320,18 @@ in
         large = mkOption {
           type = types.str;
           description = "runs-on for jobs that build a host's system.";
+        };
+        check = mkOption {
+          type = types.str;
+          default = config.ci.runners.large;
+          defaultText = lib.literalExpression "ci.runners.large";
+          description = ''
+            runs-on for check's check job alone. It reads, holds no secret
+            and gives no job that writes anything but its verdict, so it can
+            run where a write token or a secret can't, such as a pool other
+            repositories share: a runner there can pass a commit that should
+            fail, never push one.
+          '';
         };
       };
     };

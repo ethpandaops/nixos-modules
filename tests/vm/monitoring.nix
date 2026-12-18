@@ -5,10 +5,10 @@
 # NVMe drives, one of them accepted, and a SATA disk; the VM stands in for
 # bare metal (both units skip VMs), its virtio root disk for a device without
 # SMART, and QEMU's smart_critical_warning for a failing drive. The vulnix
-# scan's report becomes nixhost_vulnix_* metrics; an NVD update that times
-# out is tried again; a scan without a report keeps the last report, says so
-# and fails the unit (vulnix itself is a stub: the VM has no NVD to download
-# and no derivers for --closure to follow). Kernel tampering metrics on a
+# scan's report becomes nixhost_vulnix_* metrics; a run that can't reach NVD
+# is tried again, waiting longer each time, and no other failure is; a scan
+# without a report keeps the last one, says so and fails the unit (vulnix is
+# a stub: the VM has no NVD and no derivers). Kernel tampering metrics on a
 # hardened server with audit=1 and the module lock: every protection the
 # configuration turns on reads as in force; a load the lock refuses is
 # counted; a command-line protection the running kernel lacks is tampering,
@@ -78,22 +78,23 @@ let
       }
     ]
   );
-  # Records each call's arguments. Updates NVD's feeds first, as vulnix does
-  # on every run: that times out as many times as nvd-failures says. Then,
-  # given no derivations, reports nothing; otherwise prints the report, or
-  # fails without one when the test asks it to.
+  # Records each call's arguments. Asks NVD for its feeds first, as vulnix
+  # does on every run while NVD answers "not modified": NVD times out on a
+  # call when the next line of nvd says timeout, and answers otherwise. Then
+  # prints the report, or fails without one when the test asks it to.
   stub = pkgs.writeShellScriptBin "vulnix" ''
     echo "$@" >> "$CACHE_DIRECTORY/calls"
     echo "$@" > "$CACHE_DIRECTORY/args"
-    failures=$(cat "$CACHE_DIRECTORY/nvd-failures" 2>/dev/null || echo 0)
-    if [ "$failures" -gt 0 ]; then
-      echo $((failures - 1)) > "$CACHE_DIRECTORY/nvd-failures"
+    nvd=$CACHE_DIRECTORY/nvd
+    answer=$(head -n 1 "$nvd" 2>/dev/null || true)
+    if [ -s "$nvd" ]; then
+      tail -n +2 "$nvd" > "$nvd.rest"
+      mv "$nvd.rest" "$nvd"
+    fi
+    if [ "$answer" = timeout ]; then
+      echo "Traceback (most recent call last):" >&2
       echo "requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='nvd.nist.gov', port=443): Read timed out. (read timeout=10)" >&2
       exit 1
-    fi
-    if [[ " $* " == *" --from-file /dev/null "* ]]; then
-      echo '[]'
-      exit 0
     fi
     if [ -e "$CACHE_DIRECTORY/fail" ]; then
       echo "vulnix: the closure can't be read" >&2
@@ -327,8 +328,13 @@ in
       def calls():
           return server.succeed("cat /var/cache/nixhost-vulnix/calls").splitlines()
 
-      def updates():
-          return [c for c in calls() if c.split()[-2:] == ["--from-file", "/dev/null"]]
+      # NVD's answers to the next vulnix runs, in order.
+      def nvd(*answers):
+          server.succeed(f"printf '%s\\n' {' '.join(answers)} > /var/cache/nixhost-vulnix/nvd")
+
+      # journald may take the unit's last lines in after it has ended.
+      def logged(text):
+          server.wait_until_succeeds(f"journalctl -u nixhost-vulnix -o cat | grep -qF -- \"{text}\"")
 
       # Log shipping (logbox).
       auth = "Basic " + base64.b64encode(b"nixhost-test:s3cret").decode()
@@ -434,28 +440,33 @@ in
           assert value(out, 'nixhost_vulnix_triage_until_timestamp_seconds{package="${kept}"}') > 0, out
           assert 'package="${dropped}"' not in out, out
 
-      with subtest("NVD timing out twice: the third try updates, and the scan reports"):
-          server.succeed("echo 2 > /var/cache/nixhost-vulnix/nvd-failures")
+      with subtest("NVD timing out, answering, then timing out again: the run that timed out is tried again, and the scan reports"):
+          # A scan that relied on NVD's first answer to cover its next
+          # request would fail on the second timeout.
+          nvd("timeout", "answer", "timeout")
           out = scan()
-          assert len(updates()) == 3 and len(calls()) == 4, calls()
+          assert len(calls()) == 2, calls()
+          assert all(c.split()[-1] == current for c in calls()), calls()
           assert value(out, "nixhost_vulnix_last_run_ok") == 1, out
-          # journald may take the unit's last lines in after it has ended.
-          server.wait_until_succeeds("journalctl -u nixhost-vulnix -o cat | grep -q 'try 2 of 3 to update vulnix.s NVD cache failed: requests.exceptions.ReadTimeout'")
+          logged("try 1 of 5: vulnix couldn't reach NVD (requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='nvd.nist.gov', port=443): Read timed out. (read timeout=10)); trying again in 1 s")
+          server.succeed("rm /var/cache/nixhost-vulnix/nvd")
 
-      with subtest("NVD timing out 3 times: nothing is scanned, the last report stays, and the unit fails"):
+      with subtest("NVD timing out 5 times, each wait twice the last: nothing is scanned, the last report stays, and the unit fails"):
           success = value(scan(), "nixhost_vulnix_last_success_timestamp_seconds")
-          server.succeed("echo 3 > /var/cache/nixhost-vulnix/nvd-failures")
+          nvd(*["timeout"] * 5)
           out = scan(fails=True)
-          assert len(updates()) == 3 and len(calls()) == 3, calls()
+          assert len(calls()) == 5, calls()
           assert value(out, "nixhost_vulnix_last_run_ok") == 0, out
           assert value(out, "nixhost_vulnix_last_success_timestamp_seconds") == success, out
           assert value(out, "nixhost_vulnix_vulnerable_packages") == 3, out
           server.succeed("systemctl is-failed --quiet nixhost-vulnix.service")
-          server.wait_until_succeeds("journalctl -u nixhost-vulnix -o cat | grep -q \"couldn't update vulnix's NVD cache in 3 tries\"")
+          logged("trying again in 8 s")
+          logged("vulnix couldn't reach NVD in 5 tries, so nothing was scanned")
 
-      with subtest("a scan that makes no report fails the unit too, and the next good one clears it"):
+      with subtest("a scan that makes no report otherwise fails the unit at once, and the next good one clears it"):
           server.succeed("touch /var/cache/nixhost-vulnix/fail")
           out = scan(fails=True)
+          assert len(calls()) == 1, calls()
           assert value(out, "nixhost_vulnix_last_run_ok") == 0, out
           server.succeed("systemctl is-failed --quiet nixhost-vulnix.service")
           server.succeed("rm /var/cache/nixhost-vulnix/fail")

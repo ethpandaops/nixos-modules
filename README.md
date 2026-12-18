@@ -290,6 +290,14 @@ empty and substitutes from cache.nixos.org. Give the runners no store that
 outlives a job and no signing key for a binary cache the hosts trust: the
 first lets one job reach the next, the second reaches the hosts.
 
+A lib.mkFleet fleet can run its check where it wouldn't run a job that
+writes, such as a pool other repositories share: `ci.runners.check` is
+`runs-on` for check.yaml's `check` job alone, `ci.runners.large` unless set.
+That job reads and holds no secret, and only its verdict reaches a job that
+writes, so a runner there can pass a commit that should fail but can't push
+one. check.yaml holds its `plan` and `deploy` jobs only for a fleet with an
+`auto` environment, the only one they deploy.
+
 The runners decide who can take over a job; what a job can do is its
 token's. With `ethpandaops.deploy.allowedSignersFile` (SSH keys) or
 `gpgPublicKeyFiles` (GPG keys) the hosts deploy only commits signed by a

@@ -393,7 +393,9 @@ in
         }
       ];
 
-    systemd.services.nixhost-checks = lib.mkIf (enabled != { }) {
+    # It runs with no check enabled too: the Node reporter takes a status
+    # over five minutes old as unknown, and only this run keeps it fresh.
+    systemd.services.nixhost-checks = {
       description = "Run every named check once and record their status";
       startLimitIntervalSec = 0;
       # A deploy or boot check that's running records the status itself.
@@ -406,7 +408,7 @@ in
         ExecStart = lib.getExe periodic;
       };
     };
-    systemd.timers.nixhost-checks = lib.mkIf (enabled != { }) {
+    systemd.timers.nixhost-checks = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "2min";
@@ -415,6 +417,6 @@ in
       };
     };
 
-    environment.systemPackages = lib.mkIf (enabled != { }) [ periodic ];
+    environment.systemPackages = [ periodic ];
   };
 }
