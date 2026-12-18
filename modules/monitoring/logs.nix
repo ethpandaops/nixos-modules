@@ -58,6 +58,12 @@ let
         # own, which systemd links to /var/lib/private.
         "storage.path" = "\${STATE_DIRECTORY}/storage";
         "storage.sync" = "normal";
+        # A held chunk waits at most about 5 minutes between tries, not the
+        # 33 of fluent-bit's default (2000 s), so a backlog is through within
+        # minutes of its endpoint coming back. Each held chunk retries on its
+        # own: much lower, and after a long outage a slow endpoint would get
+        # many more retries.
+        "scheduler.cap" = 300;
       };
       pipeline = {
         inherit (cfg) inputs;
@@ -323,13 +329,19 @@ in
             SupplementaryGroups = "systemd-journal";
             StateDirectory = t.unit;
             LoadCredential = target.credentials t;
+            # systemd stops a unit with SIGTERM and then SIGCONT. fluent-bit's
+            # SIGCONT handler calls localtime(), as fluent-bit does on its way
+            # out after a SIGTERM; run during that call, it deadlocks
+            # fluent-bit until the SIGKILL at TimeoutStopSec. So fluent-bit
+            # runs with SIGCONT blocked and never handles it, which also
+            # means kill -CONT doesn't dump its engine state.
             ExecStart = pkgs.writeShellScript "fluent-bit-${name}" ''
               ${lib.optionalString (t.passwordFile != null) ''
                 OTLP_PASSWORD=$(<"$CREDENTIALS_DIRECTORY/password")
                 export OTLP_PASSWORD
               ''}
               # "$@": tests add --dry-run.
-              exec ${lib.getExe pkgs.fluent-bit} --config ${
+              exec ${lib.getExe' pkgs.coreutils "env"} --block-signal=CONT ${lib.getExe pkgs.fluent-bit} --config ${
                 (pkgs.formats.yaml { }).generate "fluent-bit-${name}.yaml" (settings name t)
               } "$@"
             '';
