@@ -28,6 +28,13 @@
 # started. A second log target and a second metric target, each down until
 # late, hold up neither the first's shipping nor its own: each gets what it
 # missed once it's up.
+# The programs a person who logged in over SSH starts are recorded with
+# their login uid: after sudo -i, in a bash without its rc files, run with
+# execveat, as root or not, and after root tries to change the login uid,
+# which the kernel refuses. A program systemd-run starts for them isn't, as
+# it has no login uid; systemd-run is. A PATH lookup that misses isn't
+# recorded, another failed run is, and an excluded executable isn't, though
+# what it runs is, and run as root it is.
 # The host's metrics reach the remote write endpoint with its labels and
 # basic auth. fluent-bit's and vmagent's counters reach node-exporter.
 #
@@ -40,6 +47,7 @@
   ...
 }:
 let
+  keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
   drive = id: "-blockdev driver=null-co,node-name=${id},size=1073741824,read-zeroes=on";
   report = pkgs.writeText "vulnix-report.json" (
     builtins.toJSON [
@@ -230,8 +238,16 @@ in
     imports = [
       self.nixosModules.base
       self.nixosModules.monitoring
+      self.nixosModules.users
     ];
     networking.hostName = "logbox";
+    # A person who logs in over SSH. Not 1001, which other subtests write
+    # as a login uid by hand.
+    ethpandaops.users.alice = {
+      uid = 1042;
+      sudo = true;
+      keys = [ keys.snakeOilPublicKey ];
+    };
     environment.etc."test-password".text = "s3cret";
     environment.etc."test-password-spare".text = "sp4re";
     ethpandaops.monitoring.tailscale.enable = false;
@@ -242,6 +258,7 @@ in
     ethpandaops.monitoring = {
       logs = {
         enable = true;
+        userCommands.excludeExecutables = [ "${pkgs.findutils}/bin/xargs" ];
         targets.default = {
           endpoint = "http://127.0.0.1:4318";
           user = "nixhost-test";
@@ -284,6 +301,7 @@ in
       import base64
       import json
       import re
+      import shlex
 
       def value(text, series):
           m = re.search("^" + re.escape(series) + r" (\S+)$", text, re.M)
@@ -483,7 +501,7 @@ in
           assert len(rules) == want, (want, rules)
           # Syscall rules end in key=<key>, file watches in -k <key>.
           keys = {re.split(r"key=|-k ", r)[-1] for r in rules}
-          assert {"modules", "bpf", "root-exec", "sudoers", "identity", "ssh"} <= keys, rules
+          assert {"modules", "bpf", "root-exec", "user-exec", "sudoers", "identity", "ssh"} <= keys, rules
 
       with subtest("journal entries reach the endpoint with basic auth"):
           logbox.succeed("logger -t logtest -p user.err marker-ordinary-entry")
@@ -572,6 +590,106 @@ in
           wait_shipped("marker-after-docker")
           logbox.succeed("journalctl -o cat MESSAGE=marker-docker-output | grep -q marker-docker-output")
           assert not shipped("marker-docker-output"), "container output was shipped"
+
+      with subtest("the programs a person starts carry their login uid, which a root shell can't change"):
+          logbox.succeed(
+              "install -m 600 ${keys.snakeOilPrivateKey} /root/key",
+              "install -m 644 /dev/null /tmp/marker-noexec",
+          )
+
+          # Feeds a script to a command alice runs over SSH. Her login
+          # (pam_loginuid) gives the session her uid as its login uid.
+          def as_alice(command, script):
+              logbox.succeed(
+                  f"printf '%s\\n' {shlex.quote(script)} | ssh -i /root/key -o BatchMode=yes"
+                  + f" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null alice@localhost {command}"
+              )
+
+          # Each audit event in the journal: its SYSCALL, EXECVE and PATH
+          # records, by type.
+          def events():
+              found = {}
+              records = "_AUDIT_TYPE_NAME=SYSCALL _AUDIT_TYPE_NAME=EXECVE _AUDIT_TYPE_NAME=PATH"
+              for line in logbox.succeed(f"journalctl -o json _TRANSPORT=audit {records}").splitlines():
+                  entry = json.loads(line)
+                  found.setdefault(entry["_AUDIT_ID"], {}).setdefault(entry["_AUDIT_TYPE_NAME"], []).append(entry)
+              return list(found.values())
+
+          # The SYSCALL record of each program run whose arguments name marker.
+          def runs(marker):
+              return [e["SYSCALL"][0] for e in events() if any(marker in str(r["MESSAGE"]) for r in e.get("EXECVE", []))]
+
+          def recorded(marker, uid, key, count=1):
+              retry(lambda _: len(runs(marker)) >= count, timeout_seconds=30)
+              found = runs(marker)
+              assert len(found) == count, found
+              for r in found:
+                  assert (r["_AUDIT_LOGINUID"], r["_UID"], r["_AUDIT_FIELD_KEY"]) == ("1042", uid, f'"{key}"'), r
+              return found
+
+          # Runs true with fexecve, which calls execveat. Python puts the
+          # marker together, so that only true's arguments hold it.
+          def fexecve(marker):
+              return (
+                  "${pkgs.python3.interpreter} -c 'import os; os.execve(os.open(\"/run/current-system/sw/bin/true\", os.O_RDONLY),"
+                  + f" [\"true\", \"marker-\" + \"{marker}\"], {{}})'"
+              )
+
+          logbox.succeed("auditctl -s | grep -qx 'loginuid_immutable 1 locked'")
+          # In the root shell sudo -i starts, writing the login uid fails.
+          # Had it worked, the next command would have none, and no record.
+          as_alice("/run/wrappers/bin/sudo -i", "\n".join([
+              "/run/current-system/sw/bin/true marker-after-sudo",
+              "if echo 4294967295 > /proc/self/loginuid || echo 0 > /proc/self/loginuid; then exit 1; fi",
+              "/run/current-system/sw/bin/true marker-after-change",
+              # A program systemd starts has no login uid.
+              "/run/current-system/sw/bin/systemd-run --wait --quiet /run/current-system/sw/bin/true marker-sysrun",
+              fexecve("root-execveat"),
+              "${pkgs.findutils}/bin/xargs -I marker-xargs-root /run/current-system/sw/bin/true < /dev/null",
+          ]))
+          recorded("marker-after-sudo", "0", "root-exec")
+          recorded("marker-after-change", "0", "root-exec")
+          # An excluded executable run as root is still root-exec's.
+          recorded("marker-xargs-root", "0", "root-exec")
+          # Records arrive in order, so those of the runs before xargs's
+          # are in by now. systemd-run's own run is recorded, but not the
+          # one it asked systemd for: a service has no login uid.
+          [sysrun] = recorded("marker-sysrun", "0", "root-exec")
+          assert sysrun["_EXE"].endswith("/bin/systemd-run"), sysrun
+          [root_execveat] = recorded("marker-root-execveat", "0", "root-exec")
+          assert root_execveat["_AUDIT_FIELD_SYSCALL"] == "322", root_execveat
+
+          # A bash that reads no rc file, where a shell hook would never run.
+          as_alice("/run/current-system/sw/bin/bash --norc --noprofile -i", "\n".join([
+              "/run/current-system/sw/bin/true marker-norc",
+              # env looks true up through PATH, as an editor's server does,
+              # and misses in /marker-missing first.
+              "/run/current-system/sw/bin/env PATH=/marker-missing:/run/current-system/sw/bin true marker-lookup",
+              "/tmp/marker-noexec || true",
+              "echo marker-xargs-child | ${pkgs.findutils}/bin/xargs -I marker-xargs-self /run/current-system/sw/bin/true marker-xargs-self",
+              fexecve("execveat"),
+          ]))
+          recorded("marker-norc", "1042", "user-exec")
+          [execveat] = recorded("marker-execveat", "1042", "user-exec")
+          assert execveat["_AUDIT_FIELD_SYSCALL"] == "322", execveat
+          # env's run and true's.
+          recorded("marker-lookup", "1042", "user-exec", count=2)
+          # What an excluded executable runs is recorded, but not the executable.
+          recorded("marker-xargs-child", "1042", "user-exec")
+          assert runs("marker-xargs-self") == [], runs("marker-xargs-self")
+          # The miss isn't recorded; a run the kernel refuses otherwise is.
+          syscalls = [e["SYSCALL"][0] for e in events() if "SYSCALL" in e]
+          misses = [r for r in syscalls if r.get("_AUDIT_FIELD_KEY") == '"user-exec"' and r.get("_AUDIT_FIELD_EXIT") == "-2"]
+          assert misses == [], misses
+          [denied] = [
+              e["SYSCALL"][0] for e in events()
+              if any(r.get("_AUDIT_FIELD_NAME", "").strip('"') == "/tmp/marker-noexec" for r in e.get("PATH", []))
+          ]
+          assert (denied["_AUDIT_LOGINUID"], denied["_AUDIT_FIELD_KEY"], denied["_AUDIT_FIELD_EXIT"]) == ("1042", '"user-exec"', "-13"), denied
+
+          wait_shipped('key="user-exec"')
+          # sshd and alice's systemd user manager each set the login uid once.
+          logbox.fail("journalctl -o cat | grep -F 'Error writing /proc/self/loginuid'")
 
       # These two wait for retries, so they come after the module subtests:
       # drift's first ss, a minute after boot, loads the socket diag modules,

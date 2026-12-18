@@ -2,7 +2,10 @@
 # of what happened on the box outlives the box: every unit's output, sshd and
 # sudo, and audit records for changes to accounts, sudo rules, SSH
 # configuration and kernel modules, for every BPF program loaded and for
-# every command a person runs as root. Container output (Docker's journald
+# each program a person who logged in starts (userCommands), as root or not,
+# with the login uid their session started with, which a root shell in it
+# can't change (loginuidImmutable); a program a daemon starts for them has
+# no login uid and leaves no record. Container output (Docker's journald
 # log driver) stays on the box. The module and BPF rules are
 # monitoring.kernel's (kernel.audit); with that off, this loads them itself.
 #
@@ -40,6 +43,11 @@ let
   parse = builtins.match "(https?)://([^:/@]+)(:([0-9]+))?/?";
 
   ports = lib.mapAttrs (_: t: t.metricsPort) cfg.targets;
+
+  # Executables to leave out that no package puts on the host.
+  handTyped = lib.filter (
+    exe: !builtins.hasContext (toString exe)
+  ) cfg.userCommands.excludeExecutables;
 
   settings =
     name: t:
@@ -198,6 +206,80 @@ in
       '';
     };
 
+    userCommands = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Record each program a person who logged in starts in their
+          session, whatever starts it: an interactive shell, with or
+          without its rc files, a script or an editor's server. An audit
+          rule (key user-exec) records each with its arguments, as the
+          shell expanded them, and the login uid the session started with,
+          which sudo and su keep; a command run as root keeps the key
+          root-exec. Builtins and assignments aren't programs, so they
+          aren't recorded. Nor is a run that finds no file (ENOENT): an
+          editor's server, Python and anything else that uses execvp try
+          each directory of PATH in turn, and on NixOS the program is
+          usually in one of the last.
+
+          A program a daemon starts at a person's request has no login uid
+          and leaves no record: what systemd-run starts (systemd-run --user
+          is recorded), a container's processes under docker run, docker
+          exec, kubectl exec or kubectl debug, a cron or at job, a Nix
+          build's builder. Only the command that asked for it is recorded.
+        '';
+      };
+      excludeExecutables = lib.mkOption {
+        type = lib.types.listOf lib.types.pathInStore;
+        default = [ ];
+        example = lib.literalExpression "[ (lib.getExe config.programs.git.package) ]";
+        description = ''
+          Executables in the Nix store whose runs user-exec doesn't record,
+          for a helper an editor's server or a prompt runs all the time.
+          Only the executable itself: whatever it runs (git's hooks,
+          aliases, pager or ssh) is still recorded, and run as root it is
+          still root-exec's. The exact file, not a link to it, and not a
+          wrapper script, whose process is its interpreter's. Each must
+          come from a package, such as lib.getExe pkgs.git, which puts it
+          on the host: evaluation refuses a path typed in by hand, as
+          auditctl would stop at its rule and leave auditing off, with no
+          rules at all. An editor's own server can't be listed: it's in the
+          user's home directory, where anyone could put another program in
+          its place.
+        '';
+      };
+    };
+    loginuidImmutable = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Make a process's login uid unchangeable once set
+        (auditctl --loginuid-immutable), even by root, so a root shell
+        can't clear or change the login uid its own records carry. It
+        doesn't stop root from having a daemon start a program, which then
+        has no login uid at all (userCommands.enable says which).
+
+        sshd, login and systemd's user managers start without a login uid
+        and set it once, and sudo and su keep it, so they work as before.
+        What stops working is starting systemd-nspawn, an sshd or login
+        from a session, sudo included, rather than through systemd.
+        systemd-nspawn, as root, doesn't start at all, with or without -U:
+        it resets its login uid first, which the kernel now refuses
+        ("Failed to reset audit login UID: Operation not permitted"). An
+        sshd or login runs, but a login through it as anyone but the
+        session's own user fails, as pam_loginuid can't set theirs.
+        Started through systemd (systemd-run, machinectl start), each
+        works as before. Containers that systemd or a daemon starts
+        (Docker, k3s, NixOS containers) have no login uid, so a login
+        inside sets one as before; in a user namespace pam_loginuid
+        ignores the failure.
+
+        The kernel keeps the setting until a reboot, so turning this off
+        takes one.
+      '';
+    };
+
     # Before logs.targets, the one endpoint; set, they make targets.default.
     endpoint = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -228,6 +310,13 @@ in
       {
         assertion = cfg.targets != { };
         message = "ethpandaops.monitoring.logs is on with no targets: list at least one in ethpandaops.monitoring.logs.targets.";
+      }
+      {
+        # A path typed in isn't on the host: the kernel refuses its rule,
+        # auditctl stops there, and audit-rules-nixos leaves auditing off
+        # with no rules at all.
+        assertion = handTyped == [ ];
+        message = "ethpandaops.monitoring.logs.userCommands.excludeExecutables: ${toString handTyped} isn't from a package, so nothing puts it on the host, and auditctl would stop at its rule and leave auditing off. Give the package's path, such as \"\${lib.getExe pkgs.git}\".";
       }
     ]
     ++ lib.concatLists (
@@ -364,20 +453,44 @@ in
       # starts at boot nothing drains the queue, and NixOS's 1024 lost
       # thousands on every boot on a real server.
       backlogLimit = lib.mkDefault 8192;
-      rules = lib.optionals (!(kernel.enable && kernel.audit)) kernel.auditRules ++ [
-        "-w /etc/passwd -p wa -k identity"
-        "-w /etc/group -p wa -k identity"
-        "-w /etc/shadow -p wa -k identity"
-        "-w /etc/sudoers -p wa -k sudoers"
-        "-w /etc/sudoers.d -p wa -k sudoers"
-        "-w /etc/ssh -p wa -k ssh"
-        "-w /root/.ssh -p wa -k ssh"
-        # Commands run as root by a person: after sudo (a login uid of a
-        # user), or in a root login. Services have no login uid.
-        "-a always,exit -F arch=b64 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-exec"
-        "-a always,exit -F arch=b32 -S execve -F euid=0 -F auid>=1000 -F auid!=unset -k root-exec"
-        "-a always,exit -F arch=b64 -S execve -F auid=0 -k root-exec"
-        "-a always,exit -F arch=b32 -S execve -F auid=0 -k root-exec"
+      rules = lib.mkMerge [
+        # A setting, not a rule, which auditctl locks: loading the rules
+        # again sets it again, and only a reboot clears it. First, as
+        # auditctl stops at a rule the kernel refuses, and a rule that
+        # fails to load shouldn't leave login uids changeable too.
+        (lib.mkBefore (lib.optional cfg.loginuidImmutable "--loginuid-immutable"))
+        (
+          lib.optionals (!(kernel.enable && kernel.audit)) kernel.auditRules
+          ++ [
+            "-w /etc/passwd -p wa -k identity"
+            "-w /etc/group -p wa -k identity"
+            "-w /etc/shadow -p wa -k identity"
+            "-w /etc/sudoers -p wa -k sudoers"
+            "-w /etc/sudoers.d -p wa -k sudoers"
+            "-w /etc/ssh -p wa -k ssh"
+            "-w /root/.ssh -p wa -k ssh"
+            # Commands run as root by a person: after sudo (a login uid of a
+            # user), or in a root login. Services have no login uid. execveat
+            # runs a program as execve does (fexecve calls it).
+            "-a always,exit -F arch=b64 -S execve,execveat -F euid=0 -F auid>=1000 -F auid!=unset -k root-exec"
+            "-a always,exit -F arch=b32 -S execve,execveat -F euid=0 -F auid>=1000 -F auid!=unset -k root-exec"
+            "-a always,exit -F arch=b64 -S execve,execveat -F auid=0 -k root-exec"
+            "-a always,exit -F arch=b32 -S execve,execveat -F auid=0 -k root-exec"
+          ]
+          # Every other program a person starts. The kernel takes the first
+          # rule that matches, so these come after root-exec, which keeps a
+          # root command's key and its runs of the executables left out here.
+          ++ lib.optionals cfg.userCommands.enable (
+            lib.concatMap (exe: [
+              "-a never,exit -F arch=b64 -S execve,execveat -F auid>=1000 -F auid!=unset -F exe=${exe}"
+              "-a never,exit -F arch=b32 -S execve,execveat -F auid>=1000 -F auid!=unset -F exe=${exe}"
+            ]) cfg.userCommands.excludeExecutables
+            ++ [
+              "-a always,exit -F arch=b64 -S execve,execveat -F auid>=1000 -F auid!=unset -F exit!=-ENOENT -k user-exec"
+              "-a always,exit -F arch=b32 -S execve,execveat -F auid>=1000 -F auid!=unset -F exit!=-ENOENT -k user-exec"
+            ]
+          )
+        )
       ];
     };
 
