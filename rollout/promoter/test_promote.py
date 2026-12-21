@@ -1621,6 +1621,14 @@ class Task(Stubbed):
         time.sleep(1)
         self.assertGreater(run({"rollout/hold": "\n"}), first)
 
+    def test_a_facts_file_that_cant_be_written_fails_the_run_after_the_state_is_saved(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir)
+        self.commit("hold", {"rollout/hold": "\n"}, push=True)
+        self.fetch()
+        with self.assertRaises(OSError):
+            self.run_task("staging")
+        self.assertIn("heldSince", self.state("staging"))
+
     def test_a_streak_longer_than_the_commits_read_keeps_when_it_was_first_seen(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
         self.commit("fails its check", {"README": "fleet 2\n"}, sign=False, push=True)

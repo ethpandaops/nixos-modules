@@ -1086,9 +1086,11 @@ class Promoter:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
             print(f"{self.env}: nothing to roll")
-            self.report(None)
-            if json.dumps(self.state, sort_keys=True) != self.saved:
-                self.save("unchecked source commits")
+            try:
+                self.report(None)
+            finally:
+                if json.dumps(self.state, sort_keys=True) != self.saved:
+                    self.save("nothing to roll")
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
@@ -1241,9 +1243,12 @@ class Promoter:
                 self.wait(action)
                 break
             break  # done
-        self.report(action)
-        if json.dumps(self.state, sort_keys=True) != self.saved:
-            self.save(f"{action.kind} {action.host or ''}".strip())
+        # The state is saved even when reporting fails, which then fails the run.
+        try:
+            self.report(action)
+        finally:
+            if json.dumps(self.state, sort_keys=True) != self.saved:
+                self.save(f"{action.kind} {action.host or ''}".strip())
         return 1 if self.state.get("halted") else status
 
 
