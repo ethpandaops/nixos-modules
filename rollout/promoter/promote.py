@@ -65,10 +65,11 @@ credential, so:
   - notices tell people to ask with the request workflow, which `requests`
     reads (below), instead of running the promote workflow;
   - for the task's metrics, the run adds to UPDATER_FACTS since when the
-    roll has waited on what no budget or soak ends: a host its blockers keep
-    from moving, or a commit that waits for a person's approval
-    (waiting_since), and the hold file (held_since). The task's
-    environments share the file, so it keeps the earliest of each.
+    roll has waited on what no budget or soak ends: source branch commits
+    whose check hasn't passed, a host its blockers keep from moving, or a
+    commit that waits for a person's approval (waiting_since), and the hold
+    file (held_since). The task's environments share the file, so it keeps
+    the earliest of each.
 
 `requests` replaces GitHub's "Run workflow" button for resume, abandon and
 approve where the promoter runs as an updater task. A person dispatches the
@@ -672,6 +673,7 @@ class Promoter:
         # (its new baseline), so only resume stops; approve and abandon
         # change the state alone.
         self.unreachable = ""
+        self.unchecked_since = 0
         try:
             self.cluster = load_cluster(args.context)
         except Unreachable as err:
@@ -738,10 +740,18 @@ class Promoter:
         abandoned = set(self.state.get("abandoned", []))
         if self.first:
             head = self.repo.ref(self.source)
+            newer = []
             for c in self.repo.git("rev-list", "--first-parent", "-n", "30", head).split():
                 if check_passed(self.repo_name, self.plan["checkWorkflow"], c, self.checks):
-                    return None if c in abandoned else c
-            return None
+                    break
+                newer.append(c)
+            else:
+                c = None
+            # The commits after the newest that passed haven't passed theirs
+            # yet: since the oldest landed, for report.
+            if newer:
+                self.unchecked_since = int(self.repo.git("log", "-1", "--format=%ct", newer[-1]))
+            return None if c is None or c in abandoned else c
         before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
         prev = self.repo.read_state(self.branch, before)
         target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
@@ -988,11 +998,14 @@ class Promoter:
 
     def report(self, action: logic.Action | None) -> None:
         """For the updater task's metrics, what the roll waits on that no
-        budget or soak ends: since when a host's blockers have kept it from
-        moving, or the next commit has waited for a person's approval
-        (waiting_since), and since when the hold file has held the roll
-        (held_since). A roll that moves, soaks, or waits within a budget
-        (which halts it once spent) reports neither."""
+        budget or soak ends: since when the source branch's newest commits
+        have gone without a passed check (the first environment), a host's
+        blockers have kept it from moving, or the next commit has waited for
+        a person's approval (waiting_since), and since when the hold file
+        has held the roll (held_since). A roll that moves, soaks, or waits
+        within a budget (which halts it once spent) reports neither."""
+        if self.unchecked_since:
+            report_since("waiting_since", self.unchecked_since)
         if action and action.kind == "wait" and (action.data.get("blocked") or action.data.get("held")):
             report_since("held_since" if action.data.get("held") else "waiting_since", self.state["wait"]["since"])
         elif not self.first and (action is None or action.kind == "done"):

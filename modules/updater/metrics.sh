@@ -15,8 +15,9 @@
 #   waiting_since      updater_waiting_since_timestamp_seconds: since when
 #                      the task has waited on what it can't resolve itself,
 #                      such as a change ready that its repository's default
-#                      branch lacks (bump-modules), or a roll a blocked host
-#                      or a missing approval stops (the promoter), 0 for
+#                      branch lacks (bump-modules), or a roll that a failed
+#                      check, a blocked host or a missing approval stops
+#                      (the promoter), 0 for
 #                      none; an integer no older than 400 days and no later
 #                      than now
 #   held_since         updater_held_since_timestamp_seconds: since when a

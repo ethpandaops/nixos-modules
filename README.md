@@ -422,7 +422,8 @@ to a recording). As a task it holds no credential, so:
   request workflow, below, rather than the promote workflow;
 - it reports two facts for the task's metrics (`UPDATER_FACTS`), the
   earliest of its environments, and only while they hold: since when a
-  roll has waited on what no budget or soak ends, a host its blockers (a
+  roll has waited on what no budget or soak ends, source branch commits
+  whose check hasn't passed (from the oldest), a host its blockers (a
   PodDisruptionBudget the drain would break, a readiness check, an alarm)
   keep from moving or a commit that waits for a person's approval
   (`updater_waiting_since_timestamp_seconds`), and since when the hold file

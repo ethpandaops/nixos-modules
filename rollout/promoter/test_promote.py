@@ -1527,11 +1527,33 @@ class Task(Stubbed):
         # The hold file is reported on its own, from when it began.
         (self.dir / "facts.json").write_text("")
         self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
-        self.commit("hold", {"rollout/hold": "\n"}, push=True)
+        hold = self.commit("hold", {"rollout/hold": "\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, self.c2, hold])
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertIn("rollout/hold exists on master", self.out)
         self.assertEqual(self.facts(), {"held_since": self.state("staging")["wait"]["since"]})
+
+    def test_source_commits_whose_check_hasnt_passed_are_reported_from_the_oldest(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
+        (self.dir / "facts.json").write_text("")
+        c2 = self.commit("fails its check", {"README": "fleet 2\n"}, push=True)
+        c3 = self.commit("and so does this", {"README": "fleet 3\n"}, push=True)
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.state("staging")["target"], self.c1)
+        self.assertEqual(self.facts(), {"waiting_since": int(self.git("log", "-1", "--format=%ct", c2))})
+        # Once the newest passes, nothing waits.
+        (self.dir / "facts.json").write_text("")
+        self.write("passed.json", [self.c0, self.c1, c3])
+        self.fps[c3] = {h: fp(toplevel="t3") for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.put_state("staging", {**self.state("staging"), "convergedTarget": self.c1})
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.state("staging")["target"], c3)
+        self.assertEqual(self.facts(), {})
 
     def test_a_commit_waiting_for_approval_is_reported_from_the_end_of_its_promote_soak(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
