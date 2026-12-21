@@ -66,12 +66,13 @@ let
         # own, which systemd links to /var/lib/private.
         "storage.path" = "\${STATE_DIRECTORY}/storage";
         "storage.sync" = "normal";
-        # A held chunk waits at most about 5 minutes between tries, not the
-        # 33 of fluent-bit's default (2000 s), so a backlog is through within
-        # minutes of its endpoint coming back. Each held chunk retries on its
-        # own: much lower, and after a long outage a slow endpoint would get
-        # many more retries.
-        "scheduler.cap" = 300;
+        # A held chunk waits at most 15 minutes between tries, not the 33 of
+        # fluent-bit's default (2000 s), so a backlog is through within 15
+        # minutes of its endpoint coming back. Each failed try writes two
+        # lines to the journal, which every target's fluent-bit ships: during
+        # a long outage this writes about twice as many as the default, and
+        # a lower cap more.
+        "scheduler.cap" = 900;
       };
       pipeline = {
         inherit (cfg) inputs;
