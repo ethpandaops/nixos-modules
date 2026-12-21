@@ -63,7 +63,14 @@ credential, so:
   - with the repository's apply off every write answers dry-run: the run
     succeeds having moved nothing, and posts no notice;
   - notices tell people to ask with the request workflow, which `requests`
-    reads (below), instead of running the promote workflow.
+    reads (below), instead of running the promote workflow;
+  - for the task's metrics, the run adds to UPDATER_FACTS since when the
+    roll has waited on what no budget or soak ends: source branch commits
+    whose check hasn't passed (from when it first saw them), a host its
+    blockers keep from moving, or a commit that waits for a person's
+    approval (waiting_since), and the hold file (held_since), 0 for each
+    that doesn't wait. The task's environments share the file, so it keeps
+    the earliest of each.
 
 `requests` replaces GitHub's "Run workflow" button for resume, abandon and
 approve where the promoter runs as an updater task. A person dispatches the
@@ -286,6 +293,28 @@ def nix_build(repo: Repo, attr: str, rev: str) -> str:
 
 def under_updater() -> bool:
     return bool(os.environ.get("UPDATER_TASK"))
+
+
+def report_since(name: str, since: int) -> None:
+    """A fact for the updater task's metrics (nixosModules.updater's
+    metrics.sh), in UPDATER_FACTS: since when the roll has waited on
+    something, 0 for nothing. One task runs every environment of a fleet in
+    turn, each adding to the same file, so the earliest time stays, and 0
+    only where no environment waits. A 0 rather than nothing, so a failed
+    run's carry-over doesn't keep a wait that ended."""
+    path = os.environ.get("UPDATER_FACTS")
+    if not under_updater() or not path:
+        return
+    try:
+        facts = json.loads(Path(path).read_text() or "{}")
+    except (OSError, ValueError):
+        facts = {}
+    if not isinstance(facts, dict):
+        facts = {}
+    old = facts.get(name)
+    if not (isinstance(old, int) and old > 0 and (since == 0 or old <= since)):
+        facts[name] = since
+    Path(path).write_text(json.dumps(facts) + "\n")
 
 
 # Under the updater: gh's read token from the pusher, and when to ask for
@@ -647,6 +676,7 @@ class Promoter:
         # (its new baseline), so only resume stops; approve and abandon
         # change the state alone.
         self.unreachable = ""
+        self.unchecked_since = 0
         try:
             self.cluster = load_cluster(args.context)
         except Unreachable as err:
@@ -713,17 +743,36 @@ class Promoter:
         abandoned = set(self.state.get("abandoned", []))
         if self.first:
             head = self.repo.ref(self.source)
+            newer = []
             for c in self.repo.git("rev-list", "--first-parent", "-n", "30", head).split():
                 if check_passed(self.repo_name, self.plan["checkWorkflow"], c, self.checks):
-                    return None if c in abandoned else c
-            return None
+                    break
+                newer.append(c)
+            else:
+                c = None
+            # The commits after the newest that passed haven't passed theirs
+            # yet: for report, since this promoter first saw the oldest of
+            # them, which a commit's own dates don't tell (a fast-forward
+            # keeps a commit's committer date, however old).
+            if newer:
+                seen = self.state.get("unchecked") or {}
+                # A streak longer than the commits read here keeps its start
+                # while nothing in them passed.
+                kept = seen.get("commit") in newer or (c is None and seen.get("commit") and self.repo.ancestor(seen["commit"], head))
+                if not kept:
+                    seen = {"commit": newer[-1], "since": self.now}
+                self.state["unchecked"] = seen
+                self.unchecked_since = seen["since"]
+            else:
+                self.state.pop("unchecked", None)
+            return None if c is None or c in abandoned else c
         before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
         prev = self.repo.read_state(self.branch, before)
         target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
 
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
-        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests") if k in self.state}
+        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "heldSince") if k in self.state}
         # Each host's "from" is a record for people reading rollout-state; the
         # promoter reads startedAt only to say how long the roll took.
         self.state = {**keep, "target": target, "startedAt": self.now, "baseline": logic.baseline(self.cluster), "hosts": {}, "lane": lane}
@@ -961,6 +1010,30 @@ class Promoter:
             [("Host", halted.get("host") or ""), ("Target", self.commit(target)), ("State", halted.get("state", ""))],
         )
 
+    def report(self, action: logic.Action | None) -> None:
+        """For the updater task's metrics, what the roll waits on that no
+        budget or soak ends: since when the source branch's newest commits
+        have gone without a passed check (the first environment), the host
+        its blockers keep from moving has been blocked, or the next commit
+        has waited for a person's approval (waiting_since), and since when
+        the hold file has held the roll (held_since); 0 for each that
+        doesn't wait. A soak, a bake, a promotion window or a state a budget
+        bounds (which halts once spent) is no such wait."""
+        waiting, held = [self.unchecked_since], 0
+        if action and action.kind == "wait" and action.data.get("held"):
+            # Its own record, not the wait's, which outlives a hold lifted
+            # while nothing moved.
+            held = self.state.setdefault("heldSince", self.now)
+        else:
+            self.state.pop("heldSince", None)
+        if action and action.kind == "wait" and action.data.get("blocked"):
+            waiting.append(self.state["hosts"][action.host]["blockedSince"])
+        elif not self.first and (action is None or action.kind == "done"):
+            before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
+            waiting.append(logic.approval_wait(self.repo.read_state(self.branch, before), self.state, self.plan, self.now, self.env))
+        report_since("waiting_since", min((t for t in waiting if t), default=0))
+        report_since("held_since", held)
+
     def fail(self, reason: str) -> int:
         """The run can't go on: an error in its log, and a failed run, which
         an alarm on the last successful one sees. Nothing moved."""
@@ -1013,6 +1086,11 @@ class Promoter:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
             print(f"{self.env}: nothing to roll")
+            try:
+                self.report(None)
+            finally:
+                if json.dumps(self.state, sort_keys=True) != self.saved:
+                    self.save("nothing to roll")
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
@@ -1158,11 +1236,19 @@ class Promoter:
                     self.state["regressionSince"] = action.data["regressionSince"]
                 else:
                     self.state.pop("regressionSince", None)
+                if action.data.get("blocked"):
+                    # Until the host moves (which clears its record) or a
+                    # new roll starts, whichever blockers it has.
+                    hs.setdefault("blockedSince", self.now)
                 self.wait(action)
                 break
             break  # done
-        if json.dumps(self.state, sort_keys=True) != self.saved:
-            self.save(f"{action.kind} {action.host or ''}".strip())
+        # The state is saved even when reporting fails, which then fails the run.
+        try:
+            self.report(action)
+        finally:
+            if json.dumps(self.state, sort_keys=True) != self.saved:
+                self.save(f"{action.kind} {action.host or ''}".strip())
         return 1 if self.state.get("halted") else status
 
 

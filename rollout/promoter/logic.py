@@ -587,6 +587,33 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
     return eligible
 
 
+def approval_wait(prev_state: dict, state: dict, plan: dict, now: int, env: str = "") -> int:
+    """Since when a later environment's next staged commit has waited for a
+    person's approval: from the end of its promote soak, as promote_target
+    would take it then. 0 when none waits for one. In an approveEvery
+    environment a later approved commit brings the ones before it, so they
+    wait on that commit's soak, not on a person; one that needs its own
+    approval (needsApproval) still does."""
+    staged = prev_state.get("staged", [])
+    done = {state.get("convergedTarget")} | set(state.get("abandoned", []))
+    approved = set(state.get("approved", []))
+    every = env in plan["approveEvery"]
+    start = 0
+    for i, entry in enumerate(staged):
+        if entry["commit"] in done:
+            start = i + 1
+    rest = staged[start:]
+    for i, entry in enumerate(rest):
+        ready = entry["at"] + 60 * promote_minutes(plan, entry["class"], entry.get("urgent", False))
+        if now < ready:
+            return 0
+        if entry["commit"] in approved:
+            continue
+        if entry.get("needsApproval") or (every and not any(e["commit"] in approved for e in rest[i + 1 :])):
+            return ready
+    return 0
+
+
 # One step
 
 
@@ -760,7 +787,7 @@ def plan_step(s: Snapshot) -> Action:
         return first
 
     if s.held:
-        return Action("wait", reason=f"{plan['holdFile']} exists on {plan['sourceBranch']}")
+        return Action("wait", reason=f"{plan['holdFile']} exists on {plan['sourceBranch']}", data={"held": True})
 
     # Soak after the host that settled last, or bake at the end of its group.
     settled = sorted((hs["settledAt"], h) for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("settledAt") and not hs.get("skipped"))
@@ -869,7 +896,7 @@ def move(s: Snapshot, waves: list[dict], host: str, flying=()) -> Action | None:
         # A canary waits for whatever blocks it to clear: deferred, it would
         # give its place, and the canary soak, to a host that isn't one.
         if host in deferred_hosts(s) or (wave_of(waves, host) or {}).get("name") == "canary":
-            return Action("wait", host, "; ".join(blockers))
+            return Action("wait", host, "; ".join(blockers), {"blocked": True})
         return Action("defer", host, "; ".join(blockers))
     if not lane:
         regress = regressions(s.state.get("baseline", {}), s.cluster)

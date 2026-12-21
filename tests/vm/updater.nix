@@ -587,6 +587,7 @@ in
     with subtest("a task's facts become metrics; a malformed one is left out, and a held or failed run keeps the last"):
         waiting_series = 'updater_waiting_since_timestamp_seconds{repository="a",task="facts"}'
         upstream_series = 'updater_upstream_check_ok{repository="a",task="facts"}'
+        held_series = 'updater_held_since_timestamp_seconds{repository="a",task="facts"}'
 
         def report(text):
             """The facts the task's next runs report: JSON text, or None for none."""
@@ -602,10 +603,12 @@ in
 
         now = int(machine.succeed("date +%s"))
         waiting = now - 3 * 86400
-        report(json.dumps({"waiting_since": waiting, "upstream_check_ok": False}))
+        held = now - 86400
+        report(json.dumps({"waiting_since": waiting, "held_since": held, "upstream_check_ok": False}))
         o, out = facts_run("idle")
-        assert o["facts"] == {"waiting_since": waiting, "upstream_check_ok": False}, o
+        assert o["facts"] == {"waiting_since": waiting, "held_since": held, "upstream_check_ok": False}, o
         assert value(out, waiting_series) == waiting, out
+        assert value(out, held_series) == held, out
         assert value(out, upstream_series) == 0, out
 
         # A failed run that reported nothing keeps them, and so does a held
@@ -615,11 +618,13 @@ in
         o, out = facts_run("error")
         assert o["facts"] == {}, o
         assert value(out, waiting_series) == waiting, out
+        assert value(out, held_series) == held, out
         assert value(out, upstream_series) == 0, out
         machine.succeed("rm /run/updater-test/facts-fail")
         as_root_on("fleet-a", {".hold": "holding"}, "hold")
         o, out = facts_run("held")
         assert value(out, waiting_series) == waiting, out
+        assert value(out, held_series) == held, out
         assert value(out, upstream_series) == 0, out
         as_root_on("fleet-a", {".hold": None}, "unhold")
 
@@ -628,6 +633,7 @@ in
         o, out = facts_run("idle")
         assert o["facts"] == {}, o
         assert "updater_waiting_since_timestamp_seconds" not in out and "updater_upstream_check_ok" not in out, out
+        assert "updater_held_since_timestamp_seconds" not in out, out
 
         # Malformed facts are left out, and the run succeeds all the same.
         for text in (
@@ -635,12 +641,14 @@ in
             json.dumps({"waiting_since": now - 500 * 86400}),
             json.dumps({"waiting_since": now + 86400}),
             json.dumps({"waiting_since": waiting + 0.5}),
+            json.dumps({"held_since": now + 86400}),
             "not JSON",
             json.dumps([{"waiting_since": waiting}]),
         ):
             report(text)
             o, out = facts_run("idle")
             assert "updater_waiting_since_timestamp_seconds" not in out and "updater_upstream_check_ok" not in out, (text, out)
+            assert "updater_held_since_timestamp_seconds" not in out, (text, out)
         machine.succeed("journalctl -o cat -u updater-a-facts.service | grep -q \"facts.json isn't one JSON object\"")
 
         # Nothing waiting is 0, and a passing check 1.
