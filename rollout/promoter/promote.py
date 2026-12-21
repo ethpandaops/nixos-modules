@@ -756,7 +756,10 @@ class Promoter:
             # keeps a commit's committer date, however old).
             if newer:
                 seen = self.state.get("unchecked") or {}
-                if seen.get("commit") not in newer:
+                # A streak longer than the commits read here keeps its start
+                # while nothing in them passed.
+                kept = seen.get("commit") in newer or (c is None and seen.get("commit") and self.repo.ancestor(seen["commit"], head))
+                if not kept:
                     seen = {"commit": newer[-1], "since": self.now}
                 self.state["unchecked"] = seen
                 self.unchecked_since = seen["since"]
@@ -769,7 +772,7 @@ class Promoter:
         return None if target in abandoned else target
 
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
-        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked") if k in self.state}
+        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "heldSince") if k in self.state}
         # Each host's "from" is a record for people reading rollout-state; the
         # promoter reads startedAt only to say how long the roll took.
         self.state = {**keep, "target": target, "startedAt": self.now, "baseline": logic.baseline(self.cluster), "hosts": {}, "lane": lane}
@@ -1018,8 +1021,12 @@ class Promoter:
         bounds (which halts once spent) is no such wait."""
         waiting, held = [self.unchecked_since], 0
         if action and action.kind == "wait" and action.data.get("held"):
-            held = self.state["wait"]["since"]
-        elif action and action.kind == "wait" and action.data.get("blocked"):
+            # Its own record, not the wait's, which outlives a hold lifted
+            # while nothing moved.
+            held = self.state.setdefault("heldSince", self.now)
+        else:
+            self.state.pop("heldSince", None)
+        if action and action.kind == "wait" and action.data.get("blocked"):
             waiting.append(self.state["hosts"][action.host]["blockedSince"])
         elif not self.first and (action is None or action.kind == "done"):
             before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
@@ -1079,9 +1086,9 @@ class Promoter:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
             print(f"{self.env}: nothing to roll")
+            self.report(None)
             if json.dumps(self.state, sort_keys=True) != self.saved:
                 self.save("unchecked source commits")
-            self.report(None)
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
@@ -1234,9 +1241,9 @@ class Promoter:
                 self.wait(action)
                 break
             break  # done
+        self.report(action)
         if json.dumps(self.state, sort_keys=True) != self.saved:
             self.save(f"{action.kind} {action.host or ''}".strip())
-        self.report(action)
         return 1 if self.state.get("halted") else status
 
 

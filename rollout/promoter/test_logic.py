@@ -449,6 +449,15 @@ class Targets(unittest.TestCase):
         every = self.staged((TARGET, NOW - 2 * 3600, "switch", {}))
         self.assertEqual(logic.approval_wait(every, {}, plan, NOW, "production"), NOW - 3600)
         self.assertEqual(logic.approval_wait(every, {}, plan, NOW, "staging"), 0)
+        # There, a later approved commit brings the earlier one: nothing waits
+        # on a person, neither while it soaks nor after.
+        later = self.staged((TARGET, NOW - 2 * 86400, "switch", {}), (NEWER, NOW - 60, "reboot", {}))
+        self.assertEqual(logic.approval_wait(later, {"approved": [NEWER]}, plan, NOW, "production"), 0)
+        self.assertEqual(logic.approval_wait(later, {"approved": [NEWER]}, plan, NOW + 7 * 3600, "production"), 0)
+        # Unless the earlier one needs its own approval, as promote_target holds.
+        bigger = self.staged((TARGET, NOW - 2 * 86400, "k3s-minor", {"needsApproval": True}), (NEWER, NOW - 86400, "switch", {}))
+        self.assertIsNone(logic.promote_target(bigger, {"approved": [NEWER]}, plan, NOW, "production"))
+        self.assertEqual(logic.approval_wait(bigger, {"approved": [NEWER]}, plan, NOW, "production"), NOW - 86400)
 
 
 class Step(unittest.TestCase):

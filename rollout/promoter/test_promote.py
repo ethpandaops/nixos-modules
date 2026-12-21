@@ -1598,6 +1598,44 @@ class Task(Stubbed):
         self.assertNotIn("unchecked", self.state("staging"))
         self.assertEqual(self.facts(), {"waiting_since": 0, "held_since": 0})
 
+    def test_a_hold_lifted_and_set_again_is_reported_from_its_second_start(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
+        # Converged on c1, then held, lifted and held again with nothing moving.
+        self.run_task("staging")
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.fetch()
+        self.run_task("staging")
+        self.assertEqual(self.state("staging")["convergedTarget"], self.c1)
+
+        def run(files):
+            self.commit("hold", files, push=True)
+            (self.dir / "facts.json").write_text("")
+            self.fetch()
+            self.assertEqual(self.run_task("staging"), 0, self.out)
+            return self.facts()["held_since"]
+
+        first = run({"rollout/hold": "\n"})
+        self.assertGreater(first, 0)
+        self.git("rm", "-q", "rollout/hold")
+        self.assertEqual(run({}), 0)
+        time.sleep(1)
+        self.assertGreater(run({"rollout/hold": "\n"}), first)
+
+    def test_a_streak_longer_than_the_commits_read_keeps_when_it_was_first_seen(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
+        self.commit("fails its check", {"README": "fleet 2\n"}, sign=False, push=True)
+        self.fetch()
+        self.run_task("staging")
+        seen = self.state("staging")["unchecked"]
+        # 30 more, none passing: the first falls out of the 30 newest read.
+        for n in range(30):
+            self.commit(f"and this {n}", {"README": f"fleet 3.{n}\n"}, sign=False)
+        self.git("push", "-q", "origin", "master")
+        time.sleep(1)
+        self.fetch()
+        self.run_task("staging")
+        self.assertEqual(self.state("staging")["unchecked"], seen)
+
     def test_a_commit_waiting_for_approval_is_reported_from_the_end_of_its_promote_soak(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
         (self.dir / "facts.json").write_text("")
