@@ -38,6 +38,7 @@ let
         repository
         branch
         sourceBranch
+        sourceMode
         deployKeyFile
         knownHostsFile
         ;
@@ -170,6 +171,25 @@ in
         (nixhost_deploy_source_ahead*), which is how a commit that never
         reached the deploy branch shows: a failed check, a failed or
         cancelled deploy job.
+      '';
+    };
+    sourceMode = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "auto"
+          "manual"
+          "promoter"
+        ]
+      );
+      default = null;
+      description = ''
+        How the deploy branch follows sourceBranch: auto, by a workflow once
+        the source branch's check passes, so it trails by minutes; manual,
+        when a person moves it; promoter, host by host with a staged
+        rollout, which can hold it back for hours. With sourceBranch set, the
+        lag check reports it as nixhost_deploy_source_mode{mode}, so an alert
+        on the source branch staying ahead can expect a prompt deploy only
+        where one is automatic.
       '';
     };
     testingBranch = lib.mkOption {

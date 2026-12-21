@@ -13,6 +13,7 @@ fi
 
 branch=$(setting .branch)
 source=$(setting .sourceBranch)
+source_mode=$(setting .sourceMode)
 check_ok=0
 ahead=0
 since_file=$STATE_DIR/upstream-ahead-since
@@ -129,6 +130,11 @@ fi
     echo "# HELP nixhost_deploy_upstream_ahead_since_timestamp_seconds Since when the remote branch has been ahead."
     echo "# TYPE nixhost_deploy_upstream_ahead_since_timestamp_seconds gauge"
     echo "nixhost_deploy_upstream_ahead_since_timestamp_seconds $(cat "$since_file")"
+  fi
+  if [ -n "$source" ] && [ -n "$source_mode" ]; then
+    echo "# HELP nixhost_deploy_source_mode How the deploy branch follows the source branch ($source): auto, manual or promoter."
+    echo "# TYPE nixhost_deploy_source_mode gauge"
+    echo "nixhost_deploy_source_mode{mode=\"$source_mode\"} 1"
   fi
   if [ -n "$source_ahead" ]; then
     echo "# HELP nixhost_deploy_source_ahead Whether the source branch ($source) differs from the deploy branch."

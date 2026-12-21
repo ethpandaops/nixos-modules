@@ -237,7 +237,10 @@ in
   # The kernel metrics' audit rules: what a host can't combine with them is
   # refused, log shipping alone loads them too, a lock without them warns,
   # a locked rule set evaluates, isn't reloaded on a switch, and needs a
-  # reboot when it changes, and a k3s host knows k3s's BPF loaders.
+  # reboot when it changes, log shipping alone brings the rule for a
+  # person's commands and the login uid lock, set before any rule, each of
+  # which turns off, an executable to leave out must come from a package,
+  # and a k3s host knows k3s's BPF loaders.
   # Evaluated, not built.
   kernel-audit =
     let
@@ -273,6 +276,13 @@ in
             "-w /etc/example -p wa -k example"
           ];
         };
+        # A store path typed in, which no package puts on the host.
+        "ethpandaops.monitoring.logs.userCommands.excludeExecutables:" = host {
+          imports = [ logs ];
+          ethpandaops.monitoring.logs.userCommands.excludeExecutables = [
+            "/nix/store/00000000000000000000000000000000-git-2.56.1/bin/git"
+          ];
+        };
       };
       plain = host { ethpandaops.kernelModules.lock = true; };
       logsOnly = host {
@@ -306,6 +316,30 @@ in
               security.audit.rules = [ "-w /etc/example -p wa -k example" ];
             }).ethpandaops.fingerprint.rebootInputs;
         "each rule once with log shipping" = lib.allUnique (host logs).security.audit.rules;
+        "log shipping alone records a person's commands and locks login uids, first, and each turns off" =
+          let
+            userExec = c: lib.any (lib.hasSuffix "-k user-exec") c.security.audit.rules;
+            immutable = c: lib.elem "--loginuid-immutable" c.security.audit.rules;
+            off = host {
+              imports = [ logs ];
+              ethpandaops.monitoring.logs = {
+                userCommands.enable = false;
+                loginuidImmutable = false;
+              };
+            };
+          in
+          userExec (host logs)
+          # Before any rule, which could fail to load and stop auditctl.
+          && lib.head (host logs).security.audit.rules == "--loginuid-immutable"
+          && !userExec plain
+          && !immutable plain
+          && !userExec off
+          && !immutable off;
+        "an executable a package puts on the host can be left out" =
+          !refused "ethpandaops.monitoring.logs.userCommands.excludeExecutables:" (host {
+            imports = [ logs ];
+            ethpandaops.monitoring.logs.userCommands.excludeExecutables = [ (lib.getExe pkgs.git) ];
+          });
         # runc loads a BPF program for every container it starts.
         "a k3s host knows runc, containerd and k3s as BPF loaders, a host without k3s doesn't" =
           let
@@ -2086,6 +2120,10 @@ in
             external.nixosConfigurations.staging-node-001.config.sops.secrets.otlp-password.restartUnits == [
               "fluent-bit.service"
             ]
+          # Each host reports how its deploy branch follows master: its
+          # environment's deploy.
+          && example.nixosConfigurations.staging-node-001.config.ethpandaops.deploy.sourceMode == "auto"
+          && example.nixosConfigurations.production-node-001.config.ethpandaops.deploy.sourceMode == "manual"
           && example.ci.autoTargets == [ ]
           && calledHash ".github/workflows/check.yaml" != calledHash ".github/workflows/cve-scan.yaml"
           && files ? ".github/workflows/deploy.yaml"
