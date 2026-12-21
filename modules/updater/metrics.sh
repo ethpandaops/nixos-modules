@@ -17,9 +17,8 @@
 #                      such as a change ready that its repository's default
 #                      branch lacks (bump-modules), or a roll that a failed
 #                      check, a blocked host or a missing approval stops
-#                      (the promoter), 0 for
-#                      none; an integer no older than 400 days and no later
-#                      than now
+#                      (the promoter), 0 for none; an integer no older than
+#                      400 days and no later than now
 #   held_since         updater_held_since_timestamp_seconds: since when a
 #                      hold of the task's own, such as the promoter's hold
 #                      file, has held it; the same shape
