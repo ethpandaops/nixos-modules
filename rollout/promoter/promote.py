@@ -63,7 +63,12 @@ credential, so:
   - with the repository's apply off every write answers dry-run: the run
     succeeds having moved nothing, and posts no notice;
   - notices tell people to ask with the request workflow, which `requests`
-    reads (below), instead of running the promote workflow.
+    reads (below), instead of running the promote workflow;
+  - for the task's metrics, the run adds to UPDATER_FACTS since when the
+    roll has waited on what no budget or soak ends: a host its blockers keep
+    from moving, or a commit that waits for a person's approval
+    (waiting_since), and the hold file (held_since). The task's
+    environments share the file, so it keeps the earliest of each.
 
 `requests` replaces GitHub's "Run workflow" button for resume, abandon and
 approve where the promoter runs as an updater task. A person dispatches the
@@ -286,6 +291,26 @@ def nix_build(repo: Repo, attr: str, rev: str) -> str:
 
 def under_updater() -> bool:
     return bool(os.environ.get("UPDATER_TASK"))
+
+
+def report_since(name: str, since: int) -> None:
+    """A fact for the updater task's metrics (nixosModules.updater's
+    metrics.sh), in UPDATER_FACTS: since when the roll has waited on
+    something. One task runs every environment of a fleet in turn, each
+    adding to the same file, so the earliest time stays."""
+    path = os.environ.get("UPDATER_FACTS")
+    if not under_updater() or not path:
+        return
+    try:
+        facts = json.loads(Path(path).read_text() or "{}")
+    except (OSError, ValueError):
+        facts = {}
+    if not isinstance(facts, dict):
+        facts = {}
+    old = facts.get(name)
+    if not (isinstance(old, int) and 0 < old <= since):
+        facts[name] = since
+    Path(path).write_text(json.dumps(facts) + "\n")
 
 
 # Under the updater: gh's read token from the pusher, and when to ask for
@@ -961,6 +986,21 @@ class Promoter:
             [("Host", halted.get("host") or ""), ("Target", self.commit(target)), ("State", halted.get("state", ""))],
         )
 
+    def report(self, action: logic.Action | None) -> None:
+        """For the updater task's metrics, what the roll waits on that no
+        budget or soak ends: since when a host's blockers have kept it from
+        moving, or the next commit has waited for a person's approval
+        (waiting_since), and since when the hold file has held the roll
+        (held_since). A roll that moves, soaks, or waits within a budget
+        (which halts it once spent) reports neither."""
+        if action and action.kind == "wait" and (action.data.get("blocked") or action.data.get("held")):
+            report_since("held_since" if action.data.get("held") else "waiting_since", self.state["wait"]["since"])
+        elif not self.first and (action is None or action.kind == "done"):
+            before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
+            since = logic.approval_wait(self.repo.read_state(self.branch, before), self.state, self.plan, self.now, self.env)
+            if since:
+                report_since("waiting_since", since)
+
     def fail(self, reason: str) -> int:
         """The run can't go on: an error in its log, and a failed run, which
         an alarm on the last successful one sees. Nothing moved."""
@@ -1013,6 +1053,7 @@ class Promoter:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
             print(f"{self.env}: nothing to roll")
+            self.report(None)
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
@@ -1163,6 +1204,7 @@ class Promoter:
             break  # done
         if json.dumps(self.state, sort_keys=True) != self.saved:
             self.save(f"{action.kind} {action.host or ''}".strip())
+        self.report(action)
         return 1 if self.state.get("halted") else status
 
 

@@ -1487,6 +1487,69 @@ class Task(Stubbed):
         # The checkout's branches moved as git push moves them.
         self.assertEqual((self.tracking("rollout-state"), self.tracking("deploy/s1")), (written, self.c1))
 
+    def facts(self):
+        text = (self.dir / "facts.json").read_text()
+        return json.loads(text) if text else {}
+
+    def test_a_blocked_host_and_the_hold_file_are_reported_since_they_began(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
+        (self.dir / "facts.json").write_text("")
+        # A roll that moves reports nothing.
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.facts(), {})
+
+        # A host its readiness keeps from moving: deferred, then waited for,
+        # from when that wait began, run after run.
+        self.c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, self.c2])
+        self.fps[self.c2] = {h: fp(toplevel="t2") for h in STAGING + PROD}
+        self.write("fingerprints.json", self.fps)
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0}, s1=dict(readiness="pending"))
+        self.put_state("staging", {"target": self.c1, "convergedTarget": self.c1, "startedAt": int(time.time()), "baseline": {}, "hosts": {}})
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        since = self.state("staging")["wait"]["since"]
+        self.assertIn("not ready", self.state("staging")["wait"]["key"])
+        self.assertEqual(self.facts(), {"waiting_since": since})
+        (self.dir / "facts.json").write_text("")
+        self.fetch()
+        time.sleep(1)
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.facts(), {"waiting_since": since})
+
+        # The task's environments share the file: the earliest stays.
+        for other, want in ((since - 60, since - 60), (since + 60, since)):
+            (self.dir / "facts.json").write_text(json.dumps({"waiting_since": other}))
+            self.fetch()
+            self.run_task("staging")
+            self.assertEqual(self.facts(), {"waiting_since": want})
+
+        # The hold file is reported on its own, from when it began.
+        (self.dir / "facts.json").write_text("")
+        self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0})
+        self.commit("hold", {"rollout/hold": "\n"}, push=True)
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertIn("rollout/hold exists on master", self.out)
+        self.assertEqual(self.facts(), {"held_since": self.state("staging")["wait"]["since"]})
+
+    def test_a_commit_waiting_for_approval_is_reported_from_the_end_of_its_promote_soak(self):
+        os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
+        (self.dir / "facts.json").write_text("")
+        at = int(time.time()) - 86400
+        staged = {"staged": [{"commit": self.c1, "at": at, "class": "switch", "needsApproval": True}], "convergedTarget": self.c1}
+        self.put_state("staging", staged)
+        self.fetch()
+        self.assertEqual(self.run_task("production"), 0, self.out)
+        self.assertEqual(self.facts(), {"waiting_since": at + 60 * self.plan["promote"]["switch"]})
+        # Approved, it rolls, and nothing waits.
+        (self.dir / "facts.json").write_text("")
+        self.put_state("production", {"approved": [self.c1]})
+        self.fetch()
+        self.assertEqual(self.run_task("production"), 0, self.out)
+        self.assertEqual(self.state("production")["target"], self.c1)
+        self.assertEqual(self.facts(), {})
+
     def test_the_next_environment_writes_on_what_the_one_before_wrote(self):
         self.run_task("staging")
         written = self.remote_ref("rollout-state")

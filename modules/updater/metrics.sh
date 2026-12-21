@@ -5,7 +5,7 @@
 # that stopped running without a list of what to expect. The outcome is the decider's own report, read as
 # untrusted: an outcome that isn't one of the known ones, or a "success" from
 # a run systemd saw fail, is an error, and only booleans become values, and
-# one bounded timestamp among the facts. The labels come from the
+# bounded timestamps among the facts. The labels come from the
 # configuration, never from the file.
 #
 # The facts a task's command reported (UPDATER_FACTS, the outcome's .facts),
@@ -13,9 +13,15 @@
 # and an earlier one did (carried over from the last file, so a hold or a
 # failure doesn't hide them):
 #   waiting_since      updater_waiting_since_timestamp_seconds: since when
-#                      the task has had a change ready that its repository's
-#                      default branch lacks, 0 for none; an integer no older
-#                      than 400 days and no later than now
+#                      the task has waited on what it can't resolve itself,
+#                      such as a change ready that its repository's default
+#                      branch lacks (bump-modules), or a roll a blocked host
+#                      or a missing approval stops (the promoter), 0 for
+#                      none; an integer no older than 400 days and no later
+#                      than now
+#   held_since         updater_held_since_timestamp_seconds: since when a
+#                      hold of the task's own, such as the promoter's hold
+#                      file, has held it; the same shape
 #   upstream_check_ok  updater_upstream_check_ok: whether the newest
 #                      completed check on the default branch of the upstream
 #                      the task follows passed; a boolean
@@ -49,9 +55,14 @@ else
   last_success=${last_success:-0}
 fi
 
-waiting=$(jq -r --argjson now "$now" '.facts.waiting_since
-  | if type == "number" and . == floor and (. == 0 or (. >= $now - 400 * 86400 and . <= $now)) then . else empty end' \
-  "$file" 2>/dev/null) || waiting=""
+# since <fact>: the fact as a timestamp, when it is one.
+since() {
+  jq -r --arg fact "$1" --argjson now "$now" '.facts[$fact]
+    | if type == "number" and . == floor and (. == 0 or (. >= $now - 400 * 86400 and . <= $now)) then . else empty end' \
+    "$file" 2>/dev/null || true
+}
+waiting=$(since waiting_since)
+held_since=$(since held_since)
 upstream_ok=$(jq -r '.facts.upstream_check_ok | if type == "boolean" then (if . then 1 else 0 end) else empty end' \
   "$file" 2>/dev/null) || upstream_ok=""
 # last <metric> <value regex>: the metric's value in the last file, if it has one.
@@ -61,6 +72,7 @@ last() {
 }
 if [ "$outcome" = held ] || [ "$success" = 0 ]; then
   [ -n "$waiting" ] || waiting=$(last updater_waiting_since_timestamp_seconds '^[0-9]+$')
+  [ -n "$held_since" ] || held_since=$(last updater_held_since_timestamp_seconds '^[0-9]+$')
   [ -n "$upstream_ok" ] || upstream_ok=$(last updater_upstream_check_ok '^[01]$')
 fi
 
@@ -102,9 +114,14 @@ fi
     echo "updater_interval_seconds{$labels} $interval"
   fi
   if [ -n "$waiting" ]; then
-    echo "# HELP updater_waiting_since_timestamp_seconds Since when the task has had a change ready that its repository's default branch lacks, as the task reported it; 0 if none."
+    echo "# HELP updater_waiting_since_timestamp_seconds Since when the task has waited on what it can't resolve itself, as the task reported it; 0 if nothing."
     echo "# TYPE updater_waiting_since_timestamp_seconds gauge"
     echo "updater_waiting_since_timestamp_seconds{$labels} $waiting"
+  fi
+  if [ -n "$held_since" ]; then
+    echo "# HELP updater_held_since_timestamp_seconds Since when a hold of the task's own has held it, as the task reported it; 0 if none."
+    echo "# TYPE updater_held_since_timestamp_seconds gauge"
+    echo "updater_held_since_timestamp_seconds{$labels} $held_since"
   fi
   if [ -n "$upstream_ok" ]; then
     echo "# HELP updater_upstream_check_ok Whether the newest completed check on the default branch of the upstream the task follows passed, as the task reported it."

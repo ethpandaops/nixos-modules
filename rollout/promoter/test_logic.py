@@ -430,6 +430,26 @@ class Targets(unittest.TestCase):
         bigger = self.staged((TARGET, NOW - 2 * 86400, "k3s-minor", {"needsApproval": True}), (NEWER, NOW - 86400, "switch", {}))
         self.assertIsNone(logic.promote_target(bigger, {"approved": [NEWER]}, plan, NOW, "production"))
 
+    def test_since_when_the_next_commit_has_waited_for_approval(self):
+        # From the end of its promote soak, a reboot's 6 hours.
+        first = self.staged((TARGET, NOW - 7 * 3600, "reboot", {"needsApproval": True}), (NEWER, NOW - 3600, "switch", {}))
+        self.assertEqual(logic.approval_wait(first, {}, PLAN, NOW), NOW - 3600)
+        self.assertEqual(logic.approval_wait(first, {}, PLAN, NOW - 3600 - 1), 0)
+        # Approved, abandoned, or converged past, nothing waits.
+        self.assertEqual(logic.approval_wait(first, {"approved": [TARGET]}, PLAN, NOW), 0)
+        self.assertEqual(logic.approval_wait(first, {"abandoned": [TARGET]}, PLAN, NOW), 0)
+        self.assertEqual(logic.approval_wait(first, {"convergedTarget": NEWER}, PLAN, NOW), 0)
+        # A commit no person has to approve waits for nobody.
+        self.assertEqual(logic.approval_wait(self.staged((TARGET, NOW - 7 * 3600, "reboot", {})), {}, PLAN, NOW), 0)
+        # An earlier commit still soaking keeps the later one from counting.
+        soaking = self.staged((OLD, NOW - 3600, "reboot", {}), (TARGET, NOW - 1800, "switch", {"needsApproval": True}))
+        self.assertEqual(logic.approval_wait(soaking, {}, PLAN, NOW), 0)
+        # An environment that approves every commit waits on each.
+        plan = {**PLAN, "approveEvery": ["production"]}
+        every = self.staged((TARGET, NOW - 2 * 3600, "switch", {}))
+        self.assertEqual(logic.approval_wait(every, {}, plan, NOW, "production"), NOW - 3600)
+        self.assertEqual(logic.approval_wait(every, {}, plan, NOW, "staging"), 0)
+
 
 class Step(unittest.TestCase):
     def test_classifies_then_checks_provenance_then_advances_the_canary(self):
@@ -580,6 +600,8 @@ class Step(unittest.TestCase):
         a = logic.plan_step(snapshot(hosts=hosts, refs=refs, nodes=nodes))
         self.assertEqual((a.kind, a.host), ("wait", "p-large-2"))
         self.assertIn("soaking", a.reason)
+        # A soak ends by itself: nothing blocks the roll.
+        self.assertEqual(a.data, {})
 
     def test_a_host_after_the_canary_that_a_pdb_or_its_readiness_blocks_is_deferred(self):
         refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
@@ -604,6 +626,7 @@ class Step(unittest.TestCase):
             a = logic.plan_step(snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"}, **over))
             self.assertEqual((a.kind, a.host), ("wait", "p-small-1"), why)
             self.assertIn(why, a.reason)
+            self.assertEqual(a.data, {"blocked": True}, why)
 
     def test_a_switch_ignores_pdbs(self):
         pods = [pod("geth-0", "small-1", labels={"app": "geth"})]
@@ -623,7 +646,8 @@ class Step(unittest.TestCase):
         self.assertEqual(logic.plan_step(s).kind, "halt")
 
     def test_the_hold_waits(self):
-        self.assertEqual(logic.plan_step(snapshot(held=True)).kind, "wait")
+        a = logic.plan_step(snapshot(held=True))
+        self.assertEqual((a.kind, a.data), ("wait", {"held": True}))
 
     def test_a_testing_branch_halts(self):
         self.assertEqual(logic.plan_step(snapshot(testing=["testing-p-small-1"])).kind, "halt")
