@@ -421,14 +421,14 @@ to a recording). As a task it holds no credential, so:
 - its notices say to ask for `resume`, `abandon` and `approve` with the
   request workflow, below, rather than the promote workflow;
 - it reports two facts for the task's metrics (`UPDATER_FACTS`), the
-  earliest of its environments, and only while they hold: since when a
-  roll has waited on what no budget or soak ends, source branch commits
-  whose check hasn't passed (from the oldest), a host its blockers (a
+  earliest of its environments, 0 for none: since when a roll has waited on
+  what no budget or soak ends, source branch commits whose check hasn't
+  passed (from when it first saw them), a host its blockers (a
   PodDisruptionBudget the drain would break, a readiness check, an alarm)
-  keep from moving or a commit that waits for a person's approval
-  (`updater_waiting_since_timestamp_seconds`), and since when the hold file
-  has held it (`updater_held_since_timestamp_seconds`). A halt fails the run
-  instead, which the task's last success shows.
+  keep from moving, however they change, or a commit that waits for a
+  person's approval (`updater_waiting_since_timestamp_seconds`), and since
+  when the hold file has held it (`updater_held_since_timestamp_seconds`).
+  A halt fails the run instead, which the task's last success shows.
 
 The webhook and kubeconfig are the task's credentials:
 

@@ -1494,35 +1494,64 @@ class Task(Stubbed):
     def test_a_blocked_host_and_the_hold_file_are_reported_since_they_began(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
         (self.dir / "facts.json").write_text("")
-        # A roll that moves reports nothing.
+        # A roll that moves waits on nothing.
         self.assertEqual(self.run_task("staging"), 0, self.out)
-        self.assertEqual(self.facts(), {})
+        self.assertEqual(self.facts(), {"waiting_since": 0, "held_since": 0})
 
-        # A host its readiness keeps from moving: deferred, then waited for,
-        # from when that wait began, run after run.
+        # A reboot its readiness keeps from moving: deferred, then waited
+        # for, from when that wait began, run after run.
         self.c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
         self.write("passed.json", [self.c0, self.c1, self.c2])
-        self.fps[self.c2] = {h: fp(toplevel="t2") for h in STAGING + PROD}
+        self.fps[self.c2] = {h: fp(toplevel="t2", kernel="k2") for h in STAGING + PROD}
         self.write("fingerprints.json", self.fps)
         self.set_cluster({"s1": self.c1, "p1": self.c0, "p2": self.c0}, s1=dict(readiness="pending"))
         self.put_state("staging", {"target": self.c1, "convergedTarget": self.c1, "startedAt": int(time.time()), "baseline": {}, "hosts": {}})
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
-        since = self.state("staging")["wait"]["since"]
+        since = self.state("staging")["hosts"]["s1"]["blockedSince"]
         self.assertIn("not ready", self.state("staging")["wait"]["key"])
-        self.assertEqual(self.facts(), {"waiting_since": since})
+        self.assertEqual(self.facts(), {"waiting_since": since, "held_since": 0})
+
+        # Another blocker, a PodDisruptionBudget its drain would break, keeps
+        # the time: the wait's notice key changes, the host's wait doesn't.
+        time.sleep(1)
+        cluster = json.loads((self.fake / "cluster.json").read_text())
+        cluster["nodes"] = [node("n-s1", self.c1), node("n-p1", self.c0), node("n-p2", self.c0)]
+        labels = {"app": "x"}
+        owner = [{"kind": "StatefulSet", "name": "x"}]
+        cluster["pods"] = [
+            {
+                "metadata": {"name": "x-0", "namespace": "a", "labels": labels, "ownerReferences": owner},
+                "spec": {"nodeName": "n-s1"},
+                "status": {"phase": "Running"},
+            }
+        ]
+        cluster["poddisruptionbudgets"] = [
+            {
+                "metadata": {"name": "x", "namespace": "a", "generation": 1},
+                "spec": {"selector": {"matchLabels": labels}},
+                "status": {"observedGeneration": 1, "disruptionsAllowed": 0},
+            }
+        ]
+        self.write("cluster.json", cluster)
         (self.dir / "facts.json").write_text("")
         self.fetch()
-        time.sleep(1)
         self.assertEqual(self.run_task("staging"), 0, self.out)
-        self.assertEqual(self.facts(), {"waiting_since": since})
+        self.assertIn("a/x allows 0, node has 1", self.state("staging")["wait"]["key"])
+        self.assertGreater(self.state("staging")["wait"]["since"], since)
+        self.assertEqual(self.facts(), {"waiting_since": since, "held_since": 0})
 
-        # The task's environments share the file: the earliest stays.
-        for other, want in ((since - 60, since - 60), (since + 60, since)):
+        # The task's environments share the file: the earliest stays, and a
+        # 0 never replaces a time.
+        for other, want in ((since - 60, since - 60), (since + 60, since), (0, since)):
             (self.dir / "facts.json").write_text(json.dumps({"waiting_since": other}))
             self.fetch()
             self.run_task("staging")
-            self.assertEqual(self.facts(), {"waiting_since": want})
+            self.assertEqual(self.facts()["waiting_since"], want)
+        (self.dir / "facts.json").write_text(json.dumps({"waiting_since": since - 60, "held_since": since - 60}))
+        self.fetch()
+        self.run_task("production")
+        self.assertEqual(self.facts(), {"waiting_since": since - 60, "held_since": since - 60})
 
         # The hold file is reported on its own, from when it began.
         (self.dir / "facts.json").write_text("")
@@ -1532,18 +1561,31 @@ class Task(Stubbed):
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertIn("rollout/hold exists on master", self.out)
-        self.assertEqual(self.facts(), {"held_since": self.state("staging")["wait"]["since"]})
+        self.assertEqual(self.facts(), {"waiting_since": 0, "held_since": self.state("staging")["wait"]["since"]})
 
-    def test_source_commits_whose_check_hasnt_passed_are_reported_from_the_oldest(self):
+    def test_source_commits_whose_check_hasnt_passed_are_reported_from_when_they_were_first_seen(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
         (self.dir / "facts.json").write_text("")
+        # Committed a day ago and pushed now, as a fast-forward keeps it.
+        os.environ["GIT_COMMITTER_DATE"] = f"{int(time.time()) - 86400} +0000"
         c2 = self.commit("fails its check", {"README": "fleet 2\n"}, push=True)
+        del os.environ["GIT_COMMITTER_DATE"]
         c3 = self.commit("and so does this", {"README": "fleet 3\n"}, push=True)
+        before = int(time.time())
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertEqual(self.state("staging")["target"], self.c1)
-        self.assertEqual(self.facts(), {"waiting_since": int(self.git("log", "-1", "--format=%ct", c2))})
-        # Once the newest passes, nothing waits.
+        seen = self.state("staging")["unchecked"]
+        self.assertEqual(seen["commit"], c2)
+        self.assertGreaterEqual(seen["since"], before)
+        self.assertEqual(self.facts(), {"waiting_since": seen["since"], "held_since": 0})
+        # Still waiting a run later: still from when it was first seen.
+        time.sleep(1)
+        (self.dir / "facts.json").write_text("")
+        self.fetch()
+        self.assertEqual(self.run_task("staging"), 0, self.out)
+        self.assertEqual(self.facts(), {"waiting_since": seen["since"], "held_since": 0})
+        # Once the newest passes, the roll takes it, and nothing waits.
         (self.dir / "facts.json").write_text("")
         self.write("passed.json", [self.c0, self.c1, c3])
         self.fps[c3] = {h: fp(toplevel="t3") for h in STAGING + PROD}
@@ -1553,7 +1595,8 @@ class Task(Stubbed):
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertEqual(self.state("staging")["target"], c3)
-        self.assertEqual(self.facts(), {})
+        self.assertNotIn("unchecked", self.state("staging"))
+        self.assertEqual(self.facts(), {"waiting_since": 0, "held_since": 0})
 
     def test_a_commit_waiting_for_approval_is_reported_from_the_end_of_its_promote_soak(self):
         os.environ["UPDATER_FACTS"] = str(self.dir / "facts.json")
@@ -1563,14 +1606,14 @@ class Task(Stubbed):
         self.put_state("staging", staged)
         self.fetch()
         self.assertEqual(self.run_task("production"), 0, self.out)
-        self.assertEqual(self.facts(), {"waiting_since": at + 60 * self.plan["promote"]["switch"]})
+        self.assertEqual(self.facts(), {"waiting_since": at + 60 * self.plan["promote"]["switch"], "held_since": 0})
         # Approved, it rolls, and nothing waits.
         (self.dir / "facts.json").write_text("")
         self.put_state("production", {"approved": [self.c1]})
         self.fetch()
         self.assertEqual(self.run_task("production"), 0, self.out)
         self.assertEqual(self.state("production")["target"], self.c1)
-        self.assertEqual(self.facts(), {})
+        self.assertEqual(self.facts(), {"waiting_since": 0, "held_since": 0})
 
     def test_the_next_environment_writes_on_what_the_one_before_wrote(self):
         self.run_task("staging")
