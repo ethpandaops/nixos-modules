@@ -30,6 +30,7 @@
         # A local repo stands in for GitHub; comin itself isn't run here.
         repository = "/var/lib/remote.git";
         sourceBranch = "master";
+        sourceMode = "auto";
         deployKeyFile = null;
         healthCheck = {
           timeout = 15;
@@ -428,6 +429,7 @@
           machine.succeed("grep -qx 'nixhost_deploy_upstream_ahead 1' /var/lib/node-exporter/nixhost_deploy.prom")
           machine.succeed("grep -qx 'nixhost_deploy_source_ahead 1' /var/lib/node-exporter/nixhost_deploy.prom")
           machine.succeed("grep -q '^nixhost_deploy_source_ahead_since_timestamp_seconds ' /var/lib/node-exporter/nixhost_deploy.prom")
+          machine.succeed("""grep -qx 'nixhost_deploy_source_mode{mode="auto"} 1' /var/lib/node-exporter/nixhost_deploy.prom""")
           machine.succeed("git -C /tmp/work push -q /var/lib/remote.git master:deploy", "systemctl start nixhost-deploy-lag.service")
           machine.succeed("grep -qx 'nixhost_deploy_source_ahead 0' /var/lib/node-exporter/nixhost_deploy.prom")
           machine.fail("grep -q '^nixhost_deploy_source_ahead_since' /var/lib/node-exporter/nixhost_deploy.prom")

@@ -110,6 +110,7 @@ in
         # The source branch keeping commits the deploy branch lacks is how a
         # stalled deploy shows (nixhost_deploy_source_ahead).
         sourceBranch = lib.mkDefault "master";
+        sourceMode = lib.mkDefault cfg.environment.deploy;
         # The promoter halts on a testing-* branch: only deploy/* moves a
         # node it rolls.
         testingBranch = lib.mkIf (cfg.environment.deploy == "promoter") (lib.mkDefault "");
