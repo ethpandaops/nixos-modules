@@ -2120,6 +2120,10 @@ in
             external.nixosConfigurations.staging-node-001.config.sops.secrets.otlp-password.restartUnits == [
               "fluent-bit.service"
             ]
+          # Each host reports how its deploy branch follows master: its
+          # environment's deploy.
+          && example.nixosConfigurations.staging-node-001.config.ethpandaops.deploy.sourceMode == "auto"
+          && example.nixosConfigurations.production-node-001.config.ethpandaops.deploy.sourceMode == "manual"
           && example.ci.autoTargets == [ ]
           && calledHash ".github/workflows/check.yaml" != calledHash ".github/workflows/cve-scan.yaml"
           && files ? ".github/workflows/deploy.yaml"
