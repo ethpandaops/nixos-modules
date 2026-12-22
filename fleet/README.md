@@ -122,7 +122,12 @@ checkout.
    attempt goes on the `records` branch (`fleet record show <config>`).
    Then set `"installed": true` in its `host.json` in a pull request: from
    then on the deploy workflow (or `fleet deploy`) moves its branch and the
-   daily jobs build it.
+   daily jobs build it. A fleet whose hosts already run another system and
+   move to their configuration in place, by the fleet's own means, sets
+   `migratesInPlace = true` in `fleet.nix`: its hosts that aren't installed
+   are live machines, and the gate refuses every host, `--facter` and
+   `--reinstall` included, since even `--facter`'s kexec stops whatever
+   the machine runs.
 8. **Check it all.** `fleet doctor --live`, from master's tip (it fails
    in a checkout behind it, whose own pin would run older checks): the
    repository, the secrets (decrypted with your key, never printed; none a

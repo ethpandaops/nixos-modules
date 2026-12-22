@@ -637,7 +637,8 @@ expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
 cd "$repo" || exit 1
 cat >"$WORK/doctor-fleet.json" <<'JSON'
 {"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
- "environments": [{"name": "production", "enable": true}], "ci": {"writer": "workflows"}}
+ "environments": [{"name": "production", "enable": true}], "ci": {"writer": "workflows"},
+ "migratesInPlace": false}
 JSON
 cat >"$WORK/doctor-inventory.json" <<'JSON'
 {"blue-1": {"name": "blue-1", "env": "production", "installed": true, "address": "192.0.2.10",
@@ -826,7 +827,7 @@ printf '{\n  ethpandaops.network.mac = "02:00:00:00:00:0a"; # REPLACE: the uplin
 echo 'comin-deploy-key: REPLACE' >clusters/production/hosts/h1/secrets.yaml
 printf '{ x = 1; } # REPLACE: another host'"'"'s\n' >clusters/production/hosts/h2/default.nix
 git add -A && git commit -q -m fleet
-jq -n '{repository: "example/nixos-blue", externalChecks: []}' >"$WORK/install-fleet.json"
+jq -n '{repository: "example/nixos-blue", externalChecks: [], migratesInPlace: false}' >"$WORK/install-fleet.json"
 jq -n '{h1: {name: "h1", env: "production", installed: false, address: "198.51.100.7",
   deployKey: "sops", deployBranch: "deploy/h1", ageRecipient: "age1example", secrets: {}}}' >"$WORK/install-inventory.json"
 install_gate() {
@@ -855,5 +856,75 @@ expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'n
 # A host directory holding no secrets.yaml is counted all the same.
 git rm -q clusters/production/hosts/h1/secrets.yaml && git commit -q -m no-secrets
 expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'none in 3 files'
+
+# ---------------------------------------------------------------- fleet install, hosts that migrate in place
+
+# A host that isn't installed, at master's tip, that evaluates and answers
+# as a live machine on another system: every check --facter runs passes,
+# so one go would kexec it. Only fleet.nix's migratesInPlace may stop that.
+git init -q --bare "$WORK/live-origin.git"
+git init -q -b master "$WORK/live"
+cd "$WORK/live" || exit 1
+mkdir -p clusters/production/hosts/h1 "$WORK/live-record" "$WORK/kexec/kexec"
+echo '{ }' >fleet.nix
+echo '{ }' >clusters/production/hosts/h1/default.nix
+printf 'logs/\ninstall-files/\n' >.gitignore
+git add -A && git commit -q -m fleet
+git remote add origin "$WORK/live-origin.git"
+git push -q origin master
+echo 'exec /nix/store/xxx-nixos-system-nixos-installer/init' >"$WORK/kexec/kexec/run"
+tar -czf "$WORK/kexec/nixos-kexec-installer-noninteractive-x86_64-linux.tar.gz" -C "$WORK/kexec" kexec
+stub nix "case \"\$*\" in
+*'eval --raw .#nixosConfigurations.h1.'*) echo /nix/store/xxx-nixos-system-h1.drv ;;
+*'build --no-link --print-out-paths'*) echo $WORK/kexec ;;
+*) exit 1 ;;
+esac"
+stub ssh 'case "${*: -1}" in
+*uname*) echo "Linux 6.8.0 x86_64"; echo "Ubuntu 24.04.1 LTS" ;;
+*readlink*) ;;
+*) echo "Ubuntu 24.04.1 LTS" ;;
+esac'
+stub nixos-anywhere "echo \"\$*\" >>$WORK/nixos-anywhere.log"
+live_fleet() { # <jq filter on fleet.nix's view>
+  jq -n '{repository: "example/nixos-blue", system: "x86_64-linux", externalChecks: [], migratesInPlace: false}' |
+    jq "$1" >"$WORK/live-fleet.json"
+}
+live_inventory() { # <installed>
+  jq -n --argjson i "$1" '{h1: {name: "h1", env: "production", installed: $i, address: "198.51.100.7",
+    deployKey: "sops", deployBranch: "deploy/h1", ageRecipient: "age1example", secrets: {}}}' >"$WORK/live-inventory.json"
+}
+live_install() {
+  env FLEET_FLEET="$WORK/live-fleet.json" FLEET_INVENTORY="$WORK/live-inventory.json" \
+    FLEET_RECORD_DIR="$WORK/live-record" timeout 120 fleet-install h1 --target root@198.51.100.7 "$@"
+}
+
+case_ "install: --facter on a host that isn't installed passes its gate, warns that what the host runs stops, and kexecs it on the go"
+live_fleet . && live_inventory false
+expect_exit 4 live_install --facter && expect_out '^PASS +in-place' && expect_out 'RESULT install h1: PASS, 6 checks' &&
+  expect_out 'Whatever it runs now stops'
+token=$(sed -n 's/.*FLEET_CONFIRM=//p' <<<"$OUT")
+[ -n "$token" ] || fail_case "no token in the request for a go"
+FLEET_CONFIRM=$token expect_exit 0 live_install --facter
+grep -q -- '--phases kexec' "$WORK/nixos-anywhere.log" || fail_case "the go didn't reach nixos-anywhere's kexec"
+rm -f "$WORK/nixos-anywhere.log"
+
+case_ "install: a fleet whose hosts migrate in place refuses --facter with the go given, and nixos-anywhere never runs"
+live_fleet '.migratesInPlace = true'
+FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h1 +in-place ' &&
+  expect_out 'sets migratesInPlace' && expect_no_out 'go given' && expect_no_out '^PASS +in-place'
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
+
+case_ "install: so does the install, and a reinstall of a host that's installed, disks kept or not"
+expect_exit 2 live_install && expect_out '^FAIL +h1 +in-place '
+live_inventory true
+expect_exit 2 live_install --reinstall --keep-disks && expect_out '^FAIL +h1 +in-place '
+expect_exit 2 live_install --reinstall && expect_out '^FAIL +h1 +in-place '
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
+
+case_ "install: a view of fleet.nix without migratesInPlace is unread, not a pass"
+live_fleet 'del(.migratesInPlace)' && live_inventory false
+FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h1 +in-place .*couldn.t read it' &&
+  expect_no_out '^PASS +in-place'
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
 
 finish

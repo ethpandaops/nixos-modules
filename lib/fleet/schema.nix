@@ -152,6 +152,18 @@ in
         ethpandaops.deploy.deployKeyFile, copied in at install.
       '';
     };
+    migratesInPlace = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Whether the fleet's hosts move to their configuration in place, from
+        the system each runs now, by the fleet's own means. A host that isn't
+        installed is then a live machine, not an empty one, and `fleet
+        install` refuses every host of the fleet, --facter and --reinstall
+        included: its kexec stops whatever the machine runs, and its install
+        wipes the disks the configuration names.
+      '';
+    };
     admins = mkOption {
       type = types.nonEmptyListOf (
         types.submodule {
