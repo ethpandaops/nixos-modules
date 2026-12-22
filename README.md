@@ -331,10 +331,12 @@ A run that moves anything (`--apply`) needs a webhook for its notices
 (`ROLLOUT_DISCORD_WEBHOOK`, host-promote's `discord-webhook`) and refuses to
 start without one; `ROLLOUT_RUN_URL` gives the notices a link to the run's
 log where it isn't a GitHub Actions run. When the source branch's newest
-commit failed its check only because GitHub lost the runner of each job that
-failed (no step failed, and one never finished), a notice says so, once per
-attempt, with the `gh run rerun <run> --failed` command for a person to run:
-the promoter only reads GitHub.
+commit failed its check only because the runner of each job that didn't
+succeed stopped answering (no step failed, and one never finished), a notice
+says so, once per attempt, with the `gh run rerun <run> --failed` command for
+a person to run: GitHub lost the runner, or the job ran it out of memory, so
+from the second attempt on it asks for the job's memory to be checked first.
+The promoter only reads GitHub.
 
 - **Where a host stands:** `ethpandaops.rollout.{group,canary,lead}` and
   `ethpandaops.host.environment`. The fleet's flake exports

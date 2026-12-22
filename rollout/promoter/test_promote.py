@@ -477,9 +477,12 @@ class Promote(Fleet):
         code, out = self.run_env("staging")
         self.assertEqual(code, 0, out)
         self.assertIn(
-            f"{c2[:12]}'s check lost its runner: lost its runner\nThe check failed only because GitHub lost the runner of eval, plan: no step failed.", out
+            f"{c2[:12]}'s check lost its runner: lost its runner\nThe runner of eval, plan stopped answering, and no step failed: "
+            "GitHub lost the runner, or the job ran its own runner out of memory.",
+            out,
         )
         self.assertIn("`gh run rerun 77 --failed -R example/fleet`", out)
+        self.assertNotIn("again", out)
         # Nothing newer rolls, and the wait is counted as before.
         self.assertEqual(self.state("staging")["target"], self.c1)
         self.assertEqual(self.state("staging")["unchecked"]["commit"], c2)
@@ -487,10 +490,13 @@ class Promote(Fleet):
         code, out = self.run_env("staging")
         self.assertEqual(code, 0, out)
         self.assertNotIn("lost its runner", out)
-        # A re-run whose runner was lost again: a notice for it.
+        # A re-run whose runner was lost again: a notice for it, which asks
+        # for the job's memory to be checked first.
         self.write("check-runs.json", {c2: check_run(attempt=2)})
         code, out = self.run_env("staging")
-        self.assertIn(f"{c2[:12]}'s check lost its runner", out)
+        self.assertIn(f"{c2[:12]}'s check lost its runner again: lost its runner\nOn attempt 2, the runner of eval, plan stopped answering again", out)
+        self.assertIn("Check the job's memory before another re-run", out)
+        self.assertIn("`gh run rerun 77 --failed -R example/fleet`", out)
         self.assertEqual(self.state("staging")["lostRunner"], "77/2")
 
     def test_a_check_that_failed_on_its_merits_ran_out_of_time_or_is_still_going_gets_no_lost_runner_notice(self):
@@ -501,6 +507,9 @@ class Promote(Fleet):
             (check_run(), [{"name": "eval", "conclusion": "failure", "steps": [step("Set up job"), step("Evaluate", conclusion="failure"), step("Post")]}]),
             # One job lost, another failed on its own.
             (check_run(), [lost, {"name": "checks", "conclusion": "failure", "steps": [step("Set up job"), step("Build", conclusion="failure")]}]),
+            # One job lost, another out of time, as GitHub reports either.
+            (check_run(), [lost, {"name": "checks", "conclusion": "cancelled", "steps": [step("Set up job"), step("Build", conclusion="cancelled")]}]),
+            (check_run(), [{"name": "checks", "conclusion": "timed_out", "steps": [step("Set up job"), step("Build", conclusion="cancelled")]}, lost]),
             # Out of time: cancelled, every step completed.
             (
                 check_run(),

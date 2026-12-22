@@ -406,14 +406,16 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
 
 
 def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
-    """The commit's newest check run when it failed only because GitHub lost
-    the runner of each job that failed: every such job stopped with a step
-    unfinished, or before its first, and no step failed. GitHub fails a job
-    some minutes after its runner goes silent and leaves its steps as they
-    were. A job that ran out of time ends cancelled with every step
-    completed, and a check that failed on its own merits has a failed step.
-    None for any other run, one still going, none, or one with more jobs
-    than one page of them holds, which it doesn't judge."""
+    """The commit's newest check run when it failed only because the runner
+    of each job that didn't succeed stopped answering: every such job
+    stopped with a step unfinished, or before its first, and no step failed.
+    GitHub fails a job some minutes after its runner goes silent and leaves
+    its steps as they were, whether GitHub lost the runner or the job ran
+    it out of memory. A job that ran out of time ends with every step
+    completed, and a check that failed on its own merits has a failed step:
+    either beside a silent runner makes the run a real failure. None for
+    any other run, one still going, none, or one with more jobs than one
+    page of them holds, which it doesn't judge."""
     runs = json.loads(gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=1"))["workflow_runs"]
     if not runs or runs[0]["status"] != "completed" or runs[0]["conclusion"] != "failure":
         return None
@@ -422,7 +424,7 @@ def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
     jobs = page["jobs"]
     if page["total_count"] > len(jobs):
         return None
-    failed = [j for j in jobs if j["conclusion"] == "failure"]
+    failed = [j for j in jobs if j["conclusion"] not in ("success", "skipped", "neutral")]
 
     def lost(job: dict) -> bool:
         steps = job.get("steps") or []
@@ -803,10 +805,12 @@ class Promoter:
 
     def lost_runner_notice(self, sha: str) -> None:
         """A notice, once per run attempt, when the newest source commit's
-        check failed only because its runner was lost (lost_runner): no
-        commit rolls until a person re-runs it. It only reads, and leaves the
-        wait report() counts as it is; a lookup that fails is logged and
-        posts nothing."""
+        check failed only because its runner stopped answering (lost_runner):
+        no commit rolls until a person re-runs it. From the second attempt
+        on, it asks for the job's memory to be checked first, as a job that
+        runs its runner out of memory fails the same way every time. It only
+        reads, and leaves the wait report() counts as it is; a lookup that
+        fails is logged and posts nothing."""
         try:
             lost = lost_runner(self.repo_name, self.plan["checkWorkflow"], sha)
         except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as err:
@@ -817,12 +821,25 @@ class Promoter:
             return
         self.state["lostRunner"] = key
         jobs = ", ".join(lost["jobs"])
+        rerun = f"`gh run rerun {lost['id']} --failed -R {self.repo_name}`"
+        if lost["attempt"] == 1:
+            title = f"{sha[:12]}'s check lost its runner"
+            what = (
+                f"The runner of {jobs} stopped answering, and no step failed: GitHub lost the runner, "
+                "or the job ran its own runner out of memory. "
+                f"Until the check passes, {self.env} takes nothing newer. Re-run its failed jobs:\n{rerun}"
+            )
+        else:
+            title = f"{sha[:12]}'s check lost its runner again"
+            what = (
+                f"On attempt {lost['attempt']}, the runner of {jobs} stopped answering again, and no step failed. "
+                "Check the job's memory before another re-run: a job that runs its runner out of memory fails this way every time. "
+                f"Until the check passes, {self.env} takes nothing newer. To re-run its failed jobs:\n{rerun}"
+            )
         self.say(
-            f"{sha[:12]}'s check lost its runner",
+            title,
             "warning",
-            f"{self.subject(sha)}\nThe check failed only because GitHub lost the runner of {jobs}: no step failed. "
-            f"Until it passes, {self.env} takes nothing newer. Re-run its failed jobs:\n"
-            f"`gh run rerun {lost['id']} --failed -R {self.repo_name}`",
+            f"{self.subject(sha)}\n{what}",
             [("Commit", self.commit(sha)), ("Run", f"[{lost['id']}]({lost['url']})" if lost["url"] else str(lost["id"]))],
         )
 
