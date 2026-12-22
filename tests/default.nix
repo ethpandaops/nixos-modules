@@ -2138,6 +2138,9 @@ in
           && example.fleet.leakCheck.allow == [ "example/nixos-modules" ]
           && lib.hasInfix "clusters/production/secrets\\.yaml$" example.sopsConfig
           && example.ci.writer == "workflows"
+          # fleet install's gate reads it from this view, and refuses a host
+          # when it can't.
+          && example.fleet.migratesInPlace == false
           && !(example.checks.x86_64-linux ? workflows-read-only)
           && lib.all (h: h.config.environment.etc."from-the-flake".text == "every host") (
             lib.attrValues extended.nixosConfigurations
