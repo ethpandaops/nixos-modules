@@ -1,7 +1,8 @@
 # Reusable: a host repo's check, for every push and pull request. The repo
 # must configure exactly `hosts` (everything in it is readable from each box,
 # so it must never hold another server's configuration); then nix flake
-# check builds every check, the hosts' systems included. The logic is
+# check builds every check, and in a fleet repository each installed host's
+# system builds, each evaluated in a process of its own. The logic is
 # ci/host-check.sh at the nixos-modules commit the caller's flake.lock pins.
 #
 #   # push on master only: a branch with a pull request runs on pull_request,

@@ -26,7 +26,7 @@ for f in "$ROOT"/fleet/*.sh; do
 done
 { echo "#!$BASH"; printf 'exec python3 %q "$@"\n' "$ROOT/fleet/doctor.py"; } >"$BIN/fleet-doctor"
 chmod +x "$BIN/fleet-doctor"
-for name in fleet-plan fleet-deploy-plan workflows-read-only; do
+for name in fleet-plan fleet-deploy-plan workflows-read-only host-check; do
   { echo "#!$BASH"; echo "set -euo pipefail"; cat "$ROOT/ci/lib.sh" "$ROOT/ci/$name.sh"; } >"$BIN/$name"
   chmod +x "$BIN/$name"
 done

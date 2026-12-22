@@ -90,7 +90,7 @@ A host repo's workflows call the reusable ones here, pinned by commit:
 
 | Workflow | What it does |
 | --- | --- |
-| `host-check.yaml` | the repo configures exactly the listed hosts, then `nix flake check` |
+| `host-check.yaml` | the repo configures exactly the listed hosts, then `nix flake check`, then each installed host's system in a fleet repository, each evaluated in a process of its own |
 | `host-deploy.yaml` | builds a host at a commit whose check passed and fast-forwards the branch comin pulls |
 | `host-update-nixpkgs.yaml` | moves nixpkgs to the newest channel release at least a day old |
 | `host-refresh-keys.yaml` | refreshes `keys/<login>.keys` from GitHub for the people already listed: a key gone from GitHub goes at once, a new one waits in a pull request for a person; with a webhook notice |

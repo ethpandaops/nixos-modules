@@ -927,4 +927,122 @@ FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h
   expect_no_out '^PASS +in-place'
 [ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
 
+# ---------------------------------------------------------------- host-check
+
+# nix for host-check: flake check passes unless flake-check-fails exists, the
+# installed hosts are $STUB/build, a host's system evaluates unless
+# eval-fails.<host> exists, or is killed if eval-killed.<host> does (each
+# evaluation logs its host and how many ran at once), and builds are
+# logged unless build-fails exists.
+cd "$repo" || exit 1
+stub nix '
+case "$*" in
+"eval --json .#nixosConfigurations --apply builtins.attrNames") cat "$STUB/hosts.json" ;;
+"flake check -L") [ ! -e "$STUB/flake-check-fails" ] || { echo "error: a check failed" >&2; exit 1; } ;;
+"eval --raw .#ci.build") cat "$STUB/build" ;;
+"eval --raw .#nixosConfigurations."*)
+  h=${3#.#nixosConfigurations.}; h=${h%%.*}
+  [ ! -e "$STUB/eval-killed.$h" ] || kill -9 $$
+  mkdir "$STUB/running.$h"
+  echo "$h $(find "$STUB" -maxdepth 1 -name "running.*" | wc -l)" >>"$STUB/evals"
+  sleep 0.2
+  rmdir "$STUB/running.$h"
+  [ ! -e "$STUB/eval-fails.$h" ] || { echo "error: assertion failed for $h" >&2; exit 1; }
+  printf "/nix/store/xxx-nixos-system-%s.drv" "$h" ;;
+"build -L --no-link "*)
+  [ ! -e "$STUB/build-fails" ] || { echo "error: a builder failed" >&2; exit 1; }
+  shift 3 && echo "$*" >>"$STUB/builds" ;;
+*) echo "nix stub: no answer for $*" >&2; exit 1 ;;
+esac'
+host_check() { # <installed hosts>: a fresh run's state, then host-check
+  rm -f "$STUB"/evals "$STUB"/builds "$STUB"/flake-check-fails "$STUB"/eval-fails.* "$STUB"/eval-killed.* "$STUB"/build-fails
+  echo '["a", "b", "c"]' >"$STUB/hosts.json"
+  printf '%s' "$1" >"$STUB/build"
+}
+drv_of() { echo "/nix/store/xxx-nixos-system-$1.drv^*"; }
+
+case_ "host-check: each installed host's system evaluates in a process of its own, then they all build in one go"
+host_check "a b c"
+expect_exit 0 host-check --hosts "a b c" && expect_out "3 installed hosts' systems evaluate" &&
+  expect_out 'built the systems of 3 installed hosts'
+[ "$(cut -d' ' -f1 "$STUB/evals" | sort | tr '\n' ' ')" = "a b c " ] || fail_case "evaluated $(cat "$STUB/evals")"
+[ "$(cat "$STUB/builds")" = "$(drv_of a) $(drv_of b) $(drv_of c)" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: no more evaluations at once than it has CPUs"
+host_check "a b c d e"
+stub nproc 'echo 2'
+expect_exit 0 host-check
+most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
+[ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
+rm -f "$BIN/nproc"
+
+case_ "host-check: in a container, its cgroups' memory limit and CPU quota bound the evaluations at once"
+# A machine with 16 CPUs and 64 GiB free, and the container's cgroup
+# below a pod's, which has 3 GiB left: two evaluations fit.
+fake_root=$WORK/root
+mkdir -p "$fake_root/proc/self" "$fake_root/sys/fs/cgroup/pod/runner"
+echo "MemAvailable:   67108864 kB" >"$fake_root/proc/meminfo"
+echo "0::/pod/runner" >"$fake_root/proc/self/cgroup"
+echo max >"$fake_root/sys/fs/cgroup/pod/runner/memory.max"
+echo 0 >"$fake_root/sys/fs/cgroup/pod/runner/memory.current"
+echo 4294967296 >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo 1073741824 >"$fake_root/sys/fs/cgroup/pod/memory.current"
+stub nproc 'echo 16'
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
+[ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
+# A CPU quota of one and a half CPUs, and no memory limit: two at once.
+echo max >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo "150000 100000" >"$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+# Outside any cgroup limit, the machine's: 16 CPUs, 64 GiB, so all five.
+rm "$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 16 at a time"
+rm -f "$BIN/nproc"
+
+case_ "host-check: a system that doesn't evaluate fails the check, says which and why, and nothing builds"
+host_check "a b c"
+touch "$STUB/eval-fails.b"
+expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'assertion failed for b' &&
+  expect_out "1 of 3 installed hosts' systems don't evaluate" && expect_no_out '^FAILED +[ac]'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a killed evaluation fails the check and says it was killed"
+host_check "a b c"
+touch "$STUB/eval-killed.b"
+expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'killed by signal 9 \(exit status 137\)' &&
+  expect_no_out '^FAILED +[ac]'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a system that fails to build fails the check"
+host_check "a b c"
+touch "$STUB/build-fails"
+expect_exit nonzero host-check && expect_out 'a builder failed' && expect_no_out 'built the systems'
+
+case_ "host-check: a failed flake check stops it before any system"
+host_check "a b c"
+touch "$STUB/flake-check-fails"
+expect_exit nonzero host-check
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
+
+case_ "host-check: an installed-host list that can't be read fails, not a pass with nothing built"
+host_check "a b c"
+rm -f "$STUB/build"
+expect_exit nonzero host-check && expect_no_out 'no host is installed'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: with no host installed, no system builds, and it says so"
+host_check ""
+expect_exit 0 host-check && expect_out 'no host is installed yet'
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
+
+case_ "host-check: a host repository that isn't a fleet's builds only its flake checks"
+host_check "a b c"
+git init -q -b master "$WORK/single"
+expect_exit 0 bash -c "cd '$WORK/single' && host-check"
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
+
 finish
