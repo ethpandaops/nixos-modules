@@ -514,6 +514,23 @@ updater_fact() {
   printf '%s\n' "$facts" >"$UPDATER_FACTS"
 }
 
+# follow_root_lock: after the root's flake.lock moved, bring along the lock of
+# every flake below it that takes the root as a relative path input: such a
+# lock repeats the root's pins, so it would keep building the old ones. Sets
+# locks to every lock to commit, the root's first.
+follow_root_lock() {
+  local lock inputs
+  locks=(flake.lock)
+  while read -r lock; do
+    inputs=$(jq -r '.nodes as $n | $n.root.inputs // {} | [to_entries[]
+      | select((.value | type) == "string" and $n[.value].original.type == "path") | .key] | join(" ")' "$lock") || return 1
+    [ -n "$inputs" ] || continue
+    # shellcheck disable=SC2086 # input names, one word each
+    (cd "$(dirname "$lock")" && nix flake update $inputs) || return 1
+    locks+=("$lock")
+  done < <(find . -mindepth 2 -name flake.lock -not -path './.*' | sort)
+}
+
 # commit_as_bot <message file> [paths...]: commit as github-actions[bot].
 commit_as_bot() {
   local message=$1

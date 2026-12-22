@@ -126,6 +126,11 @@ case "$*" in
     '.nodes[.nodes.root.inputs[$input]].locked |= (.rev = $rev | .lastModified = $modified)' flake.lock >flake.lock.new
   mv flake.lock.new flake.lock
   ;;
+# A nested flake's lock repeats the pins of the root it takes by path.
+"flake update root")
+  jq --slurpfile root ../flake.lock '.nodes.nixpkgs = $root[0].nodes.nixpkgs' flake.lock >flake.lock.new
+  mv flake.lock.new flake.lock
+  ;;
 "flake lock")
   ref=$(grep -o 'nixos-[0-9][0-9]\.[0-9][0-9]' flake.nix | head -n1)
   jq --arg ref "$ref" '.nodes.nixpkgs.original.ref = $ref' flake.lock >flake.lock.new
@@ -350,6 +355,16 @@ seed() {
   git -C "$src" push -q "$WORK/$1/origin.git" master
 }
 
+# nested: a flake below the root that takes the root by path, and one that
+# doesn't.
+nested() {
+  mkdir -p sub other
+  echo '{ inputs.root.url = "path:.."; outputs = _: { }; }' >sub/flake.nix
+  jq '.nodes.root0 = {locked: {type: "path", path: ".."}, original: {type: "path", path: ".."}, parent: []}
+    | .nodes.root.inputs = {root: "root0"}' flake.lock >sub/flake.lock
+  cp flake.nix flake.lock other/
+}
+
 # with_branch <case> <branch>: a proposal on the origin, one commit past master.
 with_branch() {
   git -C "$WORK/$1/src" switch -q -c "$2" master
@@ -475,6 +490,13 @@ if has updater; then
     fail_case "the checkout's origin/master didn't move with the push"
   expect_line nixpkgs-push updater "nix $(q flake lock --override-input nixpkgs "github:NixOS/nixpkgs/$NIXPKGS_NEW")"
   [ "$(wc -l <"$STUB/read-tokens")" = 1 ] || fail_case "asked the pusher for $(wc -l <"$STUB/read-tokens") read tokens, want 1"
+
+  case_ "update-nixpkgs: the lock of a nested flake that takes the root by path moves with the root's, and no other"
+  seed nixpkgs-nested nested && checkouts nixpkgs-nested
+  run nixpkgs-nested updater 0 update-nixpkgs --build a
+  at() { git -C "$WORK/nixpkgs-nested/updater" show "HEAD:$1" | jq -r .nodes.nixpkgs.locked.rev; }
+  [ "$(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock)" = "$NIXPKGS_NEW $NIXPKGS_NEW $NIXPKGS_OLD" ] ||
+    fail_case "locks at $(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock)"
 
   case_ "update-nixpkgs under the updater, as a dry run: succeeds, and nothing moves"
   seed nixpkgs-dry && checkouts nixpkgs-dry

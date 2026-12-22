@@ -204,6 +204,11 @@ Either way, a run can be replayed at the inputs it had: `UPDATER_NOW`
 (bump-modules) the upstream revision to take instead of looking for one,
 once GitHub says it's on the channel or default branch.
 
+A flake below the repository's root that takes the root as a relative path
+input repeats the root's pins in its own lock. update-nixpkgs, bump-modules
+and nixos-release move that lock in the same commit, so the task's `paths`
+need it too.
+
 In a fleet repository, bump-modules proposes instead of landing, in either
 place, when the new nixos-modules changes what `lib.mkFleet` generates
 (`checks.workflows` or `checks.agents` would fail): a job can't push
