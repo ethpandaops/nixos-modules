@@ -214,11 +214,12 @@ deletes their branches, and one with every input current closes them all.
 Its task needs only the proposal prefix in `refs` and `flake.lock` in
 `paths`; the pusher refuses a lock that adds or removes a node, as when an
 input's own inputs change upstream, which leaves that update to a person.
-Run from this flake, it updates this repository's own inputs:
+A task runs the host's own copy, at this module's revision, on whichever
+repository it governs:
 
 ```nix
 tasks.update-inputs = {
-  command = [ "nix" "run" ".#update-inputs" ];
+  command = [ (lib.getExe config.ethpandaops.updater.jobs.update-inputs) ];
   schedule = "Mon 03:23";
   refs = [ "refs/heads/update/*" ];
   proposalPrefix = "refs/heads/update/";
