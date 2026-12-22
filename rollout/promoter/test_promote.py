@@ -63,12 +63,35 @@ if os.path.exists(os.environ["FAKE"] + "/gh-fails"):
     sys.exit(1)
 query = " ".join(sys.argv)
 m = re.search(r"head_sha=([0-9a-f]+)", query)
-# Every commit has a check run; passed.json lists those whose run passed.
-# Without status=success, GitHub counts failed runs too.
-print(1 if "status=success" not in query or (m and m.group(1) in json.load(open(os.environ["FAKE"] + "/passed.json"))) else 0)
+fake = os.environ["FAKE"]
+if "status=success" in query:
+    # passed.json lists the commits whose check run passed.
+    print(1 if m and m.group(1) in json.load(open(fake + "/passed.json")) else 0)
+    sys.exit(0)
+if os.path.exists(fake + "/lost-lookup-fails"):
+    print('{"message":"Server Error","status":"502"}')
+    print("gh: Server Error (HTTP 502)", file=sys.stderr)
+    sys.exit(1)
+# A commit's newest check run (check-runs.json, by commit; none unless
+# listed), and that run's jobs (jobs.json).
+if "/jobs?" in query:
+    print(json.dumps({"jobs": json.load(open(fake + "/jobs.json"))}))
+else:
+    runs = json.load(open(fake + "/check-runs.json")) if os.path.exists(fake + "/check-runs.json") else {}
+    print(json.dumps({"workflow_runs": [runs[m.group(1)]] if m and m.group(1) in runs else []}))
 """
 
 STAGING, PROD = ["s1"], ["p1", "p2"]
+
+
+def step(name, status="completed", conclusion="success"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
+
+def check_run(attempt=1, conclusion="failure", status="completed"):
+    return {"id": 77, "run_attempt": attempt, "status": status, "conclusion": conclusion, "html_url": "https://github.com/example/fleet/actions/runs/77"}
+
+
 OLD_STATE = "0" * 40
 
 
@@ -435,6 +458,76 @@ class Promote(Fleet):
         self.commit("fails its check", {"README": "fleet 2\n"}, push=True)
         self.assertEqual(self.run_env("staging")[0], 0)
         self.assertEqual((self.state("staging")["target"], self.remote_ref("deploy/s1")), (self.c1, self.c1))
+
+    def test_a_check_that_only_lost_its_runner_gets_a_notice_with_the_rerun_command_once_per_attempt(self):
+        c2 = self.commit("lost its runner", {"README": "fleet 2\n"}, push=True)
+        self.write("check-runs.json", {c2: check_run()})
+        self.write(
+            "jobs.json",
+            [
+                {"name": "checks", "conclusion": "success", "steps": [step("Set up job"), step("Build")]},
+                # Lost mid-step, and lost before its first step.
+                {"name": "eval", "conclusion": "failure", "steps": [step("Set up job"), step("Evaluate", "in_progress", None), step("Post", "pending", None)]},
+                {"name": "plan", "conclusion": "failure", "steps": []},
+            ],
+        )
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertIn(
+            f"{c2[:12]}'s check lost its runner: lost its runner\nThe check failed only because GitHub lost the runner of eval, plan: no step failed.", out
+        )
+        self.assertIn("`gh run rerun 77 --failed -R example/fleet`", out)
+        # Nothing newer rolls, and the wait is counted as before.
+        self.assertEqual(self.state("staging")["target"], self.c1)
+        self.assertEqual(self.state("staging")["unchecked"]["commit"], c2)
+        self.assertEqual(self.state("staging")["lostRunner"], "77/1")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("lost its runner", out)
+        # A re-run whose runner was lost again: a notice for it.
+        self.write("check-runs.json", {c2: check_run(attempt=2)})
+        code, out = self.run_env("staging")
+        self.assertIn(f"{c2[:12]}'s check lost its runner", out)
+        self.assertEqual(self.state("staging")["lostRunner"], "77/2")
+
+    def test_a_check_that_failed_on_its_merits_ran_out_of_time_or_is_still_going_gets_no_lost_runner_notice(self):
+        c2 = self.commit("fails its check", {"README": "fleet 2\n"}, push=True)
+        lost = {"name": "eval", "conclusion": "failure", "steps": [step("Set up job"), step("Evaluate", "in_progress", None)]}
+        for run, jobs in (
+            # A failed step.
+            (check_run(), [{"name": "eval", "conclusion": "failure", "steps": [step("Set up job"), step("Evaluate", conclusion="failure"), step("Post")]}]),
+            # One job lost, another failed on its own.
+            (check_run(), [lost, {"name": "checks", "conclusion": "failure", "steps": [step("Set up job"), step("Build", conclusion="failure")]}]),
+            # Out of time: cancelled, every step completed.
+            (
+                check_run(),
+                [
+                    {
+                        "name": "eval",
+                        "conclusion": "cancelled",
+                        "steps": [step("Set up job"), step("Evaluate", conclusion="cancelled"), step("Post", conclusion="skipped")],
+                    }
+                ],
+            ),
+            # Still running, or passed after all.
+            (check_run(status="in_progress", conclusion=None), [lost]),
+            (check_run(conclusion="success"), [lost]),
+        ):
+            self.write("check-runs.json", {c2: run})
+            self.write("jobs.json", jobs)
+            code, out = self.run_env("staging")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("lost its runner", out, jobs)
+            self.assertEqual(self.state("staging")["unchecked"]["commit"], c2)
+            self.assertNotIn("lostRunner", self.state("staging"))
+
+    def test_a_lost_runner_lookup_that_fails_is_logged_and_changes_nothing_else(self):
+        c2 = self.commit("lost its runner", {"README": "fleet 2\n"}, push=True)
+        (self.fake / "lost-lookup-fails").write_text("")
+        code, out = self.run_env("staging")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"couldn't tell whether {c2[:12]}'s check lost its runner", out)
+        self.assertEqual((self.state("staging")["target"], self.state("staging")["unchecked"]["commit"]), (self.c1, c2))
 
     def test_without_allowed_signers_an_unsigned_commit_moves(self):
         # A fleet with no allowedSignersFile: write access is the trust line.
@@ -1249,9 +1342,16 @@ if os.path.exists(fake + "/git-log-on"):
     with open(fake + "/calls", "a") as log:
         log.write("gh " + " ".join(args) + "\n")
 path = args[1] if args[:1] == ["api"] and len(args) > 1 else ""
-if "/actions/workflows/check.yaml/runs?" in path:
+if "/actions/workflows/check.yaml/runs?" in path and "status=success" in path:
     m = re.search(r"head_sha=([0-9a-f]+)", path)
-    print(1 if "status=success" not in path or (m and m.group(1) in json.load(open(fake + "/passed.json"))) else 0)
+    print(1 if m and m.group(1) in json.load(open(fake + "/passed.json")) else 0)
+elif "/actions/workflows/check.yaml/runs?" in path:
+    # A commit's newest check run: none, unless check-runs.json lists it.
+    m = re.search(r"head_sha=([0-9a-f]+)", path)
+    runs = json.load(open(fake + "/check-runs.json")) if os.path.exists(fake + "/check-runs.json") else {}
+    print(json.dumps({"workflow_runs": [runs[m.group(1)]] if m and m.group(1) in runs else []}))
+elif re.search(r"/actions/runs/[0-9]+/attempts/[0-9]+/jobs\?", path):
+    print(json.dumps({"jobs": json.load(open(fake + "/jobs.json"))}))
 elif re.search(r"/actions/workflows/[^/]+/runs\?", path):
     runs = json.load(open(fake + "/runs.json")) if os.path.exists(fake + "/runs.json") else []
     page = int(re.search(r"[?&]page=([0-9]+)", path).group(1))
@@ -1733,13 +1833,15 @@ class Task(Stubbed):
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
     def test_the_read_token_reaches_gh_alone(self):
-        # A newer commit whose check hasn't passed: two lookups, one token.
-        self.commit("next", {"README": "fleet 2\n"}, push=True)
+        # A newer commit whose check hasn't passed: two lookups of a passed
+        # run, and one of its newest run, for a lost runner; one token.
+        c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
         self.fetch()
         self.assertEqual(self.run_task("staging"), 0, self.out)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c1)
         calls = self.jsonl("gh-calls")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]["args"][1], f"repos/example/fleet-a/actions/workflows/check.yaml/runs?head_sha={c2}&per_page=1")
         self.assertEqual({c["token"] for c in calls}, {READ_TOKEN})
         # GH_REPO, as GITHUB_REPOSITORY isn't set, and no `gh repo view`.
         self.assertEqual({c["args"][1].split("/actions/")[0] for c in calls}, {"repos/example/fleet-a"})
