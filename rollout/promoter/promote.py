@@ -408,12 +408,13 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
 def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
     """The commit's newest check run when it failed only because the runner
     of each job that didn't succeed stopped answering: every such job
-    stopped with a step unfinished, or before its first, and no step failed.
-    GitHub fails a job some minutes after its runner goes silent and leaves
-    its steps as they were, whether GitHub lost the runner or the job ran
-    it out of memory. A job that ran out of time ends with every step
-    completed, and a check that failed on its own merits has a failed step:
-    either beside a silent runner makes the run a real failure. None for
+    failed, stopped with a step unfinished or before its first, and has no
+    failed step. GitHub fails a job some minutes after its runner goes
+    silent and leaves its steps as they were, whether GitHub lost the
+    runner or the job ran it out of memory. A job that ran out of time, or
+    was cancelled, ends with another conclusion, and a check that failed on
+    its own merits has a failed step: any of them beside a silent runner
+    makes the run a real failure. None for
     any other run, one still going, none, or one with more jobs than one
     page of them holds, which it doesn't judge."""
     runs = json.loads(gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=1"))["workflow_runs"]
@@ -430,7 +431,7 @@ def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
         steps = job.get("steps") or []
         return not any(s["conclusion"] == "failure" for s in steps) and (not steps or any(s["status"] != "completed" for s in steps))
 
-    if not failed or not all(lost(j) for j in failed):
+    if not failed or not all(j["conclusion"] == "failure" and lost(j) for j in failed):
         return None
     return {"id": run["id"], "attempt": run["run_attempt"], "url": run.get("html_url") or "", "jobs": [j["name"] for j in failed]}
 

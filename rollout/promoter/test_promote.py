@@ -510,6 +510,9 @@ class Promote(Fleet):
             # One job lost, another out of time, as GitHub reports either.
             (check_run(), [lost, {"name": "checks", "conclusion": "cancelled", "steps": [step("Set up job"), step("Build", conclusion="cancelled")]}]),
             (check_run(), [{"name": "checks", "conclusion": "timed_out", "steps": [step("Set up job"), step("Build", conclusion="cancelled")]}, lost]),
+            # One job lost, another cancelled before it started, or mid-step.
+            (check_run(), [lost, {"name": "checks", "conclusion": "cancelled", "steps": []}]),
+            (check_run(), [lost, {"name": "checks", "conclusion": "cancelled", "steps": [step("Set up job"), step("Build", "in_progress", None)]}]),
             # Out of time: cancelled, every step completed.
             (
                 check_run(),
