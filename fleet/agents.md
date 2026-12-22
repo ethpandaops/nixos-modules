@@ -65,7 +65,7 @@ at the narrowest layer where it differs.
 
 ```bash
 nix run .#fleet -- help          # every command
-nix flake check -L               # what CI runs: every check, every installed host's system
+nix flake check -L               # every check; CI then builds each installed host's system
 fleet eval-hosts                 # every host evaluates, one line each
 fleet same-systems master        # does this change alter any host's system?
 fleet placeholders               # REPLACE markers and TODO(live) facts left

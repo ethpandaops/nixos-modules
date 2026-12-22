@@ -2,7 +2,15 @@
 # every push and pull request. The repo must configure exactly these hosts
 # (everything in it is readable from each box, so it must never hold another
 # server's configuration); REPLACE markers are a warning; then nix flake
-# check builds every check, the hosts' systems included.
+# check builds every check, and in a fleet repository each installed host's
+# system is built.
+#
+# The systems aren't flake checks: in the one evaluator `nix flake check`
+# runs, every host's evaluated system stays in memory until the end, so its
+# memory grows with the fleet until the runner runs out. Each is evaluated
+# in a process of its own instead, as many at once as the runner has CPUs
+# and memory for, and then all are built together from their derivations,
+# with no evaluator holding them.
 hosts=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -27,3 +35,59 @@ if [ -n "$hosts" ]; then
 fi
 placeholders warn
 nix flake check -L
+
+# Each installed host's whole system, as comin builds it, which includes
+# sops-nix's check that every secret it declares is in its file: in a fleet
+# repository (lib.mkFleet's, with fleet.nix at its root), the hosts its ci
+# view lists. Another host repo's checks are its own.
+[ -e fleet.nix ] || exit 0
+# Not in the here-string: its failure wouldn't stop the script there, and
+# hosts that can't be listed would read as none installed.
+build=$(nix eval --raw .#ci.build)
+read -r -a installed <<<"$build"
+if [ "${#installed[@]}" = 0 ]; then
+  echo "no host is installed yet: no system to build"
+  exit 0
+fi
+
+# One evaluation holds a single host's system, under 1.5 GiB.
+jobs=$(nproc)
+fit=$(awk '/^MemAvailable:/ { print int($2 / (1536 * 1024)) }' /proc/meminfo)
+[ "${fit:-0}" -ge 1 ] || fit=1
+[ "$jobs" -le "$fit" ] || jobs=$fit
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+evaluate() { # <host>: its system's derivation in $out/<host>, or its error in $out/<host>.err
+  nix eval --raw ".#nixosConfigurations.$1.config.system.build.toplevel.drvPath" \
+    >"$out/$1" 2>"$out/$1.err" </dev/null || rm -f "$out/$1"
+}
+running=0
+for h in "${installed[@]}"; do
+  if [ "$running" -ge "$jobs" ]; then
+    wait -n
+    running=$((running - 1))
+  fi
+  evaluate "$h" &
+  running=$((running + 1))
+done
+wait
+
+drvs=()
+failed=0
+for h in "${installed[@]}"; do
+  if [ -s "$out/$h" ]; then
+    drvs+=("$(<"$out/$h")^*")
+  else
+    echo "FAILED  $h"
+    sed 's/^/  /' "$out/$h.err"
+    failed=1
+  fi
+done
+if [ "$failed" != 0 ]; then
+  echo "::error::$((${#installed[@]} - ${#drvs[@]})) of ${#installed[@]} installed hosts' systems don't evaluate (above)"
+  exit 1
+fi
+echo "${#drvs[@]} installed hosts' systems evaluate, $jobs at a time; building them"
+nix build -L --no-link "${drvs[@]}"
+echo "built the systems of ${#drvs[@]} installed hosts"
