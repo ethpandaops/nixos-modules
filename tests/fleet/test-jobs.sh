@@ -355,14 +355,16 @@ seed() {
   git -C "$src" push -q "$WORK/$1/origin.git" master
 }
 
-# nested: a flake below the root that takes the root by path, and one that
-# doesn't.
+# nested: a flake below the root that takes the root by path, one that takes
+# another path, and one that takes none.
 nested() {
-  mkdir -p sub other
+  mkdir -p sub other aside
   echo '{ inputs.root.url = "path:.."; outputs = _: { }; }' >sub/flake.nix
   jq '.nodes.root0 = {locked: {type: "path", path: ".."}, original: {type: "path", path: ".."}, parent: []}
     | .nodes.root.inputs = {root: "root0"}' flake.lock >sub/flake.lock
   cp flake.nix flake.lock other/
+  cp sub/flake.nix aside/
+  jq '.nodes.root0.locked.path = "../other" | .nodes.root0.original.path = "../other"' sub/flake.lock >aside/flake.lock
 }
 
 # with_branch <case> <branch>: a proposal on the origin, one commit past master.
@@ -495,8 +497,8 @@ if has updater; then
   seed nixpkgs-nested nested && checkouts nixpkgs-nested
   run nixpkgs-nested updater 0 update-nixpkgs --build a
   at() { git -C "$WORK/nixpkgs-nested/updater" show "HEAD:$1" | jq -r .nodes.nixpkgs.locked.rev; }
-  [ "$(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock)" = "$NIXPKGS_NEW $NIXPKGS_NEW $NIXPKGS_OLD" ] ||
-    fail_case "locks at $(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock)"
+  [ "$(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock) $(at aside/flake.lock)" = "$NIXPKGS_NEW $NIXPKGS_NEW $NIXPKGS_OLD $NIXPKGS_OLD" ] ||
+    fail_case "locks at $(at flake.lock) $(at sub/flake.lock) $(at other/flake.lock) $(at aside/flake.lock)"
 
   case_ "update-nixpkgs under the updater, as a dry run: succeeds, and nothing moves"
   seed nixpkgs-dry && checkouts nixpkgs-dry

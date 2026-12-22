@@ -453,17 +453,22 @@ def trailers(repo: Repo, commit: str) -> dict[str, list[str]]:
 
 
 def security_only(repo: Repo, commit: str, whitelist: str | None) -> bool:
-    """The commit changes flake.lock's nixpkgs entry and nothing else, apart
-    from the vulnix whitelist."""
+    """The commit changes the nixpkgs entry of flake.lock, and of any nested
+    flake's lock that follows it, and nothing else, apart from the vulnix
+    whitelist."""
     files = set(repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", f"{commit}^", commit).split())
-    if not files or not files <= {"flake.lock"} | ({whitelist} if whitelist else set()):
+    locks = {f for f in files if f == "flake.lock" or f.endswith("/flake.lock")}
+    if not files or not files - locks <= ({whitelist} if whitelist else set()):
         return False
-    if "flake.lock" not in files:
+    if not locks:
         return True
-    old, new = (json.loads(repo.file(c, "flake.lock") or "{}") for c in (f"{commit}^", commit))
-    for lock in (old, new):
-        lock.get("nodes", {}).pop("nixpkgs", None)
-    return old == new
+    taken = json.loads(repo.file(commit, "flake.lock") or "{}").get("nodes", {}).get("nixpkgs")
+    for lock in locks:
+        old, new = (json.loads(repo.file(c, lock) or "{}") for c in (f"{commit}^", commit))
+        old.get("nodes", {}).pop("nixpkgs", None)
+        if new.get("nodes", {}).pop("nixpkgs", None) != taken or old != new:
+            return False
+    return True
 
 
 def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str | None, end: str, restore: str | None) -> str:
