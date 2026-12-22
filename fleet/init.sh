@@ -259,5 +259,5 @@ Next (nixos-modules' fleet/README.md, Setting a fleet up):
      workflows and .sops.yaml.
   3. The webhooks: "$repo_name ci" and "$repo_name-<env> admin" in Discord,
      then fleet secrets ci-webhook and fleet secrets webhook <env>.
-  4. nix flake check, commit, push; then fleet doctor.
+  4. nix run --inputs-from . nixos-modules#host-check, commit, push; then fleet doctor.
 EOF

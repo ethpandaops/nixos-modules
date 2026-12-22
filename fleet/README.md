@@ -163,8 +163,9 @@ change any of them later, on its own.
    workflows go: their switches (`*_ENABLED` variables) are `ci.jobs` now,
    and the CI webhook is `CI_WEBHOOK` only.
 5. `fleet same-systems master`: every host `same`. Anything else is a real
-   change; find it before going on. Then `nix flake check`, a pull request,
-   and once it lands, `fleet doctor`.
+   change; find it before going on. Then `nix run --inputs-from . nixos-modules#host-check`
+   (what CI runs: every check, then each installed host's system), a pull
+   request, and once it lands, `fleet doctor`.
 
 ## Keeping up
 

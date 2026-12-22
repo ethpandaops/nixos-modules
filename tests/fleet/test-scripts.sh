@@ -976,6 +976,33 @@ most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
 [ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
 rm -f "$BIN/nproc"
 
+case_ "host-check: in a container, its cgroups' memory limit and CPU quota bound the evaluations at once"
+# A machine with 16 CPUs and 64 GiB free, and the container's cgroup
+# below a pod's, which has 3 GiB left: two evaluations fit.
+fake_root=$WORK/root
+mkdir -p "$fake_root/proc/self" "$fake_root/sys/fs/cgroup/pod/runner"
+echo "MemAvailable:   67108864 kB" >"$fake_root/proc/meminfo"
+echo "0::/pod/runner" >"$fake_root/proc/self/cgroup"
+echo max >"$fake_root/sys/fs/cgroup/pod/runner/memory.max"
+echo 0 >"$fake_root/sys/fs/cgroup/pod/runner/memory.current"
+echo 4294967296 >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo 1073741824 >"$fake_root/sys/fs/cgroup/pod/memory.current"
+stub nproc 'echo 16'
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
+[ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
+# A CPU quota of one and a half CPUs, and no memory limit: two at once.
+echo max >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo "150000 100000" >"$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+# Outside any cgroup limit, the machine's: 16 CPUs, 64 GiB, so all five.
+rm "$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 16 at a time"
+rm -f "$BIN/nproc"
+
 case_ "host-check: a system that doesn't evaluate fails the check, says which and why, and nothing builds"
 host_check "a b c"
 touch "$STUB/eval-fails.b"

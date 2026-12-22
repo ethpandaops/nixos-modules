@@ -50,10 +50,33 @@ if [ "${#installed[@]}" = 0 ]; then
   exit 0
 fi
 
-# One evaluation holds a single host's system, under 1.5 GiB.
+# One evaluation holds a single host's system, under 1.5 GiB. A runner in a
+# container has less than its machine shows: the memory limits and CPU
+# quotas of its cgroup and those above it (cgroup v2) bound it too.
+# HOST_CHECK_ROOT is where /proc and /sys are, for tests.
+root=${HOST_CHECK_ROOT:-}
 jobs=$(nproc)
-fit=$(awk '/^MemAvailable:/ { print int($2 / (1536 * 1024)) }' /proc/meminfo)
-[ "${fit:-0}" -ge 1 ] || fit=1
+free=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' "$root/proc/meminfo")
+free=${free:-0}
+cg=$(sed -n 's/^0:://p' "$root/proc/self/cgroup" 2>/dev/null || true)
+while [ -n "$cg" ]; do
+  d=$root/sys/fs/cgroup${cg%/}
+  if [ -r "$d/memory.max" ] && [ -r "$d/memory.current" ] && [ "$(<"$d/memory.max")" != max ]; then
+    left=$((($(<"$d/memory.max") - $(<"$d/memory.current")) / 1048576))
+    [ "$left" -ge "$free" ] || free=$left
+  fi
+  if [ -r "$d/cpu.max" ]; then
+    read -r quota period <"$d/cpu.max"
+    if [ "$quota" != max ]; then
+      cpus=$(((quota + period - 1) / period))
+      [ "$jobs" -le "$cpus" ] || jobs=$cpus
+    fi
+  fi
+  [ "$cg" != / ] || break
+  cg=$(dirname "$cg")
+done
+fit=$((free / 1536))
+[ "$fit" -ge 1 ] || fit=1
 [ "$jobs" -le "$fit" ] || jobs=$fit
 
 out=$(mktemp -d)
