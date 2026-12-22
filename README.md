@@ -208,9 +208,11 @@ once GitHub says it's on the channel or default branch.
 repository's flake (`nix flake update`) and proposes the new `flake.lock`
 against the default branch, one branch per lock
 (`update/update-inputs-<12 characters of the lock's blob id>`), with a link
-to each input's upstream changes; the merge button lands it once check
-passes. A run that proposes another lock closes the older proposals and
-deletes their branches, and one with every input current closes them all.
+to each input's upstream changes. The merge button lands it once check
+passes, or with `--mode pr` a person's own signed commit, as the pull
+request then says. A run that proposes another lock closes the older
+proposals and deletes their branches, and one with every input current
+closes them all.
 Its task needs only the proposal prefix in `refs` and `flake.lock` in
 `paths`; the pusher refuses a lock that adds or removes a node, as when an
 input's own inputs change upstream, which leaves that update to a person.

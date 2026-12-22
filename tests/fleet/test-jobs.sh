@@ -1463,13 +1463,15 @@ if has updater; then
     "- nixos-modules, 2026-11-30: https://github.com/ethpandaops/nixos-modules/compare/$MODULES_OLD...$MODULES_NEW"; do
     grep -qxF -- "$want" "$STUB/proposal-body.md" || fail_case "the pull request has no line $want"
   done
+  ! grep -q 'Land this as your own signed commit' "$STUB/proposal-body.md" || fail_case "the merge button's pull request says to land it signed"
 
-  case_ "update-inputs under the updater, again with the same lock: its branch stays as it is, and its pull request is updated"
+  case_ "update-inputs --mode pr under the updater, again with the same lock: its branch stays as it is, and its pull request says to land it signed"
   git -C "$WORK/inputs/updater" checkout -q --detach refs/remotes/origin/master
-  run inputs updater 0 update-inputs
+  run inputs updater 0 update-inputs --mode pr
   expect_none inputs updater '^updater-push'
   expect_part inputs updater "updater-propose $(q --task daily --head "$head" --base master --title "flake.lock: update inputs" --body-file)"
   [ "$(tip inputs "$head")" = "$new" ] || fail_case "the proposal's branch was rewritten"
+  grep -q 'Land this as your own signed commit' "$STUB/proposal-body.md" || fail_case "the pull request doesn't say how to land it signed"
 
   case_ "update-inputs under the updater with every input current: its proposals are closed and their branches deleted, and nothing is proposed"
   rm "$STUB/upstream.json"
