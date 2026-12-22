@@ -58,14 +58,24 @@ fit=$(awk '/^MemAvailable:/ { print int($2 / (1536 * 1024)) }' /proc/meminfo)
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-evaluate() { # <host>: its system's derivation in $out/<host>, or its error in $out/<host>.err
+evaluate() { # <host>: its system's derivation in $out/<host>, or why not in $out/<host>.err
+  local status=0
   nix eval --raw ".#nixosConfigurations.$1.config.system.build.toplevel.drvPath" \
-    >"$out/$1" 2>"$out/$1.err" </dev/null || rm -f "$out/$1"
+    >"$out/$1" 2>"$out/$1.err" </dev/null || status=$?
+  [ "$status" = 0 ] && return
+  rm -f "$out/$1"
+  # A killed evaluation, such as one out of memory, prints no error itself.
+  if [ "$status" -gt 128 ]; then
+    echo "nix eval was killed by signal $((status - 128)) (exit status $status)" >>"$out/$1.err"
+  else
+    echo "nix eval exited with status $status" >>"$out/$1.err"
+  fi
 }
 running=0
 for h in "${installed[@]}"; do
   if [ "$running" -ge "$jobs" ]; then
-    wait -n
+    # An evaluation killed outright is reported below, as one with no result.
+    wait -n || true
     running=$((running - 1))
   fi
   evaluate "$h" &
@@ -80,7 +90,11 @@ for h in "${installed[@]}"; do
     drvs+=("$(<"$out/$h")^*")
   else
     echo "FAILED  $h"
-    sed 's/^/  /' "$out/$h.err"
+    if [ -s "$out/$h.err" ]; then
+      sed 's/^/  /' "$out/$h.err"
+    else
+      echo "  its evaluation stopped with neither a result nor an error: it was killed"
+    fi
     failed=1
   fi
 done

@@ -931,8 +931,9 @@ FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h
 
 # nix for host-check: flake check passes unless flake-check-fails exists, the
 # installed hosts are $STUB/build, a host's system evaluates unless
-# eval-fails.<host> exists (each evaluation logs its host and how many ran
-# at once), and builds are logged.
+# eval-fails.<host> exists, or is killed if eval-killed.<host> does (each
+# evaluation logs its host and how many ran at once), and builds are
+# logged unless build-fails exists.
 cd "$repo" || exit 1
 stub nix '
 case "$*" in
@@ -941,17 +942,20 @@ case "$*" in
 "eval --raw .#ci.build") cat "$STUB/build" ;;
 "eval --raw .#nixosConfigurations."*)
   h=${3#.#nixosConfigurations.}; h=${h%%.*}
+  [ ! -e "$STUB/eval-killed.$h" ] || kill -9 $$
   mkdir "$STUB/running.$h"
   echo "$h $(find "$STUB" -maxdepth 1 -name "running.*" | wc -l)" >>"$STUB/evals"
   sleep 0.2
   rmdir "$STUB/running.$h"
   [ ! -e "$STUB/eval-fails.$h" ] || { echo "error: assertion failed for $h" >&2; exit 1; }
   printf "/nix/store/xxx-nixos-system-%s.drv" "$h" ;;
-"build -L --no-link "*) shift 3 && echo "$*" >>"$STUB/builds" ;;
+"build -L --no-link "*)
+  [ ! -e "$STUB/build-fails" ] || { echo "error: a builder failed" >&2; exit 1; }
+  shift 3 && echo "$*" >>"$STUB/builds" ;;
 *) echo "nix stub: no answer for $*" >&2; exit 1 ;;
 esac'
 host_check() { # <installed hosts>: a fresh run's state, then host-check
-  rm -f "$STUB"/evals "$STUB"/builds "$STUB"/flake-check-fails "$STUB"/eval-fails.*
+  rm -f "$STUB"/evals "$STUB"/builds "$STUB"/flake-check-fails "$STUB"/eval-fails.* "$STUB"/eval-killed.* "$STUB"/build-fails
   echo '["a", "b", "c"]' >"$STUB/hosts.json"
   printf '%s' "$1" >"$STUB/build"
 }
@@ -978,6 +982,18 @@ touch "$STUB/eval-fails.b"
 expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'assertion failed for b' &&
   expect_out "1 of 3 installed hosts' systems don't evaluate" && expect_no_out '^FAILED +[ac]'
 [ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a killed evaluation fails the check and says it was killed"
+host_check "a b c"
+touch "$STUB/eval-killed.b"
+expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'killed by signal 9 \(exit status 137\)' &&
+  expect_no_out '^FAILED +[ac]'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a system that fails to build fails the check"
+host_check "a b c"
+touch "$STUB/build-fails"
+expect_exit nonzero host-check && expect_out 'a builder failed' && expect_no_out 'built the systems'
 
 case_ "host-check: a failed flake check stops it before any system"
 host_check "a b c"
