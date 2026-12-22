@@ -412,12 +412,16 @@ def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
     some minutes after its runner goes silent and leaves its steps as they
     were. A job that ran out of time ends cancelled with every step
     completed, and a check that failed on its own merits has a failed step.
-    None for any other run, one still going, or none."""
+    None for any other run, one still going, none, or one with more jobs
+    than one page of them holds, which it doesn't judge."""
     runs = json.loads(gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=1"))["workflow_runs"]
     if not runs or runs[0]["status"] != "completed" or runs[0]["conclusion"] != "failure":
         return None
     run = runs[0]
-    jobs = json.loads(gh("api", f"repos/{repo_name}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"))["jobs"]
+    page = json.loads(gh("api", f"repos/{repo_name}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"))
+    jobs = page["jobs"]
+    if page["total_count"] > len(jobs):
+        return None
     failed = [j for j in jobs if j["conclusion"] == "failure"]
 
     def lost(job: dict) -> bool:

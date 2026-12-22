@@ -75,7 +75,10 @@ if os.path.exists(fake + "/lost-lookup-fails"):
 # A commit's newest check run (check-runs.json, by commit; none unless
 # listed), and that run's jobs (jobs.json).
 if "/jobs?" in query:
-    print(json.dumps({"jobs": json.load(open(fake + "/jobs.json"))}))
+    jobs = json.load(open(fake + "/jobs.json"))
+    # jobs-total: how many jobs the run has, when more than the page.
+    total = int(open(fake + "/jobs-total").read()) if os.path.exists(fake + "/jobs-total") else len(jobs)
+    print(json.dumps({"total_count": total, "jobs": jobs}))
 else:
     runs = json.load(open(fake + "/check-runs.json")) if os.path.exists(fake + "/check-runs.json") else {}
     print(json.dumps({"workflow_runs": [runs[m.group(1)]] if m and m.group(1) in runs else []}))
@@ -511,10 +514,13 @@ class Promote(Fleet):
             ),
             # Still running, or passed after all.
             (check_run(status="in_progress", conclusion=None), [lost]),
+            # More jobs than the page holds: a failed step may be on the next.
+            (check_run(), [lost] * 2),
             (check_run(conclusion="success"), [lost]),
         ):
             self.write("check-runs.json", {c2: run})
             self.write("jobs.json", jobs)
+            (self.fake / "jobs-total").write_text("101" if jobs == [lost] * 2 else str(len(jobs)))
             code, out = self.run_env("staging")
             self.assertEqual(code, 0, out)
             self.assertNotIn("lost its runner", out, jobs)
@@ -1351,7 +1357,8 @@ elif "/actions/workflows/check.yaml/runs?" in path:
     runs = json.load(open(fake + "/check-runs.json")) if os.path.exists(fake + "/check-runs.json") else {}
     print(json.dumps({"workflow_runs": [runs[m.group(1)]] if m and m.group(1) in runs else []}))
 elif re.search(r"/actions/runs/[0-9]+/attempts/[0-9]+/jobs\?", path):
-    print(json.dumps({"jobs": json.load(open(fake + "/jobs.json"))}))
+    jobs = json.load(open(fake + "/jobs.json"))
+    print(json.dumps({"total_count": len(jobs), "jobs": jobs}))
 elif re.search(r"/actions/workflows/[^/]+/runs\?", path):
     runs = json.load(open(fake + "/runs.json")) if os.path.exists(fake + "/runs.json") else []
     page = int(re.search(r"[?&]page=([0-9]+)", path).group(1))
