@@ -387,6 +387,28 @@ class Targets(unittest.TestCase):
         self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
         self.assertEqual(logic.promote_target(first, {"approved": [TARGET]}, PLAN, NOW), TARGET)
 
+    def test_never_takes_a_commit_the_environment_before_halted_on(self):
+        first = self.staged((OLD, NOW - 9 * 3600, "switch", {}), (TARGET, NOW - 2 * 3600, "switch", {}))
+        self.assertEqual(logic.promote_target({**first, "target": TARGET}, {}, PLAN, NOW), TARGET)
+        self.assertEqual(logic.promote_target({**first, "target": TARGET, "halted": {"reason": "health"}}, {}, PLAN, NOW), OLD)
+        # An approval of the commit from before doesn't get past it either.
+        self.assertEqual(logic.promote_target({**first, "target": TARGET, "halted": {"reason": "health"}}, {"approved": [TARGET]}, PLAN, NOW), OLD)
+        # A halt on a later commit says nothing about this one.
+        self.assertEqual(logic.promote_target({**first, "target": NEWER, "halted": {"reason": "health"}}, {}, PLAN, NOW), TARGET)
+
+    def test_waits_while_the_environment_before_watches_a_host_that_fails_on_the_commit(self):
+        first = {**self.staged((TARGET, NOW - 2 * 3600, "switch", {})), "target": TARGET, "hosts": {"s1": {"target": TARGET, "watchSince": NOW - 60}}}
+        self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
+        first["hosts"]["s1"].pop("watchSince")
+        self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
+
+    def test_takes_a_commit_the_environment_before_abandoned_only_within_a_later_one_it_converged_on(self):
+        first = {**self.staged((TARGET, NOW - 2 * 86400, "switch", {})), "target": TARGET, "abandoned": [TARGET]}
+        self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
+        self.assertIsNone(logic.promote_target(first, {"approved": [TARGET]}, PLAN, NOW))
+        fixed = {**first, **self.staged((TARGET, NOW - 2 * 86400, "switch", {}), (NEWER, NOW - 86400, "switch", {})), "target": NEWER}
+        self.assertEqual(logic.promote_target(fixed, {}, PLAN, NOW), NEWER)
+
     def test_an_urgent_commit_promotes_after_an_hour(self):
         first = self.staged((TARGET, NOW - 3700, "reboot", {"urgent": True}))
         self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
