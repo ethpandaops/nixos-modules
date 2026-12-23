@@ -578,13 +578,31 @@ def newer_target(candidate: str | None, state: dict, urgent_range: bool) -> bool
     return urgent_range
 
 
-def failing_since_staged(prev_state: dict, commit: str) -> bool:
-    """Whether the environment before is on a commit it staged and has
-    halted since, or watches a host that no longer passes on it: its promote
-    soak found something."""
-    if prev_state.get("target") != commit:
-        return False
-    return bool(prev_state.get("halted")) or any(hs.get("watchSince") for hs in prev_state.get("hosts", {}).values())
+def given_up(prev_state: dict) -> set[str]:
+    """The commits the environment before gave up on: a person abandoned
+    them there, or a newer commit replaced them after a halt."""
+    return set(prev_state.get("abandoned", [])) | set(prev_state.get("superseded", []))
+
+
+def failing_before(prev_state: dict, commit: str) -> str:
+    """Why a later environment mustn't move a host to a commit now, from the
+    environment before, which staged it: it gave up on the commit, has
+    halted, or has a host that no longer passes on it. When it has started a
+    newer commit since, a host still on this one shows as one that can't move
+    or as a cluster worse than when that roll started, and a halt may be
+    either's. Empty when nothing is wrong there."""
+    if commit in given_up(prev_state):
+        return "the environment before gave up on it"
+    target, hosts = prev_state.get("target"), prev_state.get("hosts", {}).values()
+    if commit not in (target, prev_state.get("convergedTarget")):
+        return ""
+    if prev_state.get("halted"):
+        return f"the environment before has halted: {prev_state['halted'].get('reason', '')}"
+    if commit == target:
+        failing = any(hs.get("watchSince") for hs in hosts)
+    else:
+        failing = bool(prev_state.get("regressionSince")) or any(hs.get("blockedSince") or hs.get("deferred") for hs in hosts)
+    return "a host of the environment before isn't well on it" if failing else ""
 
 
 def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str = "") -> str | None:
@@ -595,10 +613,9 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
     before saw. An environment in approveEvery takes only a commit a person
     approved: the newest such one, which brings the commits before it.
 
-    Never one that failed in the environment before after it was staged: a
-    commit that environment has halted on or whose hosts it watches holds
-    this one until that ends, and a commit a person abandoned there is only
-    taken as part of a later one that environment converged on."""
+    Never one that failed in the environment before after it was staged
+    (failing_before): one it gave up on is only taken as part of a later one
+    it converged on, and any other holds this environment until it's well."""
     staged = prev_state.get("staged", [])
     done = {state.get("convergedTarget")} | set(state.get("abandoned", []))
     every = env in plan["approveEvery"]
@@ -614,10 +631,10 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
         approved = entry["commit"] in state.get("approved", [])
         if entry.get("needsApproval") and not approved:
             break
-        if failing_since_staged(prev_state, entry["commit"]):
-            break
-        if entry["commit"] in prev_state.get("abandoned", []):
+        if entry["commit"] in given_up(prev_state):
             continue
+        if failing_before(prev_state, entry["commit"]):
+            break
         if approved or not every:
             eligible = entry["commit"]
     return eligible
@@ -675,6 +692,7 @@ class Snapshot:
     cluster: Cluster
     past: set[str] = field(default_factory=set)  # hosts whose branch is past the target: it has the target and later commits
     held: bool = False  # the hold file on the source branch's head
+    waits: str = ""  # why no host moves now, though those in flight stay watched
     testing: list[str] = field(default_factory=list)  # comin testing branches on the remote
     urgent: bool = False  # every commit in this roll's range is urgent, with evidence
     lane: set[str] = field(default_factory=set)  # hosts on a bad commit, moved first
@@ -812,7 +830,7 @@ def plan_step(s: Snapshot) -> Action:
             v is not None and v.trusted and v.reported_at >= reported_since(hosts_state[h]) and v.ann("health") == "failed"
             for h, v in ((h, s.nodes.get(h)) for h in flying)
         )
-        joining = None if s.held or not pending or full or failing else next_host(s, waves, pending)
+        joining = None if s.held or s.waits or not pending or full or failing else next_host(s, waves, pending)
         if isinstance(joining, str):
             joining = move(s, waves, joining, flying)
         if joining:
@@ -824,6 +842,8 @@ def plan_step(s: Snapshot) -> Action:
 
     if s.held:
         return Action("wait", reason=f"{plan['holdFile']} exists on {plan['sourceBranch']}", data={"held": True})
+    if s.waits and pending:
+        return Action("wait", reason=s.waits)
 
     # Soak after the host that settled last, or bake at the end of its group.
     settled = sorted((hs["settledAt"], h) for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("settledAt") and not hs.get("skipped"))

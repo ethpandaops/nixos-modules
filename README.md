@@ -453,11 +453,14 @@ The promoter only reads GitHub.
   across both; a commit that brings it a change the one before didn't
   try, such as a kernel parameter set for the later one alone, waits
   for `approve`, and so does every commit for an environment listed in
-  `approveEvery`. A commit the one before halted on after staging it waits
-  until that ends, and one a person abandoned there is taken only as part of
-  a later commit it converged on. A caller whose run of the environment
-  before failed gives the later one `--no-new-target`: it finishes the roll
-  it has and takes no other commit. Only a range of `Urgency:` commits with evidence (a
+  `approveEvery`. Before each host it moves, the later one
+  looks at the one before again: while that has halted, or has a host that
+  isn't well on the commit, nothing more moves to it, and the hosts in
+  flight stay watched. A commit the one before gave up on (a person
+  abandoned it, or a newer one replaced it after a halt) is taken only as
+  part of a later commit it converged on. A caller whose run of the
+  environment before failed gives the later one `--no-new-target`: it takes
+  no other commit, and doesn't start moving hosts to one it had taken. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll; commits that only add or remove `rollout/hold` don't count, so a
