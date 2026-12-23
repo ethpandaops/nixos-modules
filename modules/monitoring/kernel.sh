@@ -119,7 +119,9 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   # From the audit records in the journal since the last run:
   # - BPF program loads (the bpf rule, key "bpf", bpf(BPF_PROG_LOAD)). A load
   #   by systemd (PID 1, for unit IP filters, device and filesystem
-  #   restrictions), by a program named in knownLoaders (an executable in the
+  #   restrictions), by the running system's systemd as a logged-in user's
+  #   manager (root's tries out which kinds of program the kernel takes when
+  #   it starts), by a program named in knownLoaders (an executable in the
   #   Nix store) or by an executable in knownExecutables (an exact path, such
   #   as one inside a container's image) is known. So is a load by an
   #   executable in knownChildExecutables whose parent process (the record's
@@ -252,6 +254,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       unmatched["$pending_boot $pending_id"]=$pending_at$US$pending_comm
     done <"$pending_file"
   fi
+  systemd_exe=$(readlink -f /run/current-system/systemd/lib/systemd/systemd)
   boot_id=$(cat /proc/sys/kernel/random/boot_id)
   lock_point=$(systemctl show -p ActiveEnterTimestamp --value --timestamp=us+utc nixhost-module-lock-point.service)
   lock_point=$([ -z "$lock_point" ] || date -d "$lock_point" +%s%6N)
@@ -265,7 +268,7 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
   # One line per audit entry: its cursor, its kind (bpf for a successful
   # bpf-key load, module for a module load, refused for a refused one,
   # proctitle for a command line) and the details.
-  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid audit_id started cmdline; do
+  while IFS=$'\x1f' read -r entry_cursor kind pid exe comm auid at entry_boot module ppid audit_id started cmdline uid; do
     cursor=$entry_cursor
     [ "$at" -le "$newest" ] || newest=$at
     if [ "$kind" = refused ]; then
@@ -297,6 +300,8 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
     if [ "$pid" = 1 ]; then
       known=true
       loader=systemd
+    elif [ "$exe" = "$systemd_exe" ] && [ "$ppid" = 1 ] && [ "$uid" = "$auid" ]; then
+      known=true
     elif [[ $exe == /nix/store/* ]] && [ -n "${known_names[$loader]:-}" ]; then
       known=true
     elif [ -n "${known_exes[$exe]:-}" ]; then
@@ -345,7 +350,8 @@ if [ "$(jq -r .audit "$SETTINGS")" = true ]; then
       # When a module load started, in microseconds: the receive time only
       # for a record without its own.
       (if $kind == "module" then ._SOURCE_REALTIME_TIMESTAMP // .__REALTIME_TIMESTAMP else "" end),
-      (if $kind == "proctitle" then ._CMDLINE // "" else "" end)]
+      (if $kind == "proctitle" then ._CMDLINE // "" else "" end),
+      ._UID // ""]
       | map(str) | .[8] |= unquote | join("\u001f")')
   for entry in "${!counts[@]}"; do
     echo "$entry ${counts[$entry]}"
