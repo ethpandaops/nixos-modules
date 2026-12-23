@@ -980,6 +980,13 @@ class Promoter:
         except RuntimeError:
             return self.fps.get(rev, [host])[host]
 
+    def evaluates(self, host: str, rev: str) -> bool:
+        try:
+            self.fingerprint(rev, host)
+        except RuntimeError:
+            return False
+        return True
+
     def provenance(self, host: str, snap: logic.Snapshot) -> str:
         branch, target = snap.refs[host], snap.target
         if not self.repo.ancestor(target, self.repo.ref(self.source)):
@@ -996,23 +1003,36 @@ class Promoter:
     def converge(self, target: str, snap: logic.Snapshot) -> None:
         """Record that every host runs the target; for any environment that
         has one after it, stage the commit for the next one, with the worst
-        class it brings to this or any later environment."""
+        class it brings to this or any later environment.
+
+        The next one needs a person's approval for a change this one didn't
+        try. Both sides are compared from the commit this environment
+        converged on before, where the later host is on that one or an
+        earlier one: what a commit in between brings was judged when it was
+        staged, so a kernel both already saw then doesn't hide a change only
+        the later host gets now. Otherwise from the commit the later host is
+        on. A host of this environment that doesn't evaluate there shows
+        nothing."""
         mine = logic.worst(self.plan, [hs.get("class", "reboot") for hs in self.state["hosts"].values() if hs.get("target") == target])
+        before = self.state.get("convergedTarget")
         self.state["convergedTarget"] = target
         order = self.plan["environmentOrder"]
         later = set(order[logic.env_index(self.plan, self.env) + 1 :])
         if not later:
             self.say(f"{self.env} converged on {target[:12]}", "ok", self.subject(target), self.roll_fields(target, mine))
             return
-        classes = []
+        classes, untried, seen = [], [], [mine]
         for h in (h for h, info in self.plan["hosts"].items() if info["env"] in later):
             # A later host whose branch already has the target never moves to it.
             ref = self.repo.ref(self.plan["hosts"][h]["deployBranch"])
             if ref and not self.repo.ancestor(target, ref):
                 classes.append(self.change_class(h, ref, target))
-        theirs = logic.worst(self.plan, classes)
-        entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, theirs]), "urgent": snap.urgent}
-        if logic.rank(self.plan, theirs) > logic.rank(self.plan, mine):
+                start = before if before and self.repo.ancestor(ref, before) else ref
+                untried.append(self.change_class(h, start, target))
+                seen += [self.change_class(m, start, target) for m in self.hosts if self.evaluates(m, start)]
+        theirs = logic.worst(self.plan, untried)
+        entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, *classes]), "urgent": snap.urgent}
+        if logic.rank(self.plan, theirs) > logic.rank(self.plan, logic.worst(self.plan, seen)):
             entry["needsApproval"] = True
         self.state.setdefault("staged", []).append(entry)
         nxt = order[logic.env_index(self.plan, self.env) + 1]

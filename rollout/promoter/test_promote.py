@@ -832,13 +832,14 @@ class Promote(Fleet):
         self.assertEqual(self.state("staging"), halted)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
-    def converge(self, plan=None):
+    def converge(self, plan=None, target=None, before=None, cls="switch"):
+        target = target or self.c1
         if plan:
             self.write("plan.json", plan)
         p = self.promoter("staging")
-        p.state = {"target": self.c1, "hosts": {"s1": {"target": self.c1, "class": "switch", "settledAt": 1}}}
+        p.state = {"target": target, "hosts": {"s1": {"target": target, "class": cls, "settledAt": 1}}, **({"convergedTarget": before} if before else {})}
         with contextlib.redirect_stdout(io.StringIO()):
-            p.converge(self.c1, types.SimpleNamespace(urgent=False))
+            p.converge(target, types.SimpleNamespace(urgent=False))
         return p.state
 
     def test_a_later_host_the_target_does_not_evaluate_for_stages_as_the_worst_class(self):
@@ -846,6 +847,37 @@ class Promote(Fleet):
         self.write("fingerprints.json", self.fps)
         entry = self.converge()["staged"][-1]
         self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (self.c1, "release", True))
+
+    def test_only_a_change_staging_never_tried_needs_an_approval(self):
+        # Production is still on c0, staging converged on c1 and now on c2,
+        # which changes something on every host. Each case: what else c1 and c2
+        # change, by host, whether staging is known to have converged on c1,
+        # and whether c2 waits for a person.
+        kernel, params = {"kernel": "k1"}, {"kernelParams": ["quiet"]}
+        everyone = ["s1", *PROD]
+        cases = {
+            "a kernel staging took with c1": ({h: kernel for h in everyone}, {}, True, None),
+            "the same, when staging's roll of c1 isn't on record": ({h: kernel for h in everyone}, {}, False, None),
+            "a kernel only production gets, with c1 not on record": ({h: kernel for h in PROD}, {}, False, True),
+            "production's own kernel parameters, after a kernel both took": ({h: kernel for h in everyone}, {h: params for h in PROD}, True, True),
+            "a kernel for everyone in c2": ({}, {h: kernel for h in everyone}, True, None),
+        }
+        for n, (name, (first, second, recorded, needs)) in enumerate(cases.items()):
+            with self.subTest(name):
+                c2 = self.commit(f"next {n}", {"README": f"fleet 2 {n}\n"}, push=True)
+                self.fps[self.c1] = {h: fp(toplevel="t1", **first.get(h, {})) for h in everyone}
+                self.fps[c2] = {h: fp(toplevel="t2", **first.get(h, {}), **second.get(h, {})) for h in everyone}
+                self.write("fingerprints.json", self.fps)
+                mine = "reboot" if "s1" in second else "switch"
+                entry = self.converge(target=c2, before=self.c1 if recorded else None, cls=mine)["staged"][-1]
+                self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (c2, "reboot", needs))
+
+    def test_a_staging_host_that_did_not_evaluate_before_shows_nothing_was_tried(self):
+        c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
+        self.fps[c2] = {h: fp(toplevel="t2", kernel="k1" if h in PROD else "k0") for h in ["s1", *PROD]}
+        del self.fps[self.c0]["s1"]
+        self.write("fingerprints.json", self.fps)
+        self.assertTrue(self.converge(target=c2)["staged"][-1].get("needsApproval"))
 
     def test_every_environment_but_the_last_stages_for_the_next(self):
         plan = copy.deepcopy(self.plan)
