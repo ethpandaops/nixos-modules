@@ -3,16 +3,18 @@
 # /etc/ssh/authorized_keys.d, not the live one, which root can edit), or a
 # certificate from a user CA its sshd_config trusts. sshd accepts only those
 # here, so an unknown key means a live file or sshd's configuration was
-# changed. Only root's sshd lines count: anyone can log a line as sshd with
-# logger.
+# changed. Also the last login per user on a console (a tty, a serial line or
+# a provider's console page), which sshd never sees. Only root's lines count:
+# anyone can log a line as sshd or login with logger.
 now=$(date +%s)
 current=$(readlink -f /run/current-system)
 keys_dir=$current/etc/ssh/authorized_keys.d
 counts_file=$STATE/ssh-logins
 cursor_file=$STATE/ssh-cursor
 last_unknown_file=$STATE/ssh-last-unknown
+console_file=$STATE/console-logins
 
-declare -A known=() known_ca=() counts=()
+declare -A known=() known_ca=() counts=() console=()
 for file in "$keys_dir"/*; do
   [ -f "$file" ] || continue
   user=${file##*/}
@@ -43,6 +45,12 @@ if [ -r "$counts_file" ]; then
   done <"$counts_file"
 fi
 
+if [ -r "$console_file" ]; then
+  while read -r user at; do
+    console[$user]=$at
+  done <"$console_file"
+fi
+
 if [ -s "$cursor_file" ]; then
   since=(--after-cursor="$(cat "$cursor_file")")
 else
@@ -53,6 +61,7 @@ fi
 # ... ssh2: ED25519-CERT SHA256:... ID alice@laptop (serial 1) CA ECDSA SHA256:...
 accepted='^Accepted ([^ ]+) for ([^ ]+) from ([^ ]+) port [0-9]+ [^ :]+(: ([^ ]+) (SHA256:[^ ]+))?'
 certificate='-CERT SHA256:[^ ]+ ID .* CA [^ ]+ (SHA256:[^ ]+)$'
+console_opened='^pam_unix\(login:session\): session opened for user ([^ (]+)'
 cursor=""
 while IFS= read -r line; do
   if [[ $line == "-- cursor: "* ]]; then
@@ -60,6 +69,10 @@ while IFS= read -r line; do
     continue
   fi
   message=${line#*]: }
+  if [[ $message =~ $console_opened ]]; then
+    console[${BASH_REMATCH[1]}]=${line%%.*}
+    continue
+  fi
   [[ $message =~ $accepted ]] || continue
   method=${BASH_REMATCH[1]} user=${BASH_REMATCH[2]} from=${BASH_REMATCH[3]} fingerprint=${BASH_REMATCH[6]}
   key=unknown
@@ -73,12 +86,16 @@ while IFS= read -r line; do
     printf '%s %s %s %s %s\n' "${line%%.*}" "$user" "$method" "${fingerprint:-none}" "$from" >"$last_unknown_file"
   fi
 done < <(journalctl --quiet --no-pager --output=short-unix --show-cursor "${since[@]}" \
-  --identifier=sshd --identifier=sshd-session --identifier=sshd-auth _UID=0)
+  --identifier=sshd --identifier=sshd-session --identifier=sshd-auth --identifier=login _UID=0)
 
 for entry in "${!counts[@]}"; do
   echo "$entry ${counts[$entry]}"
 done | sort >"$counts_file.tmp"
 mv -f "$counts_file.tmp" "$counts_file"
+for user in "${!console[@]}"; do
+  echo "$user ${console[$user]}"
+done | sort >"$console_file.tmp"
+mv -f "$console_file.tmp" "$console_file"
 [ -z "$cursor" ] || echo "$cursor" >"$cursor_file"
 
 {
@@ -92,6 +109,13 @@ mv -f "$counts_file.tmp" "$counts_file"
     echo "# HELP nixhost_ssh_last_unknown_login_timestamp_seconds The last login with a key the configuration neither pins for that user nor trusts a CA for."
     echo "# TYPE nixhost_ssh_last_unknown_login_timestamp_seconds gauge"
     echo "nixhost_ssh_last_unknown_login_timestamp_seconds{user=\"$(label "$user")\",method=\"$(label "$method")\",fingerprint=\"$(label "$fingerprint")\",from=\"$(label "$from")\"} $at"
+  fi
+  if [ -s "$console_file" ]; then
+    echo "# HELP nixhost_console_last_login_timestamp_seconds The last login on a console, by user."
+    echo "# TYPE nixhost_console_last_login_timestamp_seconds gauge"
+    while read -r user at; do
+      echo "nixhost_console_last_login_timestamp_seconds{user=\"$(label "$user")\"} $at"
+    done <"$console_file"
   fi
   echo "# HELP nixhost_ssh_logins_last_run_timestamp_seconds When the SSH login count last ran."
   echo "# TYPE nixhost_ssh_logins_last_run_timestamp_seconds gauge"

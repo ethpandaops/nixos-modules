@@ -10,7 +10,7 @@
 #   audit-rules-nixos loaded them, nixhost_audit_lost and nixhost_audit_backlog:
 #   how someone would hide what the audit rules record.
 # - nixhost_bpf_loads_total{loader,known}: BPF programs loaded, from the audit
-#   rule with key bpf. systemd (PID 1), the programs in
+#   rule with key bpf. systemd (PID 1 and users' managers), the programs in
 #   bpf.knownLoaders and the executables in bpf.knownExecutables are known
 #   loaders, and so is an executable in bpf.knownChildExecutables when one of
 #   its parents started it; any other load is worth a look.
@@ -209,9 +209,11 @@ in
       description = ''
         Programs whose BPF loads are expected, by executable name without
         NixOS's wrapper (.<name>-wrapped), for executables in the Nix store.
-        systemd (PID 1) is always known: it loads programs for units' IP
-        filters and device and filesystem restrictions. runc loads cgroup
-        device filters for every container.
+        systemd is always known, by its full path, as PID 1 and as a
+        logged-in user's manager: it loads programs for units' IP filters
+        and device and filesystem restrictions, and root's manager tries
+        them out at each login. What a user's session or units run is not
+        known by that. runc loads cgroup device filters for every container.
       '';
     };
     bpf.knownExecutables = lib.mkOption {
