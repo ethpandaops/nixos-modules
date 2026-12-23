@@ -113,7 +113,7 @@ def fp(**over):
     }
 
 
-def node(name, revision, rollbacks=0, readiness="ok", age=0):
+def node(name, revision, rollbacks=0, readiness="ok", age=0, ready=True):
     ann = {
         "revision": revision,
         "boot-revision": revision,
@@ -131,7 +131,7 @@ def node(name, revision, rollbacks=0, readiness="ok", age=0):
     return {
         "metadata": {"name": name, "annotations": {"nixos.ethpandaops.io/" + k: v for k, v in ann.items()}, "labels": {}},
         "spec": {},
-        "status": {"conditions": [{"type": "Ready", "status": "True"}], "nodeInfo": {"bootID": "boot-1", "kernelVersion": "6.18.4"}},
+        "status": {"conditions": [{"type": "Ready", "status": str(ready)}], "nodeInfo": {"bootID": "boot-1", "kernelVersion": "6.18.4"}},
     }
 
 
@@ -662,7 +662,7 @@ class Promote(Fleet):
                 self.put_state("staging", {**staged, **failed})
                 code, out = self.run_env("production")
                 self.assertEqual(code, 0, out)
-                self.assertIn("production: nothing to roll", out)
+                self.assertIn("production: nothing to roll, as the environment before", out)
         self.put_state("staging", staged)
         code, out = self.run_env("production")
         self.assertIn(f"moved p1 to {self.c1[:12]}", out)
@@ -714,6 +714,26 @@ class Promote(Fleet):
         self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {}})
         code, out = self.run_env("production")
         self.assertIn(f"moved p1 to {c2[:12]}", out)
+
+    def test_a_host_that_is_sick_on_a_commit_staging_gave_up_on_gets_the_fix_first(self):
+        at = int(time.time()) - 86400
+        c2 = self.commit("the fix", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2", kernel="k2") for h in ["s1", *PROD]}
+        self.write("fingerprints.json", self.fps)
+        entries = [{"commit": c, "at": at, "class": "reboot"} for c in (self.c1, c2)]
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p2")
+        settled = {"target": self.c1, "class": "reboot", "advancedAt": at, "settledAt": at, "counts": 0}
+        for sick in ({"ready": False}, {"readiness": "failed"}):
+            with self.subTest(sick=sick):
+                self.git("push", "-q", "--force", "origin", f"{self.c1}:refs/heads/deploy/p2")
+                self.set_cluster({"s1": c2, "p1": self.c0, "p2": self.c1}, p2=sick)
+                self.put_state("staging", {"staged": entries, "convergedTarget": c2, "target": c2, "abandoned": [self.c1]})
+                self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {"p2": settled}})
+                code, out = self.run_env("production")
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"moved p2 to {c2[:12]}", out)
+                self.assertNotIn("moved p1", out)
 
     def test_a_roll_in_progress_keeps_its_target(self):
         self.put_state("staging", {"target": self.c1, "hosts": {}})

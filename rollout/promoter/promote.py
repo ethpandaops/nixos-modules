@@ -814,6 +814,14 @@ class Promoter:
         target = logic.promote_target(self.before, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
 
+    def held_back(self) -> str:
+        """Why the commit the environment before staged last isn't taken, when
+        that is because of how that environment is doing."""
+        staged = self.before.get("staged", [])
+        if not staged or staged[-1]["commit"] == self.state.get("convergedTarget"):
+            return ""
+        return logic.failing_before(self.before, staged[-1]["commit"])
+
     def lost_runner_notice(self, sha: str) -> None:
         """A notice, once per run attempt, when the newest source commit's
         check failed only because its runner stopped answering (lost_runner):
@@ -898,7 +906,7 @@ class Promoter:
         if self.before and current in logic.given_up(self.before) and current != self.state.get("convergedTarget"):
             in_flight = any(hs.get("target") == current and hs.get("advancedAt") and not hs.get("settledAt") for hs in self.state.get("hosts", {}).values())
             if not in_flight:
-                self.new_roll(candidate, [], f"the environment before gave up on {current[:12]}")
+                self.new_roll(candidate, on_bad, f"the environment before gave up on {current[:12]}")
                 return candidate
         if logic.newer_target(candidate, self.state, bool(urgency)):
             lane = on_bad if urgency == "revert" else []
@@ -1197,7 +1205,7 @@ class Promoter:
         if not target:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
-            print(f"{self.env}: nothing to roll")
+            print(f"{self.env}: nothing to roll" + (f", as {why}" if (why := self.held_back()) else ""))
             try:
                 self.report(None)
             finally:
