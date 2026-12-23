@@ -705,6 +705,11 @@ class Promoter:
         self.checks: dict[str, bool] = {}
         self.state = self.repo.read_state(self.branch, self.env)
         self.saved = json.dumps(self.state, sort_keys=True)
+        # The environment before's, which stages this one's commits: none for
+        # the first.
+        order = self.plan["environmentOrder"]
+        i = order.index(self.env)
+        self.before = self.repo.read_state(self.branch, order[i - 1]) if i else {}
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
         self.repo_name = repository()
         # A run waits on an API that doesn't answer while a host is in flight
@@ -806,9 +811,7 @@ class Promoter:
             return None if c is None or c in abandoned else c
         if self.args.no_new_target:
             return None
-        before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
-        prev = self.repo.read_state(self.branch, before)
-        target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
+        target = logic.promote_target(self.before, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
 
     def lost_runner_notice(self, sha: str) -> None:
@@ -854,7 +857,7 @@ class Promoter:
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
         keep = {
             k: self.state[k]
-            for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "lostRunner", "heldSince")
+            for k in ("staged", "convergedTarget", "approved", "abandoned", "superseded", "requests", "unchecked", "lostRunner", "heldSince")
             if k in self.state
         }
         # Each host's "from" is a record for people reading rollout-state; the
@@ -888,9 +891,15 @@ class Promoter:
             hs = self.state.get("hosts", {}).get(halted.get("host") or "", {})
             in_flight = hs.get("target") == current and hs.get("advancedAt") and not hs.get("settledAt")
             if in_flight or urgency == "revert":
+                self.state.setdefault("superseded", []).append(current)
                 self.new_roll(candidate, on_bad, f"supersedes the halt on {current[:12]}")
                 return candidate
             return current
+        if self.before and current in logic.given_up(self.before) and current != self.state.get("convergedTarget"):
+            in_flight = any(hs.get("target") == current and hs.get("advancedAt") and not hs.get("settledAt") for hs in self.state.get("hosts", {}).values())
+            if not in_flight:
+                self.new_roll(candidate, [], f"the environment before gave up on {current[:12]}")
+                return candidate
         if logic.newer_target(candidate, self.state, bool(urgency)):
             lane = on_bad if urgency == "revert" else []
             self.new_roll(candidate, lane, f"urgent: {urgency}" if urgency and current != self.state.get("convergedTarget") else "new target")
@@ -1133,8 +1142,7 @@ class Promoter:
         if action and action.kind == "wait" and action.data.get("blocked"):
             waiting.append(self.state["hosts"][action.host]["blockedSince"])
         elif not self.first and (action is None or action.kind == "done"):
-            before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
-            waiting.append(logic.approval_wait(self.repo.read_state(self.branch, before), self.state, self.plan, self.now, self.env))
+            waiting.append(logic.approval_wait(self.before, self.state, self.plan, self.now, self.env))
         report_since("waiting_since", min((t for t in waiting if t), default=0))
         report_since("held_since", held)
 
@@ -1198,6 +1206,9 @@ class Promoter:
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
+        waits = logic.failing_before(self.before, target)
+        if self.args.no_new_target and not any(hs.get("target") == target and hs.get("advancedAt") for hs in self.state.get("hosts", {}).values()):
+            waits = waits or "the run of the environment before failed, and this roll has moved no host yet"
         snap = logic.Snapshot(
             env=self.env,
             plan=self.plan,
@@ -1209,6 +1220,7 @@ class Promoter:
             cluster=self.cluster,
             past={h for h, ref in refs.items() if ref and ref != target and self.repo.ancestor(target, ref)},
             held=self.repo.file(self.repo.ref(self.source), self.plan["holdFile"]) is not None,
+            waits=waits,
             testing=self.repo.branches(logic.TESTING_BRANCHES),
             urgent=bool(start and start != target and urgent_range(self.repo, self.plan, self.fps, self.env, start, target, start)),
             lane=lane,
@@ -1621,7 +1633,7 @@ def main() -> int:
     ap.add_argument(
         "--no-new-target",
         action="store_true",
-        help="a later environment finishes the roll it has and takes no other commit, for a caller whose run of the environment before just failed",
+        help="a later environment takes no other commit, and starts moving hosts to none, for a caller whose run of the environment before just failed",
     )
     ap.add_argument("--eval-batch", type=int, default=10, help="hosts' fingerprints per nix eval, which holds them all until it exits")
     args = ap.parse_args()

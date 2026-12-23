@@ -673,9 +673,47 @@ class Promote(Fleet):
         code, out = self.run_env("production", no_new_target=True)
         self.assertEqual(code, 0, out)
         self.assertIn("production: nothing to roll", out)
+        # A roll that has moved no host yet, such as one waiting for its window, doesn't start.
         self.put_state("production", {"target": self.c1, "hosts": {}})
         code, out = self.run_env("production", no_new_target=True)
-        self.assertIn(f"moved p1 to {self.c1[:12]}", out)
+        self.assertIn("production: wait  the run of the environment before failed", out)
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p1")
+        self.set_cluster({"s1": self.c1, "p1": self.c1, "p2": self.c0})
+        settled = {"target": self.c1, "class": "switch", "advancedAt": at, "settledAt": at, "counts": 0}
+        self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {"p1": settled}})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertIn(f"moved p2 to {self.c1[:12]}", out)
+
+    def test_production_looks_at_staging_again_before_each_host(self):
+        at = int(time.time()) - 86400
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p1")
+        self.set_cluster({"s1": self.c1, "p1": self.c1, "p2": self.c0})
+        settled = {"target": self.c1, "class": "switch", "advancedAt": at, "settledAt": at, "counts": 0}
+        staged = {"staged": [{"commit": self.c1, "at": at, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1}
+        for hosts in ({}, {"p1": settled}):
+            for failed in ({"halted": {"host": "s1", "reason": "readiness failed"}}, {"abandoned": [self.c1]}, {"superseded": [self.c1]}):
+                with self.subTest(hosts=list(hosts), failed=list(failed)):
+                    self.put_state("staging", {**staged, **failed})
+                    self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": hosts})
+                    code, out = self.run_env("production")
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("the environment before", out)
+                    self.assertNotIn("moved p", out)
+        self.put_state("staging", staged)
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p2 to {self.c1[:12]}", out)
+
+    def test_production_leaves_a_commit_staging_gave_up_on_for_the_one_that_fixed_it(self):
+        at = int(time.time()) - 86400
+        c2 = self.commit("the fix", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2") for h in ["s1", *PROD]}
+        self.write("fingerprints.json", self.fps)
+        entries = [{"commit": c, "at": at, "class": "switch"} for c in (self.c1, c2)]
+        self.put_state("staging", {"staged": entries, "convergedTarget": c2, "target": c2, "abandoned": [self.c1]})
+        self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {}})
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p1 to {c2[:12]}", out)
 
     def test_a_roll_in_progress_keeps_its_target(self):
         self.put_state("staging", {"target": self.c1, "hosts": {}})
