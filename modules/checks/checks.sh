@@ -64,6 +64,11 @@ run_checks() {
 # run_checks got, each check's since carried over from the last status while
 # its result stays the same, and nixhost_checks.prom. Under a lock, as the
 # deploy, boot and periodic runs may overlap.
+#
+# A readiness check's failingFor is how many seconds it has failed since the
+# boot or the deploy, over every failure until it has passed for its timeout
+# in a row. Readiness fails once that reaches the timeout: one that keeps
+# flipping gets there too, and a short failure now and then doesn't.
 write_status() {
   local phase=$1 now system revision since deployed_at prev deployment=/run/nixhost-deploy/deployment.json
   now=$(date +%s)
@@ -96,15 +101,24 @@ write_status() {
       $config[0].checks as $configured
       | (map({key: .name, value: .}) | from_entries) as $results
       | ($prev.checks // {}) as $old
+      # The boot time in /proc/stat moves by a second or so with the clock.
+      | (if $prev.system == $system and ((($prev.since // 0) - $since) | fabs) < 60 then $now - ($prev.updatedAt // $now) else null end) as $passed
       | ([$configured[] | select($results[.name] != null)
           | . as $c | $results[$c.name] as $r | $old[$c.name] as $o
-          | {key: $c.name, value: {
+          | (if $o != null and $o.ok == $r.ok then ($o.since // $now) else $now end) as $from
+          | (if $passed == null then null else $o.failingFor end) as $failed
+          | {key: $c.name, value: ({
               kind: $c.kind,
               outside: $c.outside,
               ok: $r.ok,
-              since: (if $o != null and $o.ok == $r.ok then ($o.since // $now) else $now end),
+              since: $from,
               message: $r.message,
-              timeout: $c.timeout}}]
+              timeout: $c.timeout}
+              + if $c.kind == "readiness" then {failingFor: (
+                  if $r.ok then (if $failed != null and $now - $from < $c.timeout then $failed else null end)
+                  elif $failed == null then 0
+                  else $failed + $passed end)}
+                else {} end)}]
         | from_entries) as $checks
       | [$configured[] | select(.kind == "readiness")] as $readiness
       | {revision: $revision, system: $system, phase: $phase, updatedAt: $now, since: $since,
@@ -112,7 +126,7 @@ write_status() {
          health: (if all($configured[] | select(.kind == "health"); $checks[.name].ok == true) then "ok" else "failed" end),
          readiness: (
            if all($readiness[]; $checks[.name].ok == true) then "ok"
-           elif any($readiness[]; $checks[.name] as $r | $r.ok == false and $now >= ([$since, $r.since] | max) + .timeout) then "failed"
+           elif any($readiness[]; $checks[.name].ok == false and $checks[.name].failingFor >= .timeout) then "failed"
            else "pending" end)}
     ' >"$CHECKS_STATUS.tmp" || return 1
     mv -f "$CHECKS_STATUS.tmp" "$CHECKS_STATUS" || return 1
@@ -123,7 +137,7 @@ write_status() {
       "# HELP nixhost_checks_health_ok Whether every health check passed when they last ran.",
       "# TYPE nixhost_checks_health_ok gauge",
       "nixhost_checks_health_ok \(if .health == "ok" then 1 else 0 end)",
-      "# HELP nixhost_checks_readiness The readiness verdict: ok, every readiness check passes; failed, one has failed for its timeout since the boot or the deploy; pending, neither yet.",
+      "# HELP nixhost_checks_readiness The readiness verdict: ok, every readiness check passes; failed, one fails and has for its timeout since the boot or the deploy; pending, neither yet.",
       "# TYPE nixhost_checks_readiness gauge",
       (.readiness as $verdict | ("ok", "pending", "failed") | "nixhost_checks_readiness{verdict=\"\(.)\"} \(if . == $verdict then 1 else 0 end)")
     ' "$CHECKS_STATUS" | write_metrics nixhost_checks
