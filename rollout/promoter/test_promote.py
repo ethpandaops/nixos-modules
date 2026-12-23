@@ -290,13 +290,14 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60, no_new_target=False):
         args = argparse.Namespace(
             env=env,
             apply=apply,
             action=action,
             commit=commit,
             context=None,
+            no_new_target=no_new_target,
             repo=str(self.work),
             remote="origin",
             plan="rolloutPlan",
@@ -653,6 +654,28 @@ class Promote(Fleet):
         code, out = self.run_env("staging")
         self.assertEqual(code, 1)
         self.assertIn("doesn't evaluate", out)
+
+    def test_production_takes_nothing_staging_halted_on_or_abandoned(self):
+        staged = {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1}
+        for failed in ({"halted": {"host": "s1", "reason": "readiness failed"}}, {"abandoned": [self.c1]}):
+            with self.subTest(failed=failed):
+                self.put_state("staging", {**staged, **failed})
+                code, out = self.run_env("production")
+                self.assertEqual(code, 0, out)
+                self.assertIn("production: nothing to roll", out)
+        self.put_state("staging", staged)
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p1 to {self.c1[:12]}", out)
+
+    def test_with_no_new_target_a_later_environment_only_finishes_its_roll(self):
+        at = int(time.time()) - 86400
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": at, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("production: nothing to roll", out)
+        self.put_state("production", {"target": self.c1, "hosts": {}})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertIn(f"moved p1 to {self.c1[:12]}", out)
 
     def test_a_roll_in_progress_keeps_its_target(self):
         self.put_state("staging", {"target": self.c1, "hosts": {}})
