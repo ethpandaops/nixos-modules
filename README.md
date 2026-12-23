@@ -460,7 +460,9 @@ The promoter only reads GitHub.
   abandoned it, or a newer one replaced it after a halt) is taken only as
   part of a later commit it converged on. A caller whose run of the
   environment before failed gives the later one `--no-new-target`: it takes
-  no other commit, and doesn't start moving hosts to one it had taken. Only a range of `Urgency:` commits with evidence (a
+  no other commit, and doesn't start moving hosts to one it had taken.
+  `--hold REASON` keeps one run from moving any host, for a caller that sees
+  why not now, such as another cluster this one depends on restarting. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll; commits that only add or remove `rollout/hold` don't count, so a

@@ -290,7 +290,7 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60, no_new_target=False):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60, no_new_target=False, hold=""):
         args = argparse.Namespace(
             env=env,
             apply=apply,
@@ -298,6 +298,7 @@ class Fleet(unittest.TestCase):
             commit=commit,
             context=None,
             no_new_target=no_new_target,
+            hold=hold,
             repo=str(self.work),
             remote="origin",
             plan="rolloutPlan",
@@ -683,6 +684,19 @@ class Promote(Fleet):
         self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {"p1": settled}})
         code, out = self.run_env("production", no_new_target=True)
         self.assertIn(f"moved p2 to {self.c1[:12]}", out)
+
+    def test_a_run_told_to_hold_moves_no_host_and_the_next_one_goes_on(self):
+        code, out = self.run_env("staging", hold="the other cluster is restarting")
+        self.assertEqual(code, 0, out)
+        self.assertIn("staging: wait  the other cluster is restarting", out)
+        self.assertEqual((self.remote_ref("deploy/s1"), self.state("staging")["target"]), (self.c0, self.c1))
+        code, out = self.run_env("staging")
+        self.assertIn(f"moved s1 to {self.c1[:12]}", out)
+        # A host in flight is watched all the same.
+        self.in_flight("deploy", 30)
+        code, out = self.run_env("staging", hold="the other cluster is restarting")
+        self.assertEqual(code, 1, out)
+        self.assertIn("halt s1 past its deploy budget", out)
 
     def test_production_looks_at_staging_again_before_each_host(self):
         at = int(time.time()) - 86400
@@ -1683,6 +1697,7 @@ class Task(Stubbed):
             plan="rolloutPlan",
             max_steps=60,
             no_new_target=False,
+            hold="",
             eval_batch=10,
         )
         out = io.StringIO()

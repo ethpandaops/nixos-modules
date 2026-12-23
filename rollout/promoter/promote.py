@@ -1214,7 +1214,7 @@ class Promoter:
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
-        waits = logic.failing_before(self.before, target)
+        waits = self.args.hold or logic.failing_before(self.before, target)
         if self.args.no_new_target and not any(hs.get("target") == target and hs.get("advancedAt") for hs in self.state.get("hosts", {}).values()):
             waits = waits or "the run of the environment before failed, and this roll has moved no host yet"
         snap = logic.Snapshot(
@@ -1537,6 +1537,7 @@ class Reader:
                 apply=self.args.apply,
                 max_steps=0,
                 no_new_target=False,
+                hold="",
                 eval_batch=10,
                 request={"id": r["id"], "by": by},
             )
@@ -1642,6 +1643,12 @@ def main() -> int:
         "--no-new-target",
         action="store_true",
         help="a later environment takes no other commit, and starts moving hosts to none, for a caller whose run of the environment before just failed",
+    )
+    ap.add_argument(
+        "--hold",
+        default="",
+        metavar="REASON",
+        help="move no host in this run, for a caller that knows why not now, such as another cluster this one depends on restarting; hosts in flight stay watched",
     )
     ap.add_argument("--eval-batch", type=int, default=10, help="hosts' fingerprints per nix eval, which holds them all until it exits")
     args = ap.parse_args()
