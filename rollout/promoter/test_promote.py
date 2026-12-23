@@ -809,13 +809,14 @@ class Promote(Fleet):
         self.assertEqual(self.state("staging"), halted)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
-    def converge(self, plan=None):
+    def converge(self, plan=None, target=None):
+        target = target or self.c1
         if plan:
             self.write("plan.json", plan)
         p = self.promoter("staging")
-        p.state = {"target": self.c1, "hosts": {"s1": {"target": self.c1, "class": "switch", "settledAt": 1}}}
+        p.state = {"target": target, "hosts": {"s1": {"target": target, "class": "switch", "settledAt": 1}}}
         with contextlib.redirect_stdout(io.StringIO()):
-            p.converge(self.c1, types.SimpleNamespace(urgent=False))
+            p.converge(target, types.SimpleNamespace(urgent=False))
         return p.state
 
     def test_a_later_host_the_target_does_not_evaluate_for_stages_as_the_worst_class(self):
@@ -823,6 +824,17 @@ class Promote(Fleet):
         self.write("fingerprints.json", self.fps)
         entry = self.converge()["staged"][-1]
         self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (self.c1, "release", True))
+
+    def test_a_change_the_environment_took_in_an_earlier_roll_needs_no_approval(self):
+        # Production is still on c0; staging took the kernel with c1 and only a switch with c2.
+        for kernel, needs in (({"s1": "k1", "p1": "k1", "p2": "k1"}, None), ({"p1": "k1"}, True)):
+            with self.subTest(kernel=kernel):
+                c2 = self.commit(f"next {needs}", {"README": f"fleet 2 {needs}\n"}, push=True)
+                self.fps[self.c1] = {h: fp(toplevel="t1", kernel=kernel.get(h, "k0")) for h in STAGING + PROD}
+                self.fps[c2] = {h: fp(toplevel="t2", kernel=kernel.get(h, "k0")) for h in STAGING + PROD}
+                self.write("fingerprints.json", self.fps)
+                entry = self.converge(target=c2)["staged"][-1]
+                self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (c2, "reboot", needs))
 
     def test_every_environment_but_the_last_stages_for_the_next(self):
         plan = copy.deepcopy(self.plan)

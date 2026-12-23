@@ -420,7 +420,8 @@ The promoter only reads GitHub.
   otherwise skip. One that isn't installed yet has no branch to look for.
 - **Between environments:** a later one takes a commit only after the one
   before converged on it and its promote soak passed for the worst class
-  across both; a commit that changes it more than the one before saw waits
+  across both; a commit that changes it more than the one before saw, in
+  every roll since the commit the later one is on, waits
   for `approve`, and so does every commit for an environment listed in
   `approveEvery`. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged

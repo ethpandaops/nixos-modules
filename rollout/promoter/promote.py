@@ -989,7 +989,9 @@ class Promoter:
     def converge(self, target: str, snap: logic.Snapshot) -> None:
         """Record that every host runs the target; for any environment that
         has one after it, stage the commit for the next one, with the worst
-        class it brings to this or any later environment."""
+        class it brings to this or any later environment. A later
+        environment's change counts as seen here when this environment's own
+        hosts changed as much from the same commit, in one roll or several."""
         mine = logic.worst(self.plan, [hs.get("class", "reboot") for hs in self.state["hosts"].values() if hs.get("target") == target])
         self.state["convergedTarget"] = target
         order = self.plan["environmentOrder"]
@@ -997,15 +999,16 @@ class Promoter:
         if not later:
             self.say(f"{self.env} converged on {target[:12]}", "ok", self.subject(target), self.roll_fields(target, mine))
             return
-        classes = []
+        classes, seen = [], [mine]
         for h in (h for h, info in self.plan["hosts"].items() if info["env"] in later):
             # A later host whose branch already has the target never moves to it.
             ref = self.repo.ref(self.plan["hosts"][h]["deployBranch"])
             if ref and not self.repo.ancestor(target, ref):
                 classes.append(self.change_class(h, ref, target))
+                seen += [self.change_class(m, ref, target) for m in self.hosts]
         theirs = logic.worst(self.plan, classes)
         entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, theirs]), "urgent": snap.urgent}
-        if logic.rank(self.plan, theirs) > logic.rank(self.plan, mine):
+        if logic.rank(self.plan, theirs) > logic.rank(self.plan, logic.worst(self.plan, seen)):
             entry["needsApproval"] = True
         self.state.setdefault("staged", []).append(entry)
         nxt = order[logic.env_index(self.plan, self.env) + 1]
