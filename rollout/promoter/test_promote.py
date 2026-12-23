@@ -1217,6 +1217,13 @@ class Urgency(Fleet):
         c2 = self.commit("nixpkgs\n\nUrgency: security\nFixes: CVE-2026-0001", {"flake.lock": self.lock("n1")})
         self.assertEqual(self.urgent(self.c1, c2), "security")
 
+    def test_a_nested_lock_that_takes_the_same_nixpkgs_leaves_it_urgent(self):
+        c2 = self.commit("nested", {"sub/flake.lock": self.lock("n0")})
+        c3 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n1"), "sub/flake.lock": self.lock("n1")})
+        self.assertEqual(self.urgent(c2, c3), "security")
+        c4 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n2"), "sub/flake.lock": self.lock("n9")})
+        self.assertEqual(self.urgent(c3, c4), "")
+
     def test_a_security_trailer_on_anything_else_is_not(self):
         c2 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n1"), "README": "sneaky\n"})
         self.assertEqual(self.urgent(self.c1, c2), "")

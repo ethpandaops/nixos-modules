@@ -273,8 +273,9 @@ message=$(mktemp)
   fi
 } >"$message"
 cat "$message"
+follow_root_lock
 build_hosts "${hosts[@]}"
-commit_as_bot "$message" flake.lock
+commit_as_bot "$message" "${locks[@]}"
 if [ "${#stale[@]}" -gt 0 ]; then
   propose "$mode" "$branch" "$message" "$pr_branch"
 else

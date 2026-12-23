@@ -204,6 +204,11 @@ Either way, a run can be replayed at the inputs it had: `UPDATER_NOW`
 (bump-modules) the upstream revision to take instead of looking for one,
 once GitHub says it's on the channel or default branch.
 
+A flake below the repository's root that takes the root as a relative path
+input repeats the root's pins in its own lock. update-nixpkgs, bump-modules
+and nixos-release move that lock in the same commit, so the task's `paths`
+need it too.
+
 `update-inputs` is a task's job only: it updates every input of the
 repository's flake (`nix flake update`) and proposes the new `flake.lock`
 against the default branch, one branch per lock
