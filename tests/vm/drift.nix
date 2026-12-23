@@ -138,6 +138,19 @@ in
         out = wait_logins('nixhost_ssh_logins_total{user="alice",key="known"}', 2)
         assert value(out, 'nixhost_ssh_logins_total{user="alice",key="unknown"}') == 0, out
 
+    with subtest("a login on a console is reported, a line that only claims one isn't"):
+        server.succeed("su - bob -c \"logger -t login 'pam_unix(login:session): session opened for user bob(uid=1002) by (uid=0)'\"")
+        assert "nixhost_console_last_login" not in metrics("nixhost-ssh-logins")
+        before = int(server.succeed("date +%s"))
+        server.succeed("echo exit | script -qec 'login -f alice' /dev/null")
+        def seen(_):
+            return 'nixhost_console_last_login_timestamp_seconds{user="alice"}' in metrics("nixhost-ssh-logins")
+        retry(seen, timeout_seconds=30)
+        # A later run without a login keeps the time of this one.
+        out = metrics("nixhost-ssh-logins")
+        assert before <= value(out, 'nixhost_console_last_login_timestamp_seconds{user="alice"}') <= before + 60, out
+        assert out.count("nixhost_console_last_login_timestamp_seconds{") == 1, out
+
     with subtest("changes made as root are reported"):
         server.succeed(
             "useradd -m mallory",
