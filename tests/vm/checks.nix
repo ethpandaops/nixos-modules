@@ -196,6 +196,13 @@ in
           assert s["checks"]["sshd"]["since"] == before["sshd"]["since"], (before, s)
           assert metric('nixhost_check_ok{check="ready-file",kind="readiness"}') == "1"
           assert metric('nixhost_check_ok{check="ready-web",kind="readiness"}') == "1"
+
+      with subtest("a readiness check that starts failing long after the deploy is pending until it has failed for its timeout"):
+          machine.succeed("rm /run/ready")
+          assert periodic()["readiness"] == "pending"
+          retry(lambda _: periodic()["readiness"] == "failed", timeout_seconds=90)
+          machine.succeed("touch /run/ready")
+          assert periodic()["readiness"] == "ok"
           assert metric('nixhost_checks_readiness{verdict="ok"}') == "1"
 
       with subtest("the periodic run reports a failing health check, once, without rolling anything back"):
