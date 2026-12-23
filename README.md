@@ -204,6 +204,31 @@ Either way, a run can be replayed at the inputs it had: `UPDATER_NOW`
 (bump-modules) the upstream revision to take instead of looking for one,
 once GitHub says it's on the channel or default branch.
 
+`update-inputs` is a task's job only: it updates every input of the
+repository's flake (`nix flake update`) and proposes the new `flake.lock`
+against the default branch, one branch per lock
+(`update/update-inputs-<12 characters of the lock's blob id>`), with a link
+to each input's upstream changes. The merge button lands it once check
+passes, or with `--mode pr` a person's own signed commit, as the pull
+request then says. A run that proposes another lock closes the older
+proposals and deletes their branches, and one with every input current
+closes them all.
+Its task needs only the proposal prefix in `refs` and `flake.lock` in
+`paths`; the pusher refuses a lock that adds or removes a node, as when an
+input's own inputs change upstream, which leaves that update to a person.
+A task runs the host's own copy, at this module's revision, on whichever
+repository it governs:
+
+```nix
+tasks.update-inputs = {
+  command = [ (lib.getExe config.ethpandaops.updater.jobs.update-inputs) ];
+  schedule = "Mon 03:23";
+  refs = [ "refs/heads/update/*" ];
+  proposalPrefix = "refs/heads/update/";
+  paths = [ "flake.lock" ];
+};
+```
+
 In a fleet repository, bump-modules proposes instead of landing, in either
 place, when the new nixos-modules changes what `lib.mkFleet` generates
 (`checks.workflows` or `checks.agents` would fail): a job can't push
