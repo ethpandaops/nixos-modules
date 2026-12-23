@@ -804,6 +804,8 @@ class Promoter:
                 self.state.pop("unchecked", None)
                 self.state.pop("lostRunner", None)
             return None if c is None or c in abandoned else c
+        if self.args.no_new_target:
+            return None
         before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
         prev = self.repo.read_state(self.branch, before)
         target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
@@ -1494,6 +1496,7 @@ class Reader:
                 plan=self.args.plan,
                 apply=self.args.apply,
                 max_steps=0,
+                no_new_target=False,
                 eval_batch=10,
                 request={"id": r["id"], "by": by},
             )
@@ -1595,6 +1598,11 @@ def main() -> int:
     ap.add_argument("--plan", default="rolloutPlan", help="the flake attribute holding the plan")
     ap.add_argument("--apply", action="store_true", help="push branches and state; without it, only print")
     ap.add_argument("--max-steps", type=int, default=60)
+    ap.add_argument(
+        "--no-new-target",
+        action="store_true",
+        help="a later environment finishes the roll it has and takes no other commit, for a caller whose run of the environment before just failed",
+    )
     ap.add_argument("--eval-batch", type=int, default=10, help="hosts' fingerprints per nix eval, which holds them all until it exits")
     args = ap.parse_args()
     if args.eval_batch < 1:

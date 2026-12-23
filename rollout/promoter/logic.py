@@ -560,13 +560,27 @@ def newer_target(candidate: str | None, state: dict, urgent_range: bool) -> bool
     return urgent_range
 
 
+def failing_since_staged(prev_state: dict, commit: str) -> bool:
+    """Whether the environment before is on a commit it staged and has
+    halted since, or watches a host that no longer passes on it: its promote
+    soak found something."""
+    if prev_state.get("target") != commit:
+        return False
+    return bool(prev_state.get("halted")) or any(hs.get("watchSince") for hs in prev_state.get("hosts", {}).values())
+
+
 def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str = "") -> str | None:
     """A later environment's eligible commit: the newest one the environment
     before it converged on for which every commit staged since this
     environment last converged has finished its promote soak, and has a
     person's approval when it changes this environment more than the one
     before saw. An environment in approveEvery takes only a commit a person
-    approved: the newest such one, which brings the commits before it."""
+    approved: the newest such one, which brings the commits before it.
+
+    Never one that failed in the environment before after it was staged: a
+    commit that environment has halted on or whose hosts it watches holds
+    this one until that ends, and a commit a person abandoned there is only
+    taken as part of a later one that environment converged on."""
     staged = prev_state.get("staged", [])
     done = {state.get("convergedTarget")} | set(state.get("abandoned", []))
     every = env in plan["approveEvery"]
@@ -582,6 +596,10 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
         approved = entry["commit"] in state.get("approved", [])
         if entry.get("needsApproval") and not approved:
             break
+        if failing_since_staged(prev_state, entry["commit"]):
+            break
+        if entry["commit"] in prev_state.get("abandoned", []):
+            continue
         if approved or not every:
             eligible = entry["commit"]
     return eligible

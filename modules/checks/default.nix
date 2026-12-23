@@ -28,7 +28,8 @@
 # later of the boot and the deploy of the running system), checks.<name>
 # (kind, outside, ok, since: when its result last changed, message,
 # timeout), health (ok or failed) and readiness (ok, every readiness check
-# passes; failed, one fails past since + its timeout; pending otherwise).
+# passes; failed, one has failed for its timeout since then; pending
+# otherwise).
 # Metrics, in nixhost_checks.prom: nixhost_check_ok{check,kind},
 # nixhost_checks_health_ok and nixhost_checks_readiness{verdict}.
 {
@@ -231,8 +232,9 @@ let
           description = ''
             Seconds it may fail: a health check, from the start of a deploy
             or boot check, before the check gives up; a readiness check, from
-            the boot or the deploy of the running system, before readiness
-            is failed rather than pending. Each run is cut off after 60 s.
+            when it began failing, or the boot or the deploy of the running
+            system if that's later, before readiness is failed rather than
+            pending. Each run is cut off after 60 s.
           '';
         };
         outside = lib.mkOption {

@@ -112,7 +112,7 @@ write_status() {
          health: (if all($configured[] | select(.kind == "health"); $checks[.name].ok == true) then "ok" else "failed" end),
          readiness: (
            if all($readiness[]; $checks[.name].ok == true) then "ok"
-           elif any($readiness[]; $checks[.name].ok == false and $now >= $since + .timeout) then "failed"
+           elif any($readiness[]; $checks[.name] as $r | $r.ok == false and $now >= ([$since, $r.since] | max) + .timeout) then "failed"
            else "pending" end)}
     ' >"$CHECKS_STATUS.tmp" || return 1
     mv -f "$CHECKS_STATUS.tmp" "$CHECKS_STATUS" || return 1
@@ -123,7 +123,7 @@ write_status() {
       "# HELP nixhost_checks_health_ok Whether every health check passed when they last ran.",
       "# TYPE nixhost_checks_health_ok gauge",
       "nixhost_checks_health_ok \(if .health == "ok" then 1 else 0 end)",
-      "# HELP nixhost_checks_readiness The readiness verdict: ok, every readiness check passes; failed, one fails past its timeout after the boot or the deploy; pending, neither yet.",
+      "# HELP nixhost_checks_readiness The readiness verdict: ok, every readiness check passes; failed, one has failed for its timeout since the boot or the deploy; pending, neither yet.",
       "# TYPE nixhost_checks_readiness gauge",
       (.readiness as $verdict | ("ok", "pending", "failed") | "nixhost_checks_readiness{verdict=\"\(.)\"} \(if . == $verdict then 1 else 0 end)")
     ' "$CHECKS_STATUS" | write_metrics nixhost_checks
