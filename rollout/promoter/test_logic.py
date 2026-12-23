@@ -805,6 +805,43 @@ class Step(unittest.TestCase):
         self.assertEqual((a.kind, a.host), ("wait", "p-small-1"))
         self.assertIn("mainnet/g allows 0", a.reason)
 
+    def servers(self, down=(), rebooting=(), cls="reboot", canary=False, **over):
+        """A snapshot of three control-plane nodes, some down or rebooting."""
+        plan = copy.deepcopy(PLAN)
+        names = ["p-a", "p-b", "p-c"]
+        plan["environments"]["production"]["waves"] = [{"name": "canary" if canary else "server", "hosts": names}]
+        plan["hosts"].update({h: host("production", "server", h[2:]) for h in names})
+        nodes = {}
+        for h in names:
+            labels = {logic.CONTROL_PLANE_LABEL: ""} | (dict([logic.REBOOTING_LABEL]) if h in rebooting else {})
+            nodes[h] = node(h[2:], revision=OLD, ready=h not in down, labels=labels)
+        fields = dict(plan=plan, nodes=nodes, refs={h: OLD for h in names}, classes={h: cls for h in names}, provenance={h: "" for h in names})
+        return snapshot(**{**fields, **over})
+
+    def test_no_control_plane_node_reboots_while_another_is_down(self):
+        self.assertEqual(logic.plan_step(self.servers()).kind, "advance")
+        # Not even one that was down when the roll started, which is no regression.
+        base = {"baseline": {"unready": [], "notReadyNodes": ["c"]}}
+        for down in ({"down": {"p-c"}, "state": base}, {"rebooting": {"p-c"}}):
+            a = logic.plan_step(self.servers(**down))
+            self.assertEqual((a.kind, a.host), ("defer", "p-a"))
+            self.assertIn("control-plane node c", a.reason)
+        # A change that needs no reboot goes on.
+        self.assertEqual(logic.plan_step(self.servers(down={"p-c"}, state=base, cls="switch")).kind, "advance")
+
+    def test_of_the_hosts_on_a_bad_commit_the_control_plane_node_that_is_down_moves_first(self):
+        for canary in (False, True):
+            s = self.servers(down={"p-b"}, canary=canary, lane={"p-a", "p-b"})
+            steps = [logic.plan_step(s)]
+            while steps[-1].kind == "defer":
+                s.state["hosts"][steps[-1].host] = {"target": TARGET, "deferred": True}
+                steps.append(logic.plan_step(s))
+            self.assertEqual([(a.kind, a.host) for a in steps], [("defer", "p-a"), ("advance", "p-b")])
+        # The one that is up waits until the other is back.
+        up = self.servers(down={"p-b"}, lane={"p-a"}, refs={"p-a": OLD, "p-b": TARGET, "p-c": OLD})
+        up.state["hosts"] = {"p-b": moved(settled=NOW - 3600), "p-a": {"target": TARGET, "deferred": True}}
+        self.assertEqual(logic.plan_step(up).kind, "wait")
+
     def test_a_regression_waits_then_halts(self):
         s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, statefulsets=[sts("geth", ready=0)])
         a = logic.plan_step(s)
