@@ -858,7 +858,12 @@ class Step(unittest.TestCase):
         a = logic.plan_step(snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"}, waits="staging halted"))
         self.assertEqual((a.kind, a.host, a.reason), ("wait", None, "staging halted"))
         refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
-        flying = dict(hosts={"p-small-1": moved(at=NOW - 3 * 3600)}, refs=refs, nodes=nodes_on(OLD, **{"small-1": dict(ready=False)}), waits="staging halted")
+        flying = dict(
+            hosts={"p-small-1": moved(at=NOW - 3 * 3600, state="boot", stateSince=NOW - 2 * 3600)},
+            refs=refs,
+            nodes=nodes_on(OLD, **{"small-1": dict(ready=False)}),
+            waits="staging halted",
+        )
         self.assertEqual((logic.plan_step(snapshot(**flying)).kind, logic.plan_step(snapshot(**flying)).host), ("halt", "p-small-1"))
 
     def test_a_regression_waits_then_halts(self):
