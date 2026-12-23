@@ -609,6 +609,8 @@ own, the rest (the example server, formatting, deadnix, statix and workflow lint
 together, so a change that touches nothing a check tests starts no build.
 master's runs queue rather than pile up: of the commits that land while one
 runs, only the newest is checked next. `nix flake check -L` runs them all
-locally on x86_64-linux with KVM. A weekly workflow opens a pull request
-that updates the flake inputs. Hosts pick up a change when their repo bumps
-its `nixos-modules` lock, which `host-bump-modules` does on a schedule.
+locally on x86_64-linux with KVM. An updater task opens a weekly pull
+request that updates the flake inputs ([update-inputs](#as-updater-tasks)),
+and no workflow here writes to this repository. Hosts pick up a change when
+their repo bumps its `nixos-modules` lock, which `host-bump-modules` does on
+a schedule.
