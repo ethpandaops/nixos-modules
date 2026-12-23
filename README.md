@@ -405,6 +405,11 @@ The promoter only reads GitHub.
   promoter never pushes a branch back, and a later environment's host whose
   branch already has a commit doesn't count toward the class it's staged
   with.
+- **One control-plane node at a time:** a node with the
+  `node-role.kubernetes.io/control-plane` label doesn't take a change that
+  needs a reboot while another one isn't Ready or is rebooting. That holds
+  for hosts on a bad commit too, and for a node that was down when the roll
+  started. Of the hosts on a bad commit, the node that is down moves first.
 - **What stops it:** among others, a rollback or trial revert, a host past its
   time budget in a state (deploy, kured's lock, drain, boot, readiness), a
   failed readiness check, a health check failing with the rollback breaker
@@ -428,7 +433,11 @@ The promoter only reads GitHub.
   across both; a commit that changes it more than the one before saw, in
   every roll since the commit the later one is on, waits
   for `approve`, and so does every commit for an environment listed in
-  `approveEvery`. Only a range of `Urgency:` commits with evidence (a
+  `approveEvery`. A commit the one before halted on after staging it waits
+  until that ends, and one a person abandoned there is taken only as part of
+  a later commit it converged on. A caller whose run of the environment
+  before failed gives the later one `--no-new-target`: it finishes the roll
+  it has and takes no other commit. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll; commits that only add or remove `rollout/hold` don't count, so a
