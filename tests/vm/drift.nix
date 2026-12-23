@@ -1,6 +1,7 @@
 # Drift from the configuration: a clean box reports none; accounts, group
 # members, /etc edits, stray key files and logins with keys the configuration
-# doesn't pin are all reported; activation puts the box back.
+# doesn't pin are all reported, but not certificates from the user CA it
+# trusts; activation puts the box back.
 {
   self,
   pkgs,
@@ -9,6 +10,10 @@
 }:
 let
   keys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
+  userCA = pkgs.runCommand "test-user-ca" { nativeBuildInputs = [ pkgs.openssh ]; } ''
+    mkdir $out
+    ssh-keygen -q -t ed25519 -N "" -f $out/ca
+  '';
 in
 {
   name = "drift";
@@ -34,6 +39,8 @@ in
     boot.initrd.network.ssh.hostKeys = [ "/etc/ssh/initrd_ssh_host_ed25519_key" ];
     # Activation is part of the test.
     system.switch.enable = true;
+    environment.etc."ssh/user-ca.pub".source = "${userCA}/ca.pub";
+    services.openssh.settings.TrustedUserCAKeys = "/etc/ssh/user-ca.pub";
     ethpandaops.users = {
       alice = {
         uid = 1001;
@@ -121,6 +128,29 @@ in
         out = metrics("nixhost-ssh-logins")
         assert value(out, 'nixhost_ssh_logins_total{user="alice",key="known"}') == 1, out
 
+    with subtest("a login with a certificate from the trusted CA counts as known"):
+        client.succeed(
+            'ssh-keygen -q -t ed25519 -N "" -f /root/signed',
+            "install -m 600 ${userCA}/ca /root/ca",
+            "ssh-keygen -q -s /root/ca -I 'alice CA ED25519 SHA256:forged' -n alice /root/signed.pub",
+            f"{ssh} -i /root/signed alice@server true",
+        )
+        out = wait_logins('nixhost_ssh_logins_total{user="alice",key="known"}', 2)
+        assert value(out, 'nixhost_ssh_logins_total{user="alice",key="unknown"}') == 0, out
+
+    with subtest("a login on a console is reported, a line that only claims one isn't"):
+        server.succeed("su - bob -c \"logger -t login 'pam_unix(login:session): session opened for user bob(uid=1002) by (uid=0)'\"")
+        assert "nixhost_console_last_login" not in metrics("nixhost-ssh-logins")
+        before = int(server.succeed("date +%s"))
+        server.succeed("echo exit | script -qec 'login -f alice' /dev/null")
+        def seen(_):
+            return 'nixhost_console_last_login_timestamp_seconds{user="alice"}' in metrics("nixhost-ssh-logins")
+        retry(seen, timeout_seconds=30)
+        # A later run without a login keeps the time of this one.
+        out = metrics("nixhost-ssh-logins")
+        assert before <= value(out, 'nixhost_console_last_login_timestamp_seconds{user="alice"}') <= before + 60, out
+        assert out.count("nixhost_console_last_login_timestamp_seconds{") == 1, out
+
     with subtest("changes made as root are reported"):
         server.succeed(
             "useradd -m mallory",
@@ -147,8 +177,18 @@ in
         client.succeed(f"{ssh} -i /root/other alice@server true")
         fingerprint = client.succeed("ssh-keygen -l -f /root/other.pub").split()[1]
         out = wait_logins('nixhost_ssh_logins_total{user="alice",key="unknown"}', 1)
-        assert value(out, 'nixhost_ssh_logins_total{user="alice",key="known"}') == 1, out
+        assert value(out, 'nixhost_ssh_logins_total{user="alice",key="known"}') == 2, out
         assert f'method="publickey",fingerprint="{fingerprint}"' in out, out
+
+    with subtest("a certificate from a CA put in the trusted file's place counts as unknown"):
+        client.succeed(
+            'ssh-keygen -q -t ed25519 -N "" -f /root/rogue-ca',
+            "ssh-keygen -q -s /root/rogue-ca -I alice -n alice /root/signed.pub",
+        )
+        rogue = client.succeed("cat /root/rogue-ca.pub").strip()
+        server.succeed(f"rm /etc/ssh/user-ca.pub && echo '{rogue}' > /etc/ssh/user-ca.pub")
+        client.succeed(f"{ssh} -i /root/signed alice@server true")
+        wait_logins('nixhost_ssh_logins_total{user="alice",key="unknown"}', 2)
 
     with subtest("a running or boot system other than the deployed one is reported"):
         current = server.succeed("readlink -f /run/current-system").strip()
