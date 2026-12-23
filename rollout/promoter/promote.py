@@ -405,6 +405,37 @@ def check_passed(repo_name: str, workflow: str, sha: str, cache: dict) -> bool:
     return cache[sha]
 
 
+def lost_runner(repo_name: str, workflow: str, sha: str) -> dict | None:
+    """The commit's newest check run when it failed only because the runner
+    of each job that didn't succeed stopped answering: every such job
+    failed, stopped with a step unfinished or before its first, and has no
+    failed step. GitHub fails a job some minutes after its runner goes
+    silent and leaves its steps as they were, whether GitHub lost the
+    runner or the job ran it out of memory. A job that ran out of time, or
+    was cancelled, ends with another conclusion, and a check that failed on
+    its own merits has a failed step: any of them beside a silent runner
+    makes the run a real failure. None for
+    any other run, one still going, none, or one with more jobs than one
+    page of them holds, which it doesn't judge."""
+    runs = json.loads(gh("api", f"repos/{repo_name}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=1"))["workflow_runs"]
+    if not runs or runs[0]["status"] != "completed" or runs[0]["conclusion"] != "failure":
+        return None
+    run = runs[0]
+    page = json.loads(gh("api", f"repos/{repo_name}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100"))
+    jobs = page["jobs"]
+    if page["total_count"] > len(jobs):
+        return None
+    failed = [j for j in jobs if j["conclusion"] not in ("success", "skipped", "neutral")]
+
+    def lost(job: dict) -> bool:
+        steps = job.get("steps") or []
+        return not any(s["conclusion"] == "failure" for s in steps) and (not steps or any(s["status"] != "completed" for s in steps))
+
+    if not failed or not all(j["conclusion"] == "failure" and lost(j) for j in failed):
+        return None
+    return {"id": run["id"], "attempt": run["run_attempt"], "url": run.get("html_url") or "", "jobs": [j["name"] for j in failed]}
+
+
 # The end of a file's first armored block, whatever its type: comin reads
 # that block alone, and doesn't start when it isn't a public key.
 FIRST_ARMOR = re.compile(r"-----END PGP [A-Z ]+-----")
@@ -768,16 +799,62 @@ class Promoter:
                     seen = {"commit": newer[-1], "since": self.now}
                 self.state["unchecked"] = seen
                 self.unchecked_since = seen["since"]
+                self.lost_runner_notice(newer[0])
             else:
                 self.state.pop("unchecked", None)
+                self.state.pop("lostRunner", None)
             return None if c is None or c in abandoned else c
         before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
         prev = self.repo.read_state(self.branch, before)
         target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
 
+    def lost_runner_notice(self, sha: str) -> None:
+        """A notice, once per run attempt, when the newest source commit's
+        check failed only because its runner stopped answering (lost_runner):
+        no commit rolls until a person re-runs it. From the second attempt
+        on, it asks for the job's memory to be checked first, as a job that
+        runs its runner out of memory fails the same way every time. It only
+        reads, and leaves the wait report() counts as it is; a lookup that
+        fails is logged and posts nothing."""
+        try:
+            lost = lost_runner(self.repo_name, self.plan["checkWorkflow"], sha)
+        except (RuntimeError, ValueError, KeyError, TypeError, IndexError) as err:
+            self.log(f"couldn't tell whether {sha[:12]}'s check lost its runner: {err}")
+            return
+        key = lost and f"{lost['id']}/{lost['attempt']}"
+        if not lost or self.state.get("lostRunner") == key:
+            return
+        self.state["lostRunner"] = key
+        jobs = ", ".join(lost["jobs"])
+        rerun = f"`gh run rerun {lost['id']} --failed -R {self.repo_name}`"
+        if lost["attempt"] == 1:
+            title = f"{sha[:12]}'s check lost its runner"
+            what = (
+                f"The runner of {jobs} stopped answering, and no step failed: GitHub lost the runner, "
+                "or the job ran its own runner out of memory. "
+                f"Until the check passes, {self.env} takes nothing newer. Re-run its failed jobs:\n{rerun}"
+            )
+        else:
+            title = f"{sha[:12]}'s check lost its runner again"
+            what = (
+                f"On attempt {lost['attempt']}, the runner of {jobs} stopped answering again, and no step failed. "
+                "Check the job's memory before another re-run: a job that runs its runner out of memory fails this way every time. "
+                f"Until the check passes, {self.env} takes nothing newer. To re-run its failed jobs:\n{rerun}"
+            )
+        self.say(
+            title,
+            "warning",
+            f"{self.subject(sha)}\n{what}",
+            [("Commit", self.commit(sha)), ("Run", f"[{lost['id']}]({lost['url']})" if lost["url"] else str(lost["id"]))],
+        )
+
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
-        keep = {k: self.state[k] for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "heldSince") if k in self.state}
+        keep = {
+            k: self.state[k]
+            for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "lostRunner", "heldSince")
+            if k in self.state
+        }
         # Each host's "from" is a record for people reading rollout-state; the
         # promoter reads startedAt only to say how long the roll took.
         self.state = {**keep, "target": target, "startedAt": self.now, "baseline": logic.baseline(self.cluster), "hosts": {}, "lane": lane}

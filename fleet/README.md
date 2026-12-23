@@ -122,7 +122,12 @@ checkout.
    attempt goes on the `records` branch (`fleet record show <config>`).
    Then set `"installed": true` in its `host.json` in a pull request: from
    then on the deploy workflow (or `fleet deploy`) moves its branch and the
-   daily jobs build it.
+   daily jobs build it. A fleet whose hosts already run another system and
+   move to their configuration in place, by the fleet's own means, sets
+   `migratesInPlace = true` in `fleet.nix`: its hosts that aren't installed
+   are live machines, and the gate refuses every host, `--facter` and
+   `--reinstall` included, since even `--facter`'s kexec stops whatever
+   the machine runs.
 8. **Check it all.** `fleet doctor --live`, from master's tip (it fails
    in a checkout behind it, whose own pin would run older checks): the
    repository, the secrets (decrypted with your key, never printed; none a
@@ -158,8 +163,9 @@ change any of them later, on its own.
    workflows go: their switches (`*_ENABLED` variables) are `ci.jobs` now,
    and the CI webhook is `CI_WEBHOOK` only.
 5. `fleet same-systems master`: every host `same`. Anything else is a real
-   change; find it before going on. Then `nix flake check`, a pull request,
-   and once it lands, `fleet doctor`.
+   change; find it before going on. Then `nix run --inputs-from . nixos-modules#host-check`
+   (what CI runs: every check, then each installed host's system), a pull
+   request, and once it lands, `fleet doctor`.
 
 ## Keeping up
 

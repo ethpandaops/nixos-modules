@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # stubs and jq filters are single-quoted on purpose
 # The daily jobs (ci/: update-nixpkgs, bump-modules, refresh-keys, cve-scan,
-# kernel-series, nixos-release, and lib.sh's land and propose), host-deploy
-# and fleet-deploy-auto on made-up repositories, with nix, gh, curl and
+# kernel-series, nixos-release, and lib.sh's land and propose), host-deploy,
+# fleet-deploy-auto and update-inputs on made-up repositories, with nix, gh, curl and
 # vulnix stubbed and git recorded, in both places they run:
 # - GitHub Actions (no UPDATER_TASK): each case's git and gh commands are
 #   compared with fixtures/jobs/<case>.gha, which the scripts recorded as
@@ -24,7 +24,7 @@ source "$(dirname "$0")/harness.sh"
 CI=${JOBS_CI:-$ROOT/ci}
 MODES=${JOBS_MODES:-gha updater}
 FIXTURES=$ROOT/tests/fleet/fixtures/jobs
-for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release host-deploy fleet-deploy-auto; do
+for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release host-deploy fleet-deploy-auto update-inputs; do
   { echo "#!$BASH"; echo "set -euo pipefail"; cat "$CI/lib.sh" "$CI/$name.sh"; } >"$BIN/$name"
   chmod +x "$BIN/$name"
 done
@@ -130,6 +130,14 @@ case "$*" in
 "flake update root")
   jq --slurpfile root ../flake.lock '.nodes.nixpkgs = $root[0].nodes.nixpkgs' flake.lock >flake.lock.new
   mv flake.lock.new flake.lock
+  ;;
+# Every input to what $STUB/upstream.json says each one's branch has now
+# ({"<node>": {"rev": ..., "lastModified": ...}}); none moves without it.
+"flake update")
+  if [ -e "$STUB/upstream.json" ]; then
+    jq --slurpfile up "$STUB/upstream.json" '.nodes |= with_entries(if $up[0][.key] then .value.locked += $up[0][.key] else . end)' flake.lock >flake.lock.new
+    mv flake.lock.new flake.lock
+  fi
   ;;
 "flake lock")
   ref=$(grep -o 'nixos-[0-9][0-9]\.[0-9][0-9]' flake.nix | head -n1)
@@ -1443,6 +1451,70 @@ if has gha && [ -z "${JOBS_RECORD:-}" ]; then
   deployed auto-gha gha three alpha bravo
   expect_line auto-gha gha "git $(q push origin "$(at auto-gha three):refs/heads/deploy/alpha")"
   [ "$(git -C "$WORK/auto-gha/gha" rev-parse HEAD)" = "$(at auto-gha three)" ] || fail_case "the checkout isn't at three"
+fi
+
+
+# ---------------------------------------------------------------- update-inputs
+
+if has updater; then
+  # Every input's branch has moved on, to a commit of 2026-11-30.
+  upstream() {
+    jq -n --arg np "$NIXPKGS_NEW" --arg nm "$MODULES_NEW" --argjson t "$("$REAL_DATE" -u -d 2026-11-30T06:00:00Z +%s)" \
+      '{nixpkgs: {rev: $np, lastModified: $t}, "nixos-modules": {rev: $nm, lastModified: $t}}' >"$STUB/upstream.json"
+  }
+  upstream
+
+  case_ "update-inputs under the updater: a branch for the new lock, its pull request linking each input's changes, the older proposal closed and deleted"
+  seed inputs && with_branch inputs update/update-inputs-555555555555 && checkouts inputs
+  older=$(tip inputs refs/heads/update/update-inputs-555555555555)
+  start=$(tip inputs refs/heads/master)
+  run inputs updater 0 update-inputs
+  new=$(git -C "$WORK/inputs/updater" rev-parse HEAD)
+  head=refs/heads/update/update-inputs-$(git -C "$WORK/inputs/updater" rev-parse "$new:flake.lock" | cut -c1-12)
+  expect_line inputs updater "nix $(q flake update)"
+  expect_line inputs updater "updater-push $(q --task daily --ref "$head" --old "$ZERO" --new "$new")"
+  expect_part inputs updater "updater-propose $(q --task daily --head "$head" --base master --title "flake.lock: update inputs" --body-file)"
+  expect_line inputs updater "updater-propose $(q --task daily --close --head refs/heads/update/update-inputs-555555555555 --base master --comment "Superseded by ${head#refs/heads/}.")"
+  expect_line inputs updater "updater-push $(q --task daily --ref refs/heads/update/update-inputs-555555555555 --old "$older" --delete)"
+  [ "$(tip inputs "$head")" = "$new" ] && [ -z "$(tip inputs refs/heads/update/update-inputs-555555555555)" ] ||
+    fail_case "the proposal isn't at the new branch alone"
+  [ "$(tip inputs refs/heads/master)" = "$start" ] || fail_case "master moved"
+  [ "$(git -C "$WORK/inputs/updater" show -s --format=%P "$new")" = "$start" ] || fail_case "the proposal isn't on master's tip"
+  [ "$(git -C "$WORK/inputs/updater" diff --name-only "$start" "$new")" = flake.lock ] || fail_case "the proposal changes more than flake.lock"
+  [ "$(jq -r '.nodes.nixpkgs.locked.rev' <(git -C "$WORK/inputs/updater" show "$new:flake.lock"))" = "$NIXPKGS_NEW" ] ||
+    fail_case "the proposed lock doesn't have nixpkgs' new commit"
+  for want in "- nixpkgs, 2026-11-30: https://github.com/NixOS/nixpkgs/compare/$NIXPKGS_OLD...$NIXPKGS_NEW" \
+    "- nixos-modules, 2026-11-30: https://github.com/ethpandaops/nixos-modules/compare/$MODULES_OLD...$MODULES_NEW"; do
+    grep -qxF -- "$want" "$STUB/proposal-body.md" || fail_case "the pull request has no line $want"
+  done
+  ! grep -q 'Land this as your own signed commit' "$STUB/proposal-body.md" || fail_case "the merge button's pull request says to land it signed"
+
+  case_ "update-inputs --mode pr under the updater, again with the same lock: its branch stays as it is, and its pull request says to land it signed"
+  git -C "$WORK/inputs/updater" checkout -q --detach refs/remotes/origin/master
+  run inputs updater 0 update-inputs --mode pr
+  expect_none inputs updater '^updater-push'
+  expect_part inputs updater "updater-propose $(q --task daily --head "$head" --base master --title "flake.lock: update inputs" --body-file)"
+  [ "$(tip inputs "$head")" = "$new" ] || fail_case "the proposal's branch was rewritten"
+  grep -q 'Land this as your own signed commit' "$STUB/proposal-body.md" || fail_case "the pull request doesn't say how to land it signed"
+
+  case_ "update-inputs under the updater with every input current: its proposals are closed and their branches deleted, and nothing is proposed"
+  rm "$STUB/upstream.json"
+  seed inputs-current && with_branch inputs-current update/update-inputs-555555555555 && checkouts inputs-current
+  older=$(tip inputs-current refs/heads/update/update-inputs-555555555555)
+  run inputs-current updater 0 update-inputs
+  expect_out "every input on master is current"
+  expect_line inputs-current updater "updater-propose $(q --task daily --close --head refs/heads/update/update-inputs-555555555555 --base master --comment "Every input on master is current; nothing to update.")"
+  expect_line inputs-current updater "updater-push $(q --task daily --ref refs/heads/update/update-inputs-555555555555 --old "$older" --delete)"
+  expect_none inputs-current updater '^updater-propose .*--title'
+  [ -z "$(tip inputs-current refs/heads/update/update-inputs-555555555555)" ] || fail_case "the proposal's branch is still there"
+  upstream
+
+  case_ "update-inputs under the updater, as a dry run: succeeds, and nothing moves"
+  seed inputs-dry && checkouts inputs-dry
+  run inputs-dry updater 0 UPDATER_APPLY=0 update-inputs
+  expect_out '"result": ?"dry-run"'
+  [ -z "$(git -C "$WORK/inputs-dry/origin.git" for-each-ref refs/heads/update)" ] || fail_case "a dry run pushed a proposal"
+  rm "$STUB/upstream.json"
 fi
 
 finish

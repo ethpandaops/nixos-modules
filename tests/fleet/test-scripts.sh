@@ -637,7 +637,8 @@ expect_exit 1 fleet-new-host staging d && expect_out 'NixOS release'
 cd "$repo" || exit 1
 cat >"$WORK/doctor-fleet.json" <<'JSON'
 {"name": "blue", "repository": "example/nixos-blue", "repoName": "nixos-blue",
- "environments": [{"name": "production", "enable": true}], "ci": {"writer": "workflows"}}
+ "environments": [{"name": "production", "enable": true}], "ci": {"writer": "workflows"},
+ "migratesInPlace": false}
 JSON
 cat >"$WORK/doctor-inventory.json" <<'JSON'
 {"blue-1": {"name": "blue-1", "env": "production", "installed": true, "address": "192.0.2.10",
@@ -826,7 +827,7 @@ printf '{\n  ethpandaops.network.mac = "02:00:00:00:00:0a"; # REPLACE: the uplin
 echo 'comin-deploy-key: REPLACE' >clusters/production/hosts/h1/secrets.yaml
 printf '{ x = 1; } # REPLACE: another host'"'"'s\n' >clusters/production/hosts/h2/default.nix
 git add -A && git commit -q -m fleet
-jq -n '{repository: "example/nixos-blue", externalChecks: []}' >"$WORK/install-fleet.json"
+jq -n '{repository: "example/nixos-blue", externalChecks: [], migratesInPlace: false}' >"$WORK/install-fleet.json"
 jq -n '{h1: {name: "h1", env: "production", installed: false, address: "198.51.100.7",
   deployKey: "sops", deployBranch: "deploy/h1", ageRecipient: "age1example", secrets: {}}}' >"$WORK/install-inventory.json"
 install_gate() {
@@ -855,5 +856,193 @@ expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'n
 # A host directory holding no secrets.yaml is counted all the same.
 git rm -q clusters/production/hosts/h1/secrets.yaml && git commit -q -m no-secrets
 expect_exit 2 install_gate && expect_out '^PASS .*placeholders' && expect_out 'none in 3 files'
+
+# ---------------------------------------------------------------- fleet install, hosts that migrate in place
+
+# A host that isn't installed, at master's tip, that evaluates and answers
+# as a live machine on another system: every check --facter runs passes,
+# so one go would kexec it. Only fleet.nix's migratesInPlace may stop that.
+git init -q --bare "$WORK/live-origin.git"
+git init -q -b master "$WORK/live"
+cd "$WORK/live" || exit 1
+mkdir -p clusters/production/hosts/h1 "$WORK/live-record" "$WORK/kexec/kexec"
+echo '{ }' >fleet.nix
+echo '{ }' >clusters/production/hosts/h1/default.nix
+printf 'logs/\ninstall-files/\n' >.gitignore
+git add -A && git commit -q -m fleet
+git remote add origin "$WORK/live-origin.git"
+git push -q origin master
+echo 'exec /nix/store/xxx-nixos-system-nixos-installer/init' >"$WORK/kexec/kexec/run"
+tar -czf "$WORK/kexec/nixos-kexec-installer-noninteractive-x86_64-linux.tar.gz" -C "$WORK/kexec" kexec
+stub nix "case \"\$*\" in
+*'eval --raw .#nixosConfigurations.h1.'*) echo /nix/store/xxx-nixos-system-h1.drv ;;
+*'build --no-link --print-out-paths'*) echo $WORK/kexec ;;
+*) exit 1 ;;
+esac"
+stub ssh 'case "${*: -1}" in
+*uname*) echo "Linux 6.8.0 x86_64"; echo "Ubuntu 24.04.1 LTS" ;;
+*readlink*) ;;
+*) echo "Ubuntu 24.04.1 LTS" ;;
+esac'
+stub nixos-anywhere "echo \"\$*\" >>$WORK/nixos-anywhere.log"
+live_fleet() { # <jq filter on fleet.nix's view>
+  jq -n '{repository: "example/nixos-blue", system: "x86_64-linux", externalChecks: [], migratesInPlace: false}' |
+    jq "$1" >"$WORK/live-fleet.json"
+}
+live_inventory() { # <installed>
+  jq -n --argjson i "$1" '{h1: {name: "h1", env: "production", installed: $i, address: "198.51.100.7",
+    deployKey: "sops", deployBranch: "deploy/h1", ageRecipient: "age1example", secrets: {}}}' >"$WORK/live-inventory.json"
+}
+live_install() {
+  env FLEET_FLEET="$WORK/live-fleet.json" FLEET_INVENTORY="$WORK/live-inventory.json" \
+    FLEET_RECORD_DIR="$WORK/live-record" timeout 120 fleet-install h1 --target root@198.51.100.7 "$@"
+}
+
+case_ "install: --facter on a host that isn't installed passes its gate, warns that what the host runs stops, and kexecs it on the go"
+live_fleet . && live_inventory false
+expect_exit 4 live_install --facter && expect_out '^PASS +in-place' && expect_out 'RESULT install h1: PASS, 6 checks' &&
+  expect_out 'Whatever it runs now stops'
+token=$(sed -n 's/.*FLEET_CONFIRM=//p' <<<"$OUT")
+[ -n "$token" ] || fail_case "no token in the request for a go"
+FLEET_CONFIRM=$token expect_exit 0 live_install --facter
+grep -q -- '--phases kexec' "$WORK/nixos-anywhere.log" || fail_case "the go didn't reach nixos-anywhere's kexec"
+rm -f "$WORK/nixos-anywhere.log"
+
+case_ "install: a fleet whose hosts migrate in place refuses --facter with the go given, and nixos-anywhere never runs"
+live_fleet '.migratesInPlace = true'
+FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h1 +in-place ' &&
+  expect_out 'sets migratesInPlace' && expect_no_out 'go given' && expect_no_out '^PASS +in-place'
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
+
+case_ "install: so does the install, and a reinstall of a host that's installed, disks kept or not"
+expect_exit 2 live_install && expect_out '^FAIL +h1 +in-place '
+live_inventory true
+expect_exit 2 live_install --reinstall --keep-disks && expect_out '^FAIL +h1 +in-place '
+expect_exit 2 live_install --reinstall && expect_out '^FAIL +h1 +in-place '
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
+
+case_ "install: a view of fleet.nix without migratesInPlace is unread, not a pass"
+live_fleet 'del(.migratesInPlace)' && live_inventory false
+FLEET_CONFIRM=$token expect_exit 2 live_install --facter && expect_out '^FAIL +h1 +in-place .*couldn.t read it' &&
+  expect_no_out '^PASS +in-place'
+[ ! -e "$WORK/nixos-anywhere.log" ] || fail_case "nixos-anywhere ran: $(cat "$WORK/nixos-anywhere.log")"
+
+# ---------------------------------------------------------------- host-check
+
+# nix for host-check: flake check passes unless flake-check-fails exists, the
+# installed hosts are $STUB/build, a host's system evaluates unless
+# eval-fails.<host> exists, or is killed if eval-killed.<host> does (each
+# evaluation logs its host and how many ran at once), and builds are
+# logged unless build-fails exists.
+cd "$repo" || exit 1
+stub nix '
+case "$*" in
+"eval --json .#nixosConfigurations --apply builtins.attrNames") cat "$STUB/hosts.json" ;;
+"flake check -L") [ ! -e "$STUB/flake-check-fails" ] || { echo "error: a check failed" >&2; exit 1; } ;;
+"eval --raw .#ci.build") cat "$STUB/build" ;;
+"eval --raw .#nixosConfigurations."*)
+  h=${3#.#nixosConfigurations.}; h=${h%%.*}
+  [ ! -e "$STUB/eval-killed.$h" ] || kill -9 $$
+  mkdir "$STUB/running.$h"
+  echo "$h $(find "$STUB" -maxdepth 1 -name "running.*" | wc -l)" >>"$STUB/evals"
+  sleep 0.2
+  rmdir "$STUB/running.$h"
+  [ ! -e "$STUB/eval-fails.$h" ] || { echo "error: assertion failed for $h" >&2; exit 1; }
+  printf "/nix/store/xxx-nixos-system-%s.drv" "$h" ;;
+"build -L --no-link "*)
+  [ ! -e "$STUB/build-fails" ] || { echo "error: a builder failed" >&2; exit 1; }
+  shift 3 && echo "$*" >>"$STUB/builds" ;;
+*) echo "nix stub: no answer for $*" >&2; exit 1 ;;
+esac'
+host_check() { # <installed hosts>: a fresh run's state, then host-check
+  rm -f "$STUB"/evals "$STUB"/builds "$STUB"/flake-check-fails "$STUB"/eval-fails.* "$STUB"/eval-killed.* "$STUB"/build-fails
+  echo '["a", "b", "c"]' >"$STUB/hosts.json"
+  printf '%s' "$1" >"$STUB/build"
+}
+drv_of() { echo "/nix/store/xxx-nixos-system-$1.drv^*"; }
+
+case_ "host-check: each installed host's system evaluates in a process of its own, then they all build in one go"
+host_check "a b c"
+expect_exit 0 host-check --hosts "a b c" && expect_out "3 installed hosts' systems evaluate" &&
+  expect_out 'built the systems of 3 installed hosts'
+[ "$(cut -d' ' -f1 "$STUB/evals" | sort | tr '\n' ' ')" = "a b c " ] || fail_case "evaluated $(cat "$STUB/evals")"
+[ "$(cat "$STUB/builds")" = "$(drv_of a) $(drv_of b) $(drv_of c)" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: no more evaluations at once than it has CPUs"
+host_check "a b c d e"
+stub nproc 'echo 2'
+expect_exit 0 host-check
+most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
+[ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
+rm -f "$BIN/nproc"
+
+case_ "host-check: in a container, its cgroups' memory limit and CPU quota bound the evaluations at once"
+# A machine with 16 CPUs and 64 GiB free, and the container's cgroup
+# below a pod's, which has 3 GiB left: two evaluations fit.
+fake_root=$WORK/root
+mkdir -p "$fake_root/proc/self" "$fake_root/sys/fs/cgroup/pod/runner"
+echo "MemAvailable:   67108864 kB" >"$fake_root/proc/meminfo"
+echo "0::/pod/runner" >"$fake_root/proc/self/cgroup"
+echo max >"$fake_root/sys/fs/cgroup/pod/runner/memory.max"
+echo 0 >"$fake_root/sys/fs/cgroup/pod/runner/memory.current"
+echo 4294967296 >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo 1073741824 >"$fake_root/sys/fs/cgroup/pod/memory.current"
+stub nproc 'echo 16'
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+most=$(cut -d' ' -f2 "$STUB/evals" | sort -n | tail -n 1)
+[ "$most" = 2 ] || fail_case "at most $most at once, want 2: $(cat "$STUB/evals")"
+# A CPU quota of one and a half CPUs, and no memory limit: two at once.
+echo max >"$fake_root/sys/fs/cgroup/pod/memory.max"
+echo "150000 100000" >"$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 2 at a time"
+# Outside any cgroup limit, the machine's: 16 CPUs, 64 GiB, so all five.
+rm "$fake_root/sys/fs/cgroup/pod/runner/cpu.max"
+host_check "a b c d e"
+HOST_CHECK_ROOT=$fake_root expect_exit 0 host-check && expect_out "evaluate, 16 at a time"
+rm -f "$BIN/nproc"
+
+case_ "host-check: a system that doesn't evaluate fails the check, says which and why, and nothing builds"
+host_check "a b c"
+touch "$STUB/eval-fails.b"
+expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'assertion failed for b' &&
+  expect_out "1 of 3 installed hosts' systems don't evaluate" && expect_no_out '^FAILED +[ac]'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a killed evaluation fails the check and says it was killed"
+host_check "a b c"
+touch "$STUB/eval-killed.b"
+expect_exit 1 host-check && expect_out '^FAILED +b' && expect_out 'killed by signal 9 \(exit status 137\)' &&
+  expect_no_out '^FAILED +[ac]'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: a system that fails to build fails the check"
+host_check "a b c"
+touch "$STUB/build-fails"
+expect_exit nonzero host-check && expect_out 'a builder failed' && expect_no_out 'built the systems'
+
+case_ "host-check: a failed flake check stops it before any system"
+host_check "a b c"
+touch "$STUB/flake-check-fails"
+expect_exit nonzero host-check
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
+
+case_ "host-check: an installed-host list that can't be read fails, not a pass with nothing built"
+host_check "a b c"
+rm -f "$STUB/build"
+expect_exit nonzero host-check && expect_no_out 'no host is installed'
+[ ! -e "$STUB/builds" ] || fail_case "built $(cat "$STUB/builds")"
+
+case_ "host-check: with no host installed, no system builds, and it says so"
+host_check ""
+expect_exit 0 host-check && expect_out 'no host is installed yet'
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
+
+case_ "host-check: a host repository that isn't a fleet's builds only its flake checks"
+host_check "a b c"
+git init -q -b master "$WORK/single"
+expect_exit 0 bash -c "cd '$WORK/single' && host-check"
+[ ! -e "$STUB/evals" ] || fail_case "evaluated $(cat "$STUB/evals")"
 
 finish

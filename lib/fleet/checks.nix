@@ -1,5 +1,8 @@
 # A fleet's flake checks (lib.mkFleet), which its check workflow builds with
-# `nix flake check`. The fleet adds its own in checks.nix at its root.
+# `nix flake check`. The fleet adds its own in checks.nix at its root. The
+# installed hosts' systems aren't among them: host-check (ci/host-check.sh)
+# evaluates each in a process of its own, and in one evaluator they'd all
+# stay in memory at once.
 #
 # Each fails when it can't read what it checks: a missing or unparsable
 # file, an empty list where something should be, a tool that didn't run.
@@ -308,12 +311,7 @@ let
       in
       assert lib.assertMsg covered "rollout/plan.nix leaves a host out of the waves, or lists one twice";
       pkgs.writeText "rollout-plan.json" (builtins.toJSON rolloutPlan);
-  }
-  # Each installed host's whole system, as comin builds it, which includes
-  # sops-nix's check that every secret it declares is in its file.
-  // lib.mapAttrs' (
-    name: _: lib.nameValuePair "system-${name}" hosts.${name}.config.system.build.toplevel
-  ) (lib.filterAttrs (_: i: i.installed) inventory);
+  };
 
   clash = lib.intersectLists (lib.attrNames shared) (lib.attrNames own);
 in

@@ -90,7 +90,7 @@ A host repo's workflows call the reusable ones here, pinned by commit:
 
 | Workflow | What it does |
 | --- | --- |
-| `host-check.yaml` | the repo configures exactly the listed hosts, then `nix flake check` |
+| `host-check.yaml` | the repo configures exactly the listed hosts, then `nix flake check`, then each installed host's system in a fleet repository, each evaluated in a process of its own |
 | `host-deploy.yaml` | builds a host at a commit whose check passed and fast-forwards the branch comin pulls |
 | `host-update-nixpkgs.yaml` | moves nixpkgs to the newest channel release at least a day old |
 | `host-refresh-keys.yaml` | refreshes `keys/<login>.keys` from GitHub for the people already listed: a key gone from GitHub goes at once, a new one waits in a pull request for a person; with a webhook notice |
@@ -208,6 +208,31 @@ A flake below the repository's root that takes the root as a relative path
 input repeats the root's pins in its own lock. update-nixpkgs, bump-modules
 and nixos-release move that lock in the same commit, so the task's `paths`
 need it too.
+
+`update-inputs` is a task's job only: it updates every input of the
+repository's flake (`nix flake update`) and proposes the new `flake.lock`
+against the default branch, one branch per lock
+(`update/update-inputs-<12 characters of the lock's blob id>`), with a link
+to each input's upstream changes. The merge button lands it once check
+passes, or with `--mode pr` a person's own signed commit, as the pull
+request then says. A run that proposes another lock closes the older
+proposals and deletes their branches, and one with every input current
+closes them all.
+Its task needs only the proposal prefix in `refs` and `flake.lock` in
+`paths`; the pusher refuses a lock that adds or removes a node, as when an
+input's own inputs change upstream, which leaves that update to a person.
+A task runs the host's own copy, at this module's revision, on whichever
+repository it governs:
+
+```nix
+tasks.update-inputs = {
+  command = [ (lib.getExe config.ethpandaops.updater.jobs.update-inputs) ];
+  schedule = "Mon 03:23";
+  refs = [ "refs/heads/update/*" ];
+  proposalPrefix = "refs/heads/update/";
+  paths = [ "flake.lock" ];
+};
+```
 
 In a fleet repository, bump-modules proposes instead of landing, in either
 place, when the new nixos-modules changes what `lib.mkFleet` generates
@@ -335,7 +360,13 @@ writes to a cluster: comin applies the commit, and kured drains and reboots.
 A run that moves anything (`--apply`) needs a webhook for its notices
 (`ROLLOUT_DISCORD_WEBHOOK`, host-promote's `discord-webhook`) and refuses to
 start without one; `ROLLOUT_RUN_URL` gives the notices a link to the run's
-log where it isn't a GitHub Actions run.
+log where it isn't a GitHub Actions run. When the source branch's newest
+commit failed its check only because the runner of each job that didn't
+succeed stopped answering (no step failed, and one never finished), a notice
+says so, once per attempt, with the `gh run rerun <run> --failed` command for
+a person to run: GitHub lost the runner, or the job ran it out of memory, so
+from the second attempt on it asks for the job's memory to be checked first.
+The promoter only reads GitHub.
 
 - **Where a host stands:** `ethpandaops.rollout.{group,canary,lead}` and
   `ethpandaops.host.environment`. The fleet's flake exports

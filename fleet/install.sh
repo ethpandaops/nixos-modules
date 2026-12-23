@@ -15,14 +15,15 @@
 #                     goes unless --keep-disks)
 #   --keep-disks      disko mounts the disks as they are instead of wiping them
 #
-# The gate checks, without changing anything: the checkout is master's tip
-# and clean, its check passed, the host evaluates, its host key in
-# install-files/ is the one its secrets are encrypted to, every secret it
-# reads is there and none is a placeholder (decrypted with your key), its
-# deploy key is on GitHub, fleet.nix's external checks pass for it, and the
-# target answers. Each check that can't read what it
-# checks fails. Exit statuses as lib.sh's: 4 is waiting for the go, which a
-# person gives with FLEET_CONFIRM.
+# The gate checks, without changing anything: fleet.nix doesn't say its
+# hosts migrate in place (migratesInPlace: then it refuses every host, as
+# each is a live machine), the checkout is master's tip and clean, its check
+# passed, the host evaluates, its host key in install-files/ is the one its
+# secrets are encrypted to, every secret it reads is there and none is a
+# placeholder (decrypted with your key), its deploy key is on GitHub,
+# fleet.nix's external checks pass for it, and the target answers. Each
+# check that can't read what it checks fails. Exit statuses as lib.sh's: 4
+# is waiting for the go, which a person gives with FLEET_CONFIRM.
 #
 # The installer, which nixos-anywhere hands the host's private key, is
 # nixos-images' kexec installer from a pinned commit, built here and
@@ -84,6 +85,24 @@ lock_take "install-$cfg"
 trap lock_release EXIT
 
 # ---------------------------------------------------------------- the gate
+
+# A fleet whose hosts migrate in place has no empty machine for this to
+# install: each runs another system, live, until it's moved over, and even
+# --facter's kexec stops it.
+not_in_place() {
+  case "$(jq -c .migratesInPlace "$FLEET_FLEET")" in
+  false) echo "fleet.nix's migratesInPlace is false: fleet install sets its hosts up" ;;
+  true)
+    echo "fleet.nix sets migratesInPlace: $cfg moves to its configuration in place, by the fleet's own means"
+    echo "fix: migrate it the fleet's way; fleet install would stop what it runs (--facter too) or wipe its disks"
+    return 1
+    ;;
+  *)
+    echo "couldn't read migratesInPlace in fleet.nix (nix eval .#fleet)"
+    return 2
+    ;;
+  esac
+}
 
 at_master() {
   git fetch -q origin +refs/heads/master:refs/remotes/origin/master || {
@@ -385,6 +404,7 @@ deploy_branch() {
 }
 
 gate_start install "$cfg"
+check in-place "the fleet's hosts don't migrate in place (fleet.nix migratesInPlace)" not_in_place
 check checkout "the checkout is master's tip, clean" at_master
 check host "$cfg may be installed" not_installed
 check evaluates "$cfg's system evaluates" evaluates
@@ -419,7 +439,7 @@ args=(--flake ".#$cfg" --target-host "$target" --kexec "$kexec")
 
 if [ "$facter" = 1 ]; then
   confirm "$(confirm_token facter "$cfg" "$target")" \
-    "Kexec $target ($os) into the installer, in RAM, and write its hardware report to $dir/facter.json. Its disks aren't touched; it stays in the installer until the install or a reset."
+    "Kexec $target ($os) into the installer, in RAM, and write its hardware report to $dir/facter.json. Whatever it runs now stops; its disks aren't touched, and it stays in the installer until the install or a reset."
   say "nixos-anywhere: kexec and the hardware report"
   nixos-anywhere "${args[@]}" --phases kexec --generate-hardware-config nixos-facter "$dir/facter.json" || exit 1
   record_outcome "hardware report written to $dir/facter.json; the target is in the installer"

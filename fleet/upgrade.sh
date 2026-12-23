@@ -61,5 +61,5 @@ if [ "${#written[@]}" = 0 ]; then
 else
   echo "in step with nixos-modules ${rev:0:12} now; written:"
   printf '  %s\n' "${written[@]}"
-  echo "Review git diff, run nix flake check, and commit."
+  echo "Review git diff, run nix run --inputs-from . nixos-modules#host-check (what CI runs), and commit."
 fi
