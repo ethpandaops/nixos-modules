@@ -2,7 +2,7 @@
 # shellcheck disable=SC2016 # stubs and jq filters are single-quoted on purpose
 # The daily jobs (ci/: update-nixpkgs, bump-modules, refresh-keys, cve-scan,
 # kernel-series, nixos-release, and lib.sh's land and propose), host-deploy,
-# fleet-deploy-auto and update-inputs on made-up repositories, with nix, gh, curl and
+# fleet-deploy-auto, update-inputs and land-updates on made-up repositories, with nix, gh, curl and
 # vulnix stubbed and git recorded, in both places they run:
 # - GitHub Actions (no UPDATER_TASK): each case's git and gh commands are
 #   compared with fixtures/jobs/<case>.gha, which the scripts recorded as
@@ -24,7 +24,7 @@ source "$(dirname "$0")/harness.sh"
 CI=${JOBS_CI:-$ROOT/ci}
 MODES=${JOBS_MODES:-gha updater}
 FIXTURES=$ROOT/tests/fleet/fixtures/jobs
-for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release host-deploy fleet-deploy-auto update-inputs; do
+for name in update-nixpkgs bump-modules refresh-keys cve-scan kernel-series nixos-release host-deploy fleet-deploy-auto update-inputs land-updates; do
   { echo "#!$BASH"; echo "set -euo pipefail"; cat "$CI/lib.sh" "$CI/$name.sh"; } >"$BIN/$name"
   chmod +x "$BIN/$name"
 done
@@ -1515,6 +1515,108 @@ if has updater; then
   expect_out '"result": ?"dry-run"'
   [ -z "$(git -C "$WORK/inputs-dry/origin.git" for-each-ref refs/heads/update)" ] || fail_case "a dry run pushed a proposal"
   rm "$STUB/upstream.json"
+fi
+
+# ----------------------------------------------------------------- land-updates
+
+if has updater; then
+  # lock_branch <case> <job-target> [file]: a proposal as a job makes one, a
+  # commit on master that moves the lock, and with a file that too.
+  lock_branch() {
+    local src=$WORK/$1/src
+    git -C "$src" switch -q -c "update/$2" master
+    jq --arg rev "$NIXPKGS_NEW" '.nodes.nixpkgs.locked.rev = $rev' "$src/flake.lock" >"$src/flake.lock.new"
+    mv "$src/flake.lock.new" "$src/flake.lock"
+    [ -z "${3:-}" ] || echo more >"$src/$3"
+    git -C "$src" add -A
+    git -C "$src" commit -q -m "$2"
+    git -C "$src" push -q "$WORK/$1/origin.git" "update/$2"
+    git -C "$src" switch -q master
+  }
+  # runs <workflow:event:number:status:conclusion>...: what GitHub says ran.
+  runs() {
+    api repos/example/fleet-a/actions/runs "$(printf '%s\n' "$@" | jq -Rnc '[inputs | split(":")
+      | {path: ".github/workflows/\(.[0]).yaml", event: .[1], run_number: (.[2] | tonumber), run_attempt: 1, status: .[3], conclusion: (.[4] | select(. != "") // null)}]
+      | {total_count: length, workflow_runs: .}')"
+  }
+  land=(land-updates --jobs "update-nixpkgs bump-modules")
+  bump=update/bump-modules-666666666666
+  # stays <case> <output>: the run succeeds, says why, and moves nothing.
+  stays() {
+    local master proposal
+    master=$(tip "$1" refs/heads/master) proposal=$(tip "$1" "refs/heads/$bump")
+    run "$1" updater 0 "${land[@]}"
+    expect_out "$2"
+    expect_none "$1" updater '^updater-push'
+    [ "$(tip "$1" refs/heads/master)" = "$master" ] && [ "$(tip "$1" "refs/heads/$bump")" = "$proposal" ] || fail_case "something moved"
+  }
+
+  case_ "land-updates: a proposal whose checks passed becomes master's tip, the same commit, and its branch goes"
+  seed land && lock_branch land bump-modules-666666666666 && checkouts land
+  start=$(tip land refs/heads/master) head=$(tip land "refs/heads/$bump")
+  runs check:push:1:completed:success check:pull_request:2:completed:success deploy:push:1:completed:skipped
+  run land updater 0 "${land[@]}"
+  expect_line land updater "updater-push $(q --task daily --ref refs/heads/master --old "$start" --new "$head")"
+  expect_line land updater "updater-push $(q --task daily --ref "refs/heads/$bump" --old "$head" --delete)"
+  [ "$(tip land refs/heads/master)" = "$head" ] && [ -z "$(tip land "refs/heads/$bump")" ] || fail_case "master isn't the proposal's commit alone"
+
+  seed waits && lock_branch waits bump-modules-666666666666 && checkouts waits
+  case_ "land-updates: nothing lands before check has run"
+  runs image:push:1:completed:success
+  stays waits "its checks are pending"
+  case_ "land-updates: nothing lands while another workflow still runs"
+  runs check:push:1:completed:success image:push:1:in_progress:
+  stays waits "its checks are pending"
+  case_ "land-updates: nothing lands when check failed for one event and passed for the other"
+  runs check:push:1:completed:failure check:pull_request:2:completed:success
+  stays waits "its checks are failed"
+  case_ "land-updates: nothing lands when a workflow beside check was cancelled"
+  runs check:push:1:completed:success image:push:1:completed:cancelled
+  stays waits "its checks are failed"
+  case_ "land-updates: a check that failed and then passed again counts as passed, but a proposal a person closed stays"
+  runs check:push:1:completed:failure check:push:2:completed:success
+  touch "$STUB/proposal-closed"
+  stays waits "a person closed it"
+  rm "$STUB/proposal-closed"
+  case_ "land-updates: GitHub not answering fails the run and lands nothing"
+  touch "$STUB/api/repos_example_fleet-a_actions_runs.json.fail"
+  run waits updater 1 "${land[@]}"
+  expect_none waits updater '^updater-push'
+  rm "$STUB/api/repos_example_fleet-a_actions_runs.json.fail"
+  case_ "land-updates: a dry run succeeds and moves nothing"
+  run waits updater 0 UPDATER_APPLY=0 "${land[@]}"
+  expect_out '"result": ?"dry-run"'
+  [ -n "$(tip waits "refs/heads/$bump")" ] || fail_case "a dry run deleted the proposal"
+
+  runs check:push:1:completed:success
+  case_ "land-updates: a proposal that changes more than locks waits for a person"
+  seed extra && lock_branch extra bump-modules-666666666666 hosts/b.nix && checkouts extra
+  stays extra "changes more than flake.lock"
+  case_ "land-updates: a proposal somebody added to waits for a person"
+  seed added && lock_branch added bump-modules-666666666666
+  git -C "$WORK/added/src" switch -q "$bump" && jq .version=8 "$WORK/added/src/flake.lock" >"$WORK/added/lock" && cp "$WORK/added/lock" "$WORK/added/src/flake.lock"
+  git -C "$WORK/added/src" commit -qam more && git -C "$WORK/added/src" push -q "$WORK/added/origin.git" "$bump"
+  checkouts added
+  stays added "isn't one commit"
+  case_ "land-updates: another job's proposal, and one whose name only starts like the job's, wait for a person"
+  seed other-jobs && lock_branch other-jobs kernel-series-7_3 && lock_branch other-jobs bump-modules-extra-1 && checkouts other-jobs
+  stays other-jobs "nothing to land"
+
+  case_ "land-updates: a proposal master has moved past is closed and deleted, for its job to propose again"
+  seed behind && lock_branch behind bump-modules-666666666666
+  echo more >"$WORK/behind/src/README" && git -C "$WORK/behind/src" add -A && git -C "$WORK/behind/src" commit -qm more && git -C "$WORK/behind/src" push -q "$WORK/behind/origin.git" master
+  checkouts behind
+  start=$(tip behind refs/heads/master)
+  run behind updater 0 "${land[@]}"
+  expect_out "is behind master"
+  expect_part behind updater "updater-propose $(q --task daily --close --head "refs/heads/$bump" --base master --comment)"
+  [ "$(tip behind refs/heads/master)" = "$start" ] && [ -z "$(tip behind "refs/heads/$bump")" ] || fail_case "master moved, or the proposal is still there"
+
+  case_ "land-updates: of two that passed, one lands, the first job's"
+  seed two && lock_branch two bump-modules-666666666666 && lock_branch two update-nixpkgs-444444444444 && checkouts two
+  head=$(tip two refs/heads/update/update-nixpkgs-444444444444)
+  run two updater 0 "${land[@]}"
+  [ "$(tip two refs/heads/master)" = "$head" ] && [ -n "$(tip two "refs/heads/$bump")" ] || fail_case "not exactly update-nixpkgs' proposal landed"
 fi
 
 finish

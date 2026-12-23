@@ -234,6 +234,24 @@ tasks.update-inputs = {
 };
 ```
 
+`land-updates` is a task's job only too, for a repository whose daily jobs
+run with `--mode pr`: it lands the lock-file proposals of the jobs it's given
+once every workflow run on them has passed, by fast-forwarding the default
+branch to that very commit. (`--mode push` lands an update before its check
+has run.) A proposal that changes anything but `flake.lock` files, that
+somebody added a commit to, or that somebody closed stays for a person, and
+one the default branch has moved past is closed for its job to propose again:
+
+```nix
+tasks.land-updates = {
+  command = [ (lib.getExe config.ethpandaops.updater.jobs.land-updates) "--jobs" "update-nixpkgs bump-modules" ];
+  schedule = "*:0/15";
+  refs = [ "refs/heads/master" "refs/heads/update/*" ];
+  proposalPrefix = "refs/heads/update/";
+  paths = [ "flake.lock" ];
+};
+```
+
 In a fleet repository, bump-modules proposes instead of landing, in either
 place, when the new nixos-modules changes what `lib.mkFleet` generates
 (`checks.workflows` or `checks.agents` would fail): a job can't push
