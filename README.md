@@ -430,8 +430,8 @@ The promoter only reads GitHub.
   otherwise skip. One that isn't installed yet has no branch to look for.
 - **Between environments:** a later one takes a commit only after the one
   before converged on it and its promote soak passed for the worst class
-  across both; a commit that changes it more than the one before saw, in
-  every roll since the commit the later one is on, waits
+  across both; a commit that brings it a change the one before didn't
+  try, such as a kernel parameter set for the later one alone, waits
   for `approve`, and so does every commit for an environment listed in
   `approveEvery`. A commit the one before halted on after staging it waits
   until that ends, and one a person abandoned there is taken only as part of
