@@ -1624,6 +1624,7 @@ class Task(Stubbed):
             remote="origin",
             plan="rolloutPlan",
             max_steps=60,
+            no_new_target=False,
             eval_batch=10,
         )
         out = io.StringIO()
