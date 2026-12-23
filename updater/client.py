@@ -25,7 +25,8 @@ can't be opened the issue that proposes it (its text from
 --issue-body-file, by default the body); or with --close, to close R's
 open pull request or issue with the comment; or with --find, to say which
 pull request or issue is open for R, if any (action "found" with its kind
-and number, or "none"), changing nothing, with the apply off too. It
+and number, or "none"), and which pull request from R a person closed
+unmerged ("declined"), changing nothing, with the apply off too. It
 prints the answer and exits 0 when it was done or would have been
 (dry-run), 1 when it was refused or failed; the answer goes to
 $UPDATER_ANSWERS too, but for --find's, which changes nothing.
