@@ -26,9 +26,9 @@
 # checks, once, no retry, no rollback), write /run/nixhost/checks/status.json:
 # revision, system, phase (deploy, boot or periodic), updatedAt, since (the
 # later of the boot and the deploy of the running system), checks.<name>
-# (kind, outside, ok, since: when its result last changed, failingFor: how
-# many seconds it has failed until it passed for its timeout in a row,
-# message, timeout), health (ok or failed) and readiness (ok, every readiness check
+# (kind, outside, ok, since: when its result last changed, message, timeout,
+# and a readiness check's failingFor: how many seconds it has failed, until
+# it has passed for its timeout in a row), health (ok or failed) and readiness (ok, every readiness check
 # passes; failed, one fails and has for its timeout; pending
 # otherwise).
 # Metrics, in nixhost_checks.prom: nixhost_check_ok{check,kind},

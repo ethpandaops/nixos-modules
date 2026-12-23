@@ -102,22 +102,23 @@ write_status() {
       | (map({key: .name, value: .}) | from_entries) as $results
       | ($prev.checks // {}) as $old
       # The boot time in /proc/stat moves by a second or so with the clock.
-      | (if $prev.system == $system and (($prev.since - $since) | fabs) < 60 then $now - $prev.updatedAt else null end) as $passed
+      | (if $prev.system == $system and ((($prev.since // 0) - $since) | fabs) < 60 then $now - ($prev.updatedAt // $now) else null end) as $passed
       | ([$configured[] | select($results[.name] != null)
           | . as $c | $results[$c.name] as $r | $old[$c.name] as $o
           | (if $o != null and $o.ok == $r.ok then ($o.since // $now) else $now end) as $from
           | (if $passed == null then null else $o.failingFor end) as $failed
-          | {key: $c.name, value: {
+          | {key: $c.name, value: ({
               kind: $c.kind,
               outside: $c.outside,
               ok: $r.ok,
               since: $from,
-              failingFor: (
-                if $r.ok then (if $failed != null and $now - $from < $c.timeout then $failed else null end)
-                elif $failed == null then 0
-                else $failed + $passed end),
               message: $r.message,
-              timeout: $c.timeout}}]
+              timeout: $c.timeout}
+              + if $c.kind == "readiness" then {failingFor: (
+                  if $r.ok then (if $failed != null and $now - $from < $c.timeout then $failed else null end)
+                  elif $failed == null then 0
+                  else $failed + $passed end)}
+                else {} end)}]
         | from_entries) as $checks
       | [$configured[] | select(.kind == "readiness")] as $readiness
       | {revision: $revision, system: $system, phase: $phase, updatedAt: $now, since: $since,
