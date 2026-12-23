@@ -198,11 +198,26 @@ in
           assert metric('nixhost_check_ok{check="ready-web",kind="readiness"}') == "1"
 
       with subtest("a readiness check that starts failing long after the deploy is pending until it has failed for its timeout"):
+          steady = lambda _: periodic()["checks"]["ready-file"]["failingFor"] is None
+          retry(steady, timeout_seconds=90)
           machine.succeed("rm /run/ready")
           assert periodic()["readiness"] == "pending"
           retry(lambda _: periodic()["readiness"] == "failed", timeout_seconds=90)
           machine.succeed("touch /run/ready")
           assert periodic()["readiness"] == "ok"
+
+      with subtest("a readiness check that keeps flipping fails in the end, though it never fails for its timeout at once"):
+          retry(steady, timeout_seconds=90)
+          verdicts = []
+          for _ in range(12):
+              machine.succeed("rm /run/ready")
+              verdicts.append(periodic()["readiness"])
+              machine.succeed("touch /run/ready")
+              assert periodic()["readiness"] == "ok"
+              if verdicts[-1] == "failed":
+                  break
+              time.sleep(8)
+          assert verdicts[0] == "pending" and verdicts[-1] == "failed", verdicts
           assert metric('nixhost_checks_readiness{verdict="ok"}') == "1"
 
       with subtest("the periodic run reports a failing health check, once, without rolling anything back"):
