@@ -282,7 +282,8 @@ jq -nc --arg result "$result" --arg ref "$ref" --arg old "$old" --arg new "${new
   '{result: $result, updates: [{ref: $ref, old: $old, new: $new, delete: $delete, proposal: ($ref | startswith("refs/heads/update/"))}]}'
 EOF
 # --find answers with the proposal's pull request open, or with none when
-# $STUB/proposal-closed says a person closed it, or with the pusher's refusal
+# $STUB/proposal-closed says a person closed it, with that pull request as
+# declined when $STUB/declined names it, or with the pusher's refusal
 # when $STUB/find-refused exists; whatever the apply, as the pusher does.
 stub_file updater-propose <<'EOF'
 { printf updater-propose; printf ' %q' "$@"; echo; } >>"$JOB_LOG"
@@ -300,7 +301,8 @@ while [ "$#" -gt 0 ]; do
 done
 if $find; then
   if [ -e "$STUB/find-refused" ]; then echo '{"result": "refused", "reasons": ["refused by the test"]}' && exit 1; fi
-  if [ -e "$STUB/proposal-closed" ]; then echo '{"result": "ok", "action": "none"}'; else echo '{"result": "ok", "action": "found", "kind": "pull request", "number": 7}'; fi
+  if [ -e "$STUB/proposal-closed" ]; then echo '{"result": "ok", "action": "none"}'; else echo '{"result": "ok", "action": "found", "kind": "pull request", "number": 7}'; fi |
+    jq -c --arg declined "$(cat "$STUB/declined" 2>/dev/null)" 'if $declined == "" then . else .declined = ($declined | tonumber) end'
   exit 0
 fi
 if [ "$UPDATER_APPLY" = 1 ]; then echo '{"result": "ok", "action": "opened"}'; else echo '{"result": "dry-run"}'; fi
@@ -1539,7 +1541,7 @@ if has updater; then
       | {path: ".github/workflows/\(.[0]).yaml", event: .[1], run_number: (.[2] | tonumber), run_attempt: 1, status: .[3], conclusion: (.[4] | select(. != "") // null)}]
       | {total_count: length, workflow_runs: .}')"
   }
-  land=(land-updates --jobs "update-nixpkgs bump-modules")
+  land=(land-updates --jobs "update-nixpkgs bump-modules" --workflows "check.yaml image.yaml")
   bump=update/bump-modules-666666666666
   # stays <case> <output>: the run succeeds, says why, and moves nothing.
   stays() {
@@ -1554,7 +1556,7 @@ if has updater; then
   case_ "land-updates: a proposal whose checks passed becomes master's tip, the same commit, and its branch goes"
   seed land && lock_branch land bump-modules-666666666666 && checkouts land
   start=$(tip land refs/heads/master) head=$(tip land "refs/heads/$bump")
-  runs check:push:1:completed:success check:pull_request:2:completed:success deploy:push:1:completed:skipped
+  runs check:push:1:completed:success check:pull_request:2:completed:success image:push:1:completed:success deploy:push:1:completed:skipped
   run land updater 0 "${land[@]}"
   expect_line land updater "updater-push $(q --task daily --ref refs/heads/master --old "$start" --new "$head")"
   expect_line land updater "updater-push $(q --task daily --ref "refs/heads/$bump" --old "$head" --delete)"
@@ -1573,11 +1575,23 @@ if has updater; then
   case_ "land-updates: nothing lands when a workflow beside check was cancelled"
   runs check:push:1:completed:success image:push:1:completed:cancelled
   stays waits "its checks are failed"
-  case_ "land-updates: a check that failed and then passed again counts as passed, but a proposal a person closed stays"
-  runs check:push:1:completed:failure check:push:2:completed:success
+  case_ "land-updates: nothing lands when a workflow it names never started, however long check has passed"
+  runs check:push:1:completed:success
+  stays waits "its checks are pending"
+  case_ "land-updates: a target whose pull request a person closed stays theirs, also once it's proposed again"
+  runs check:push:1:completed:failure check:push:2:completed:success image:push:1:completed:success
+  echo 5 >"$STUB/declined"
+  stays waits "a person closed pull request #5"
   touch "$STUB/proposal-closed"
-  stays waits "a person closed it"
+  stays waits "a person closed pull request #5"
+  rm "$STUB/declined"
+  stays waits "isn't proposed"
   rm "$STUB/proposal-closed"
+  case_ "land-updates: the pusher not saying who closed what fails the run and lands nothing"
+  touch "$STUB/find-refused"
+  run waits updater 1 "${land[@]}"
+  expect_none waits updater '^updater-push'
+  rm "$STUB/find-refused"
   case_ "land-updates: GitHub not answering fails the run and lands nothing"
   touch "$STUB/api/repos_example_fleet-a_actions_runs.json.fail"
   run waits updater 1 "${land[@]}"
@@ -1588,7 +1602,7 @@ if has updater; then
   expect_out '"result": ?"dry-run"'
   [ -n "$(tip waits "refs/heads/$bump")" ] || fail_case "a dry run deleted the proposal"
 
-  runs check:push:1:completed:success
+  runs check:push:1:completed:success image:push:1:completed:success
   case_ "land-updates: a proposal that changes more than locks waits for a person"
   seed extra && lock_branch extra bump-modules-666666666666 hosts/b.nix && checkouts extra
   stays extra "changes more than flake.lock"
@@ -1602,10 +1616,13 @@ if has updater; then
   seed other-jobs && lock_branch other-jobs kernel-series-7_3 && lock_branch other-jobs bump-modules-extra-1 && checkouts other-jobs
   stays other-jobs "nothing to land"
 
-  case_ "land-updates: a proposal master has moved past is closed and deleted, for its job to propose again"
+  case_ "land-updates: a proposal master has moved past stays when a person closed its pull request, and is otherwise closed and deleted, for its job to propose again"
   seed behind && lock_branch behind bump-modules-666666666666
   echo more >"$WORK/behind/src/README" && git -C "$WORK/behind/src" add -A && git -C "$WORK/behind/src" commit -qm more && git -C "$WORK/behind/src" push -q "$WORK/behind/origin.git" master
   checkouts behind
+  echo 5 >"$STUB/declined"
+  stays behind "a person closed pull request #5"
+  rm "$STUB/declined"
   start=$(tip behind refs/heads/master)
   run behind updater 0 "${land[@]}"
   expect_out "is behind master"

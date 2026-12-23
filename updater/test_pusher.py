@@ -512,6 +512,24 @@ class Pusher(unittest.TestCase):
         status, answer = self.propose("--close", "--head", head, "--comment", "Again.")
         self.assertEqual((status, answer["result"], answer["action"]), (0, "ok", "none"), answer)
 
+    def test_propose_finds_a_pull_request_a_person_declined_behind_a_newer_one(self):
+        head = "refs/heads/update/nixpkgs-0123456789ab"
+        self.propose("--head", head)
+        # Closed by the App itself, as superseded: nobody declined it.
+        self.propose("--close", "--head", head, "--comment", "Superseded.")
+        self.propose("--head", head)
+        _, answer = self.propose("--find", "--head", head)
+        self.assertEqual((answer["number"], answer.get("declined")), (2, None), answer)
+        # Closed by a person, and opened again by the job.
+        self.items()[1].update(state="closed", closed_by={"login": "alice", "type": "User"})
+        self.propose("--head", head)
+        _, answer = self.propose("--find", "--head", head)
+        self.assertEqual((answer["number"], answer["declined"]), (3, 2), answer)
+        # Merged isn't declined.
+        self.items()[1]["merged_at"] = "2026-12-01T00:00:00Z"
+        _, answer = self.propose("--find", "--head", head)
+        self.assertNotIn("declined", answer)
+
     def test_propose_finds_the_open_pull_request_and_changes_nothing(self):
         """find answers with the branch's open pull request, and with none
         before one is opened and once a person closed it, leaving the
@@ -524,7 +542,7 @@ class Pusher(unittest.TestCase):
         self.assertEqual((status, answer), (0, {"result": "ok", "head": head, "action": "found", "kind": "pull request", "number": 1}))
         self.items()[0]["state"] = "closed"
         status, answer = self.propose("--find", "--head", head)
-        self.assertEqual((status, answer["action"]), (0, "none"), answer)
+        self.assertEqual((status, answer["action"], answer["declined"]), (0, "none", 1), answer)
         self.assertEqual([(i["state"], i["title"]) for i in self.items()], [("closed", "flake.lock: nixpkgs 1..2")])
         # Only the open is among what the run did, so updater-run tells it
         # from a run that only looked.
