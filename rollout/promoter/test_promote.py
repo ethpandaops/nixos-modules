@@ -113,7 +113,7 @@ def fp(**over):
     }
 
 
-def node(name, revision, rollbacks=0, readiness="ok", age=0):
+def node(name, revision, rollbacks=0, readiness="ok", age=0, ready=True):
     ann = {
         "revision": revision,
         "boot-revision": revision,
@@ -131,7 +131,7 @@ def node(name, revision, rollbacks=0, readiness="ok", age=0):
     return {
         "metadata": {"name": name, "annotations": {"nixos.ethpandaops.io/" + k: v for k, v in ann.items()}, "labels": {}},
         "spec": {},
-        "status": {"conditions": [{"type": "Ready", "status": "True"}], "nodeInfo": {"bootID": "boot-1", "kernelVersion": "6.18.4"}},
+        "status": {"conditions": [{"type": "Ready", "status": str(ready)}], "nodeInfo": {"bootID": "boot-1", "kernelVersion": "6.18.4"}},
     }
 
 
@@ -290,13 +290,15 @@ class Fleet(unittest.TestCase):
     def set_cluster(self, running, **node_over):
         self.write("cluster.json", {"nodes": [node(f"n-{h}", rev, **node_over.get(h, {})) for h, rev in running.items()]})
 
-    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60):
+    def promoter(self, env, apply=True, action="run", commit=None, eval_batch=10, max_steps=60, no_new_target=False, hold=""):
         args = argparse.Namespace(
             env=env,
             apply=apply,
             action=action,
             commit=commit,
             context=None,
+            no_new_target=no_new_target,
+            hold=hold,
             repo=str(self.work),
             remote="origin",
             plan="rolloutPlan",
@@ -654,6 +656,99 @@ class Promote(Fleet):
         self.assertEqual(code, 1)
         self.assertIn("doesn't evaluate", out)
 
+    def test_production_takes_nothing_staging_halted_on_or_abandoned(self):
+        staged = {"staged": [{"commit": self.c1, "at": int(time.time()) - 86400, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1}
+        for failed in ({"halted": {"host": "s1", "reason": "readiness failed"}}, {"abandoned": [self.c1]}):
+            with self.subTest(failed=failed):
+                self.put_state("staging", {**staged, **failed})
+                code, out = self.run_env("production")
+                self.assertEqual(code, 0, out)
+                self.assertIn("production: nothing to roll, as the environment before", out)
+        self.put_state("staging", staged)
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p1 to {self.c1[:12]}", out)
+
+    def test_with_no_new_target_a_later_environment_only_finishes_its_roll(self):
+        at = int(time.time()) - 86400
+        self.put_state("staging", {"staged": [{"commit": self.c1, "at": at, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("production: nothing to roll", out)
+        # A roll that has moved no host yet, such as one waiting for its window, doesn't start.
+        self.put_state("production", {"target": self.c1, "hosts": {}})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertIn("production: wait  the run of the environment before failed", out)
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p1")
+        self.set_cluster({"s1": self.c1, "p1": self.c1, "p2": self.c0})
+        settled = {"target": self.c1, "class": "switch", "advancedAt": at, "settledAt": at, "counts": 0}
+        self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {"p1": settled}})
+        code, out = self.run_env("production", no_new_target=True)
+        self.assertIn(f"moved p2 to {self.c1[:12]}", out)
+
+    def test_a_run_told_to_hold_moves_no_host_and_the_next_one_goes_on(self):
+        code, out = self.run_env("staging", hold="the other cluster is restarting")
+        self.assertEqual(code, 0, out)
+        self.assertIn("staging: wait  the other cluster is restarting", out)
+        self.assertEqual((self.remote_ref("deploy/s1"), self.state("staging")["target"]), (self.c0, self.c1))
+        code, out = self.run_env("staging")
+        self.assertIn(f"moved s1 to {self.c1[:12]}", out)
+        # A host in flight is watched all the same.
+        self.in_flight("deploy", 30)
+        code, out = self.run_env("staging", hold="the other cluster is restarting")
+        self.assertEqual(code, 1, out)
+        self.assertIn("halt s1 past its deploy budget", out)
+
+    def test_production_looks_at_staging_again_before_each_host(self):
+        at = int(time.time()) - 86400
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p1")
+        self.set_cluster({"s1": self.c1, "p1": self.c1, "p2": self.c0})
+        settled = {"target": self.c1, "class": "switch", "advancedAt": at, "settledAt": at, "counts": 0}
+        staged = {"staged": [{"commit": self.c1, "at": at, "class": "switch"}], "convergedTarget": self.c1, "target": self.c1}
+        for hosts in ({}, {"p1": settled}):
+            for failed in ({"halted": {"host": "s1", "reason": "readiness failed"}}, {"abandoned": [self.c1]}, {"superseded": [self.c1]}):
+                with self.subTest(hosts=list(hosts), failed=list(failed)):
+                    self.put_state("staging", {**staged, **failed})
+                    self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": hosts})
+                    code, out = self.run_env("production")
+                    self.assertEqual(code, 0, out)
+                    self.assertIn("the environment before", out)
+                    self.assertNotIn("moved p", out)
+        self.put_state("staging", staged)
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p2 to {self.c1[:12]}", out)
+
+    def test_production_leaves_a_commit_staging_gave_up_on_for_the_one_that_fixed_it(self):
+        at = int(time.time()) - 86400
+        c2 = self.commit("the fix", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2") for h in ["s1", *PROD]}
+        self.write("fingerprints.json", self.fps)
+        entries = [{"commit": c, "at": at, "class": "switch"} for c in (self.c1, c2)]
+        self.put_state("staging", {"staged": entries, "convergedTarget": c2, "target": c2, "abandoned": [self.c1]})
+        self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {}})
+        code, out = self.run_env("production")
+        self.assertIn(f"moved p1 to {c2[:12]}", out)
+
+    def test_a_host_that_is_sick_on_a_commit_staging_gave_up_on_gets_the_fix_first(self):
+        at = int(time.time()) - 86400
+        c2 = self.commit("the fix", {"README": "fleet 2\n"}, push=True)
+        self.write("passed.json", [self.c0, self.c1, c2])
+        self.fps[c2] = {h: fp(toplevel="t2", kernel="k2") for h in ["s1", *PROD]}
+        self.write("fingerprints.json", self.fps)
+        entries = [{"commit": c, "at": at, "class": "reboot"} for c in (self.c1, c2)]
+        self.git("push", "-q", "origin", f"{self.c1}:refs/heads/deploy/p2")
+        settled = {"target": self.c1, "class": "reboot", "advancedAt": at, "settledAt": at, "counts": 0}
+        for sick in ({"ready": False}, {"readiness": "failed"}):
+            with self.subTest(sick=sick):
+                self.git("push", "-q", "--force", "origin", f"{self.c1}:refs/heads/deploy/p2")
+                self.set_cluster({"s1": c2, "p1": self.c0, "p2": self.c1}, p2=sick)
+                self.put_state("staging", {"staged": entries, "convergedTarget": c2, "target": c2, "abandoned": [self.c1]})
+                self.put_state("production", {"target": self.c1, "baseline": {}, "hosts": {"p2": settled}})
+                code, out = self.run_env("production")
+                self.assertEqual(code, 0, out)
+                self.assertIn(f"moved p2 to {c2[:12]}", out)
+                self.assertNotIn("moved p1", out)
+
     def test_a_roll_in_progress_keeps_its_target(self):
         self.put_state("staging", {"target": self.c1, "hosts": {}})
         c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
@@ -809,13 +904,14 @@ class Promote(Fleet):
         self.assertEqual(self.state("staging"), halted)
         self.assertEqual(self.remote_ref("deploy/s1"), self.c0)
 
-    def converge(self, plan=None):
+    def converge(self, plan=None, target=None, before=None, cls="switch"):
+        target = target or self.c1
         if plan:
             self.write("plan.json", plan)
         p = self.promoter("staging")
-        p.state = {"target": self.c1, "hosts": {"s1": {"target": self.c1, "class": "switch", "settledAt": 1}}}
+        p.state = {"target": target, "hosts": {"s1": {"target": target, "class": cls, "settledAt": 1}}, **({"convergedTarget": before} if before else {})}
         with contextlib.redirect_stdout(io.StringIO()):
-            p.converge(self.c1, types.SimpleNamespace(urgent=False))
+            p.converge(target, types.SimpleNamespace(urgent=False))
         return p.state
 
     def test_a_later_host_the_target_does_not_evaluate_for_stages_as_the_worst_class(self):
@@ -823,6 +919,37 @@ class Promote(Fleet):
         self.write("fingerprints.json", self.fps)
         entry = self.converge()["staged"][-1]
         self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (self.c1, "release", True))
+
+    def test_only_a_change_staging_never_tried_needs_an_approval(self):
+        # Production is still on c0, staging converged on c1 and now on c2,
+        # which changes something on every host. Each case: what else c1 and c2
+        # change, by host, whether staging is known to have converged on c1,
+        # and whether c2 waits for a person.
+        kernel, params = {"kernel": "k1"}, {"kernelParams": ["quiet"]}
+        everyone = ["s1", *PROD]
+        cases = {
+            "a kernel staging took with c1": ({h: kernel for h in everyone}, {}, True, None),
+            "the same, when staging's roll of c1 isn't on record": ({h: kernel for h in everyone}, {}, False, None),
+            "a kernel only production gets, with c1 not on record": ({h: kernel for h in PROD}, {}, False, True),
+            "production's own kernel parameters, after a kernel both took": ({h: kernel for h in everyone}, {h: params for h in PROD}, True, True),
+            "a kernel for everyone in c2": ({}, {h: kernel for h in everyone}, True, None),
+        }
+        for n, (name, (first, second, recorded, needs)) in enumerate(cases.items()):
+            with self.subTest(name):
+                c2 = self.commit(f"next {n}", {"README": f"fleet 2 {n}\n"}, push=True)
+                self.fps[self.c1] = {h: fp(toplevel="t1", **first.get(h, {})) for h in everyone}
+                self.fps[c2] = {h: fp(toplevel="t2", **first.get(h, {}), **second.get(h, {})) for h in everyone}
+                self.write("fingerprints.json", self.fps)
+                mine = "reboot" if "s1" in second else "switch"
+                entry = self.converge(target=c2, before=self.c1 if recorded else None, cls=mine)["staged"][-1]
+                self.assertEqual((entry["commit"], entry["class"], entry.get("needsApproval")), (c2, "reboot", needs))
+
+    def test_a_staging_host_that_did_not_evaluate_before_shows_nothing_was_tried(self):
+        c2 = self.commit("next", {"README": "fleet 2\n"}, push=True)
+        self.fps[c2] = {h: fp(toplevel="t2", kernel="k1" if h in PROD else "k0") for h in ["s1", *PROD]}
+        del self.fps[self.c0]["s1"]
+        self.write("fingerprints.json", self.fps)
+        self.assertTrue(self.converge(target=c2)["staged"][-1].get("needsApproval"))
 
     def test_every_environment_but_the_last_stages_for_the_next(self):
         plan = copy.deepcopy(self.plan)
@@ -1217,6 +1344,13 @@ class Urgency(Fleet):
         c2 = self.commit("nixpkgs\n\nUrgency: security\nFixes: CVE-2026-0001", {"flake.lock": self.lock("n1")})
         self.assertEqual(self.urgent(self.c1, c2), "security")
 
+    def test_a_nested_lock_that_takes_the_same_nixpkgs_leaves_it_urgent(self):
+        c2 = self.commit("nested", {"sub/flake.lock": self.lock("n0")})
+        c3 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n1"), "sub/flake.lock": self.lock("n1")})
+        self.assertEqual(self.urgent(c2, c3), "security")
+        c4 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n2"), "sub/flake.lock": self.lock("n9")})
+        self.assertEqual(self.urgent(c3, c4), "")
+
     def test_a_security_trailer_on_anything_else_is_not(self):
         c2 = self.commit("nixpkgs\n\nUrgency: security", {"flake.lock": self.lock("n1"), "README": "sneaky\n"})
         self.assertEqual(self.urgent(self.c1, c2), "")
@@ -1562,6 +1696,8 @@ class Task(Stubbed):
             remote="origin",
             plan="rolloutPlan",
             max_steps=60,
+            no_new_target=False,
+            hold="",
             eval_batch=10,
         )
         out = io.StringIO()

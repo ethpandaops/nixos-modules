@@ -31,6 +31,7 @@ ANNOTATION = "nixos.ethpandaops.io/"
 # (--pre-reboot-node-labels), and comin's testing branches, which a fleet the
 # promoter moves must not have.
 REBOOTING_LABEL = ("ethpandaops.io/kured", "rebooting")
+CONTROL_PLANE_LABEL = "node-role.kubernetes.io/control-plane"
 # How old a host's report may be for its alarms to count (rolloutPlan
 # alarms): the Node reporter writes every 10 minutes even when nothing
 # changed, so an older one means it stopped.
@@ -236,6 +237,22 @@ def pdb_blockers(node: str, cluster: Cluster) -> list[str]:
         if len(hit) > allowed:
             out.append(f"{ns}/{pdb['metadata']['name']} allows {allowed}, node has {len(hit)}: {' '.join(hit)}")
     return out
+
+
+def control_plane_blockers(node: str, cluster: Cluster) -> list[str]:
+    """The other control-plane nodes that are down or going down, when this
+    is one: taking a second one from etcd can cost the cluster its quorum."""
+
+    def labels(n: str) -> dict:
+        return cluster.nodes[n]["metadata"].get("labels") or {}
+
+    if node not in cluster.nodes or CONTROL_PLANE_LABEL not in labels(node):
+        return []
+    key, rebooting = REBOOTING_LABEL
+    others = sorted(n for n in cluster.nodes if n != node and CONTROL_PLANE_LABEL in labels(n))
+    return [f"control-plane node {n} isn't Ready" for n in others if not condition(cluster.nodes[n], "Ready")] + [
+        f"control-plane node {n} is rebooting" for n in others if condition(cluster.nodes[n], "Ready") and labels(n).get(key) == rebooting
+    ]
 
 
 def pdbs_on(node: str, cluster: Cluster) -> set[str]:
@@ -462,14 +479,15 @@ def env_index(plan: dict, env: str) -> int:
 
 def host_order(waves: list[dict], first: list[str], deferred: set[str]) -> list[str]:
     """Hosts in wave order: `first` hosts ahead of everyone, deferred hosts
-    after the rest but still ahead of the waves marked last."""
+    after the rest but still ahead of the waves marked last. A deferred
+    `first` host goes after the other `first` hosts and ahead of the rest."""
 
     def deferred_last(hosts: list[str]) -> list[str]:
         return [h for h in hosts if h not in deferred] + [h for h in hosts if h in deferred]
 
     early = [h for w in waves if not w.get("last") for h in w["hosts"] if h not in first]
     late = [h for w in waves if w.get("last") for h in w["hosts"] if h not in first]
-    return list(first) + deferred_last(early) + deferred_last(late)
+    return deferred_last(list(first)) + deferred_last(early) + deferred_last(late)
 
 
 def wave_of(waves: list[dict], host: str) -> dict | None:
@@ -560,13 +578,44 @@ def newer_target(candidate: str | None, state: dict, urgent_range: bool) -> bool
     return urgent_range
 
 
+def given_up(prev_state: dict) -> set[str]:
+    """The commits the environment before gave up on: a person abandoned
+    them there, or a newer commit replaced them after a halt."""
+    return set(prev_state.get("abandoned", [])) | set(prev_state.get("superseded", []))
+
+
+def failing_before(prev_state: dict, commit: str) -> str:
+    """Why a later environment mustn't move a host to a commit now, from the
+    environment before, which staged it: it gave up on the commit, has
+    halted, or has a host that no longer passes on it. When it has started a
+    newer commit since, a host still on this one shows as one that can't move
+    or as a cluster worse than when that roll started, and a halt may be
+    either's. Empty when nothing is wrong there."""
+    if commit in given_up(prev_state):
+        return "the environment before gave up on it"
+    target, hosts = prev_state.get("target"), prev_state.get("hosts", {}).values()
+    if commit not in (target, prev_state.get("convergedTarget")):
+        return ""
+    if prev_state.get("halted"):
+        return f"the environment before has halted: {prev_state['halted'].get('reason', '')}"
+    if commit == target:
+        failing = any(hs.get("watchSince") for hs in hosts)
+    else:
+        failing = bool(prev_state.get("regressionSince")) or any(hs.get("blockedSince") or hs.get("deferred") for hs in hosts)
+    return "a host of the environment before isn't well on it" if failing else ""
+
+
 def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str = "") -> str | None:
     """A later environment's eligible commit: the newest one the environment
     before it converged on for which every commit staged since this
     environment last converged has finished its promote soak, and has a
     person's approval when it changes this environment more than the one
     before saw. An environment in approveEvery takes only a commit a person
-    approved: the newest such one, which brings the commits before it."""
+    approved: the newest such one, which brings the commits before it.
+
+    Never one that failed in the environment before after it was staged
+    (failing_before): one it gave up on is only taken as part of a later one
+    it converged on, and any other holds this environment until it's well."""
     staged = prev_state.get("staged", [])
     done = {state.get("convergedTarget")} | set(state.get("abandoned", []))
     every = env in plan["approveEvery"]
@@ -581,6 +630,10 @@ def promote_target(prev_state: dict, state: dict, plan: dict, now: int, env: str
             break
         approved = entry["commit"] in state.get("approved", [])
         if entry.get("needsApproval") and not approved:
+            break
+        if entry["commit"] in given_up(prev_state):
+            continue
+        if failing_before(prev_state, entry["commit"]):
             break
         if approved or not every:
             eligible = entry["commit"]
@@ -639,6 +692,7 @@ class Snapshot:
     cluster: Cluster
     past: set[str] = field(default_factory=set)  # hosts whose branch is past the target: it has the target and later commits
     held: bool = False  # the hold file on the source branch's head
+    waits: str = ""  # why no host moves now, though those in flight stay watched
     testing: list[str] = field(default_factory=list)  # comin testing branches on the remote
     urgent: bool = False  # every commit in this roll's range is urgent, with evidence
     lane: set[str] = field(default_factory=set)  # hosts on a bad commit, moved first
@@ -776,7 +830,7 @@ def plan_step(s: Snapshot) -> Action:
             v is not None and v.trusted and v.reported_at >= reported_since(hosts_state[h]) and v.ann("health") == "failed"
             for h, v in ((h, s.nodes.get(h)) for h in flying)
         )
-        joining = None if s.held or not pending or full or failing else next_host(s, waves, pending)
+        joining = None if s.held or s.waits or not pending or full or failing else next_host(s, waves, pending)
         if isinstance(joining, str):
             joining = move(s, waves, joining, flying)
         if joining:
@@ -788,6 +842,8 @@ def plan_step(s: Snapshot) -> Action:
 
     if s.held:
         return Action("wait", reason=f"{plan['holdFile']} exists on {plan['sourceBranch']}", data={"held": True})
+    if s.waits and pending:
+        return Action("wait", reason=s.waits)
 
     # Soak after the host that settled last, or bake at the end of its group.
     settled = sorted((hs["settledAt"], h) for h, hs in hosts_state.items() if hs.get("target") == target and hs.get("settledAt") and not hs.get("skipped"))
@@ -824,7 +880,7 @@ def next_host(s: Snapshot, waves: list[dict], pending: list[str]) -> str | Actio
     for host in pending:
         if plan["hosts"][host]["group"] in first_groups and host not in s.classes:
             return Action("need", host, "class", {"need": "class"})
-    first = [h for h in s.lane if h in pending]
+    first = [h for w in waves for h in w["hosts"] if h in s.lane and h in pending]
     for host in pending:
         spec = next((c for c in plan["classes"] if c["name"] == s.classes.get(host)), {})
         if host not in first and plan["hosts"][host]["group"] in spec.get("first", []):
@@ -880,6 +936,7 @@ def move(s: Snapshot, waves: list[dict], host: str, flying=()) -> Action | None:
     blockers = []
     if rank(plan, cls) >= rank(plan, "reboot"):
         blockers += pdb_blockers(node, s.cluster)
+        blockers += control_plane_blockers(node, s.cluster)
     if not lane:
         if view is None or not view.trusted or view.ann("readiness") != "ok":
             blockers.append("not ready: " + (view.ann("readiness-failing") or view.ann("readiness", "unknown") if view else "no Node"))
@@ -894,8 +951,12 @@ def move(s: Snapshot, waves: list[dict], host: str, flying=()) -> Action | None:
         if flying:
             return None
         # A canary waits for whatever blocks it to clear: deferred, it would
-        # give its place, and the canary soak, to a host that isn't one.
-        if host in deferred_hosts(s) or (wave_of(waves, host) or {}).get("name") == "canary":
+        # give its place, and the canary soak, to a host that isn't one. On
+        # a bad commit it gives it to the next such host, which may be what
+        # blocks it.
+        canary = (wave_of(waves, host) or {}).get("name") == "canary"
+        others = lane and any(h != host and s.refs.get(h) != s.target and h not in s.past for h in s.lane)
+        if host in deferred_hosts(s) or (canary and not others):
             return Action("wait", host, "; ".join(blockers), {"blocked": True})
         return Action("defer", host, "; ".join(blockers))
     if not lane:

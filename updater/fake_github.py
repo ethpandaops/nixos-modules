@@ -226,11 +226,16 @@ class Fake:
         if path == "issues" and method == "POST":
             return 201, view(new(title=body["title"], body=body.get("body", "")))
         m = re.fullmatch(r"(pulls|issues)/(\d+)", path)
+        if m and m.group(1) == "issues" and method == "GET":
+            item = find(items, m.group(2))
+            return (200, view(item)) if item else (404, {"message": "Not Found"})
         if m and method == "PATCH":
             item = find(pulls if m.group(1) == "pulls" else items, m.group(2))
             if item is None:
                 return 404, {"message": "Not Found"}
             item.update({k: v for k, v in body.items() if k in ("title", "body", "state")})
+            if body.get("state") == "closed":
+                item["closed_by"] = self.bot
             return 200, view(item)
         m = re.fullmatch(r"issues/(\d+)/comments", path)
         if m and method == "POST":

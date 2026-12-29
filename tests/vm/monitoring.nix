@@ -136,6 +136,10 @@ let
     if libc.syscall(321, 5, attr, 128) < 0:  # bpf(BPF_PROG_LOAD) on x86_64
         raise OSError(ctypes.get_errno(), "bpf")
   '';
+  # Another store program with systemd's name.
+  namesake = pkgs.runCommand "namesake" { } ''
+    install -D ${pkgs.python3}/bin/${pkgs.python3.executable} $out/bin/systemd
+  '';
   # Loads like bpf-load.py, waits for /run/bpf-go, then runs its arguments as a child.
   bpfParent = pkgs.writeText "bpf-parent.py" ''
     import os, runpy, subprocess, sys, time
@@ -909,6 +913,34 @@ in
               server.wait_until_fails(f"systemctl is-active --quiet bpf-parent-{i}")
               retry(lambda _: loads("bpf-child", "false") == 2 + i, timeout_seconds=30)
           assert value(metrics(), 'nixhost_bpf_loads_total{loader="bpf-child",known="true"}') == 1
+
+      with subtest("root's user manager is a known loader, what it runs and its namesakes aren't"):
+          session = "/run/child-loader/session-child"
+          server.succeed(f"install -D ${pkgs.python3}/bin/${pkgs.python3.executable} {session}")
+          known = loads("systemd", "true")
+          server.succeed(
+              "journalctl --sync",
+              "journalctl -n 1 --show-cursor | sed -n 's/^-- cursor: //p' > /run/before-manager",
+              "systemctl start user@0.service",
+          )
+          manager = server.succeed("systemctl show -p MainPID --value user@0.service").strip()
+          server.succeed(
+              f"XDG_RUNTIME_DIR=/run/user/0 systemd-run --user --wait -E {env} {session} ${bpfLoad}"
+          )
+          retry(lambda _: loads("session-child", "false") == 1, timeout_seconds=30)
+          # The manager did load, or this shows nothing.
+          server.succeed(
+              f"journalctl --after-cursor=\"$(cat /run/before-manager)\" _TRANSPORT=audit _PID={manager} -o cat | grep -q 'key=\"bpf\"'"
+          )
+          assert loads("systemd", "true") > known
+          assert loads("systemd", "false") == 0, metrics()
+          # Logged in as root and started by PID 1 like the manager, but
+          # another program of that name in the store.
+          server.succeed(
+              f"systemd-run --wait -p User=root -p PAMName=login -E {env} ${namesake}/bin/systemd ${bpfLoad}"
+          )
+          retry(lambda _: loads("systemd", "false") == 1, timeout_seconds=30)
+          assert 'exe="${namesake}/bin/systemd",comm="bpf-marker",auid="0"}' in metrics()
 
       with subtest("deleting an audit rule or turning auditing off is reported"):
           # The rule check leaves the 2 minutes after a load or activation alone;

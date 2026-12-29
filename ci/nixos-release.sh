@@ -108,5 +108,6 @@ message=$(mktemp)
   echo "Update: nixos-release"
 } >"$message"
 cat "$message"
-commit_as_bot "$message" flake.nix flake.lock
+follow_root_lock
+commit_as_bot "$message" flake.nix "${locks[@]}"
 propose "$mode" "$branch" "$message" "$pr_branch"

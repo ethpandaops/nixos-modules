@@ -10,7 +10,8 @@
 #   and changes to the NixOS firewall's rules since activation;
 # - a running or boot system other than the one the last deployment recorded,
 #   as after a health-check rollback;
-# - SSH logins, by whether the key is one the configuration pins.
+# - SSH logins, by whether the key is one the configuration pins, and the
+#   last login on a console (nixhost_console_last_login_timestamp_seconds).
 #
 # The box's root can change all of this and fake the metrics too, so they
 # catch mistakes, leftovers and a stolen login key, not a determined root.

@@ -204,6 +204,11 @@ Either way, a run can be replayed at the inputs it had: `UPDATER_NOW`
 (bump-modules) the upstream revision to take instead of looking for one,
 once GitHub says it's on the channel or default branch.
 
+A flake below the repository's root that takes the root as a relative path
+input repeats the root's pins in its own lock. update-nixpkgs, bump-modules
+and nixos-release move that lock in the same commit, so the task's `paths`
+need it too.
+
 `update-inputs` is a task's job only: it updates every input of the
 repository's flake (`nix flake update`) and proposes the new `flake.lock`
 against the default branch, one branch per lock
@@ -224,6 +229,26 @@ tasks.update-inputs = {
   command = [ (lib.getExe config.ethpandaops.updater.jobs.update-inputs) ];
   schedule = "Mon 03:23";
   refs = [ "refs/heads/update/*" ];
+  proposalPrefix = "refs/heads/update/";
+  paths = [ "flake.lock" ];
+};
+```
+
+`land-updates` is a task's job only too, for a repository whose daily jobs
+run with `--mode pr`: it lands the lock-file proposals of the jobs it's given
+once the workflows it's given have passed on them and no other failed, by
+fast-forwarding the default branch to that very commit. (`--mode push` lands
+an update before its check has run.) A proposal that changes anything but
+`flake.lock` files, or that somebody added a commit to, stays for a person.
+So does a target whose pull request a person closed, also after its job
+proposed it again. One the default branch has moved past is closed for its
+job to propose again:
+
+```nix
+tasks.land-updates = {
+  command = [ (lib.getExe config.ethpandaops.updater.jobs.land-updates) "--jobs" "update-nixpkgs" "--workflows" "check.yaml" ];
+  schedule = "*:0/15";
+  refs = [ "refs/heads/master" "refs/heads/update/*" ];
   proposalPrefix = "refs/heads/update/";
   paths = [ "flake.lock" ];
 };
@@ -400,6 +425,11 @@ The promoter only reads GitHub.
   promoter never pushes a branch back, and a later environment's host whose
   branch already has a commit doesn't count toward the class it's staged
   with.
+- **One control-plane node at a time:** a node with the
+  `node-role.kubernetes.io/control-plane` label doesn't take a change that
+  needs a reboot while another one isn't Ready or is rebooting. That holds
+  for hosts on a bad commit too, and for a node that was down when the roll
+  started. Of the hosts on a bad commit, the node that is down moves first.
 - **What stops it:** among others, a rollback or trial revert, a host past its
   time budget in a state (deploy, kured's lock, drain, boot, readiness), a
   failed readiness check, a health check failing with the rollback breaker
@@ -420,9 +450,19 @@ The promoter only reads GitHub.
   otherwise skip. One that isn't installed yet has no branch to look for.
 - **Between environments:** a later one takes a commit only after the one
   before converged on it and its promote soak passed for the worst class
-  across both; a commit that changes it more than the one before saw waits
+  across both; a commit that brings it a change the one before didn't
+  try, such as a kernel parameter set for the later one alone, waits
   for `approve`, and so does every commit for an environment listed in
-  `approveEvery`. Only a range of `Urgency:` commits with evidence (a
+  `approveEvery`. Before each host it moves, the later one
+  looks at the one before again: while that has halted, or has a host that
+  isn't well on the commit, nothing more moves to it, and the hosts in
+  flight stay watched. A commit the one before gave up on (a person
+  abandoned it, or a newer one replaced it after a halt) is taken only as
+  part of a later commit it converged on. A caller whose run of the
+  environment before failed gives the later one `--no-new-target`: it takes
+  no other commit, and doesn't start moving hosts to one it had taken.
+  `--hold REASON` keeps one run from moving any host, for a caller that sees
+  why not now, such as another cluster this one depends on restarting. Only a range of `Urgency:` commits with evidence (a
   nixpkgs-only security fix, or a revert that restores the last converged
   systems, signed where the hosts require it) shortens soaks or preempts a
   roll; commits that only add or remove `rollout/hold` don't count, so a

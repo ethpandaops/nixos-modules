@@ -387,6 +387,39 @@ class Targets(unittest.TestCase):
         self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
         self.assertEqual(logic.promote_target(first, {"approved": [TARGET]}, PLAN, NOW), TARGET)
 
+    def test_never_takes_a_commit_the_environment_before_halted_on(self):
+        first = self.staged((OLD, NOW - 9 * 3600, "switch", {}), (TARGET, NOW - 2 * 3600, "switch", {}))
+        self.assertEqual(logic.promote_target({**first, "target": TARGET}, {}, PLAN, NOW), TARGET)
+        self.assertEqual(logic.promote_target({**first, "target": TARGET, "halted": {"reason": "health"}}, {}, PLAN, NOW), OLD)
+        # An approval of the commit from before doesn't get past it either.
+        self.assertEqual(logic.promote_target({**first, "target": TARGET, "halted": {"reason": "health"}}, {"approved": [TARGET]}, PLAN, NOW), OLD)
+        # Neither does a newer commit started there since: a halt may be this one's.
+        later = {**first, "target": NEWER, "convergedTarget": TARGET}
+        self.assertEqual(logic.promote_target(later, {}, PLAN, NOW), TARGET)
+        self.assertEqual(logic.promote_target({**later, "halted": {"reason": "health"}}, {}, PLAN, NOW), OLD)
+
+    def test_waits_while_the_environment_before_watches_a_host_that_fails_on_the_commit(self):
+        first = {**self.staged((TARGET, NOW - 2 * 3600, "switch", {})), "target": TARGET, "hosts": {"s1": {"target": TARGET, "watchSince": NOW - 60}}}
+        self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
+        first["hosts"]["s1"].pop("watchSince")
+        self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
+
+    def test_a_host_failing_on_the_commit_counts_when_a_newer_one_has_started_there(self):
+        first = {**self.staged((TARGET, NOW - 2 * 3600, "switch", {})), "target": NEWER, "convergedTarget": TARGET}
+        self.assertEqual(logic.promote_target({**first, "hosts": {"s1": {"target": NEWER, "settledAt": NOW}}}, {}, PLAN, NOW), TARGET)
+        for failing in ({"hosts": {"s1": {"blockedSince": NOW}}}, {"hosts": {"s1": {"deferred": True}}}, {"regressionSince": NOW}):
+            self.assertIsNone(logic.promote_target({**first, **failing}, {}, PLAN, NOW), failing)
+
+    def test_takes_a_commit_the_environment_before_abandoned_only_within_a_later_one_it_converged_on(self):
+        first = {**self.staged((TARGET, NOW - 2 * 86400, "switch", {})), "target": TARGET, "abandoned": [TARGET]}
+        self.assertIsNone(logic.promote_target(first, {}, PLAN, NOW))
+        self.assertIsNone(logic.promote_target(first, {"approved": [TARGET]}, PLAN, NOW))
+        fixed = {**first, **self.staged((TARGET, NOW - 2 * 86400, "switch", {}), (NEWER, NOW - 86400, "switch", {})), "target": NEWER}
+        self.assertEqual(logic.promote_target(fixed, {}, PLAN, NOW), NEWER)
+        # A newer commit replacing one that halted there says as much.
+        replaced = {**self.staged((TARGET, NOW - 2 * 86400, "switch", {})), "target": NEWER, "superseded": [TARGET]}
+        self.assertIsNone(logic.promote_target(replaced, {}, PLAN, NOW))
+
     def test_an_urgent_commit_promotes_after_an_hour(self):
         first = self.staged((TARGET, NOW - 3700, "reboot", {"urgent": True}))
         self.assertEqual(logic.promote_target(first, {}, PLAN, NOW), TARGET)
@@ -782,6 +815,56 @@ class Step(unittest.TestCase):
         a = logic.plan_step(s)
         self.assertEqual((a.kind, a.host), ("wait", "p-small-1"))
         self.assertIn("mainnet/g allows 0", a.reason)
+
+    def servers(self, down=(), rebooting=(), cls="reboot", canary=False, **over):
+        """A snapshot of three control-plane nodes, some down or rebooting."""
+        plan = copy.deepcopy(PLAN)
+        names = ["p-a", "p-b", "p-c"]
+        plan["environments"]["production"]["waves"] = [{"name": "canary" if canary else "server", "hosts": names}]
+        plan["hosts"].update({h: host("production", "server", h[2:]) for h in names})
+        nodes = {}
+        for h in names:
+            labels = {logic.CONTROL_PLANE_LABEL: ""} | (dict([logic.REBOOTING_LABEL]) if h in rebooting else {})
+            nodes[h] = node(h[2:], revision=OLD, ready=h not in down, labels=labels)
+        fields = dict(plan=plan, nodes=nodes, refs={h: OLD for h in names}, classes={h: cls for h in names}, provenance={h: "" for h in names})
+        return snapshot(**{**fields, **over})
+
+    def test_no_control_plane_node_reboots_while_another_is_down(self):
+        self.assertEqual(logic.plan_step(self.servers()).kind, "advance")
+        # Not even one that was down when the roll started, which is no regression.
+        base = {"baseline": {"unready": [], "notReadyNodes": ["c"]}}
+        for down in ({"down": {"p-c"}, "state": base}, {"rebooting": {"p-c"}}):
+            a = logic.plan_step(self.servers(**down))
+            self.assertEqual((a.kind, a.host), ("defer", "p-a"))
+            self.assertIn("control-plane node c", a.reason)
+        # A change that needs no reboot goes on.
+        self.assertEqual(logic.plan_step(self.servers(down={"p-c"}, state=base, cls="switch")).kind, "advance")
+
+    def test_of_the_hosts_on_a_bad_commit_the_control_plane_node_that_is_down_moves_first(self):
+        for canary in (False, True):
+            s = self.servers(down={"p-b"}, canary=canary, lane={"p-a", "p-b"})
+            steps = [logic.plan_step(s)]
+            while steps[-1].kind == "defer":
+                s.state["hosts"][steps[-1].host] = {"target": TARGET, "deferred": True}
+                steps.append(logic.plan_step(s))
+            self.assertEqual([(a.kind, a.host) for a in steps], [("defer", "p-a"), ("advance", "p-b")])
+        # The one that is up waits until the other is back.
+        up = self.servers(down={"p-b"}, lane={"p-a"}, refs={"p-a": OLD, "p-b": TARGET, "p-c": OLD})
+        up.state["hosts"] = {"p-b": moved(settled=NOW - 3600), "p-a": {"target": TARGET, "deferred": True}}
+        self.assertEqual(logic.plan_step(up).kind, "wait")
+
+    def test_while_the_roll_waits_no_host_moves_and_one_in_flight_stays_watched(self):
+        self.assertEqual(logic.plan_step(snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"})).kind, "advance")
+        a = logic.plan_step(snapshot(classes={"p-server": "reboot", "p-small-1": "reboot"}, waits="staging halted"))
+        self.assertEqual((a.kind, a.host, a.reason), ("wait", None, "staging halted"))
+        refs = {**{h: OLD for h in PROD}, "p-small-1": TARGET}
+        flying = dict(
+            hosts={"p-small-1": moved(at=NOW - 3 * 3600, state="boot", stateSince=NOW - 2 * 3600)},
+            refs=refs,
+            nodes=nodes_on(OLD, **{"small-1": dict(ready=False)}),
+            waits="staging halted",
+        )
+        self.assertEqual((logic.plan_step(snapshot(**flying)).kind, logic.plan_step(snapshot(**flying)).host), ("halt", "p-small-1"))
 
     def test_a_regression_waits_then_halts(self):
         s = snapshot(classes={"p-server": "reboot", "p-small-1": "switch"}, statefulsets=[sts("geth", ready=0)])

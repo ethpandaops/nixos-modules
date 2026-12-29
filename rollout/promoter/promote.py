@@ -484,17 +484,22 @@ def trailers(repo: Repo, commit: str) -> dict[str, list[str]]:
 
 
 def security_only(repo: Repo, commit: str, whitelist: str | None) -> bool:
-    """The commit changes flake.lock's nixpkgs entry and nothing else, apart
-    from the vulnix whitelist."""
+    """The commit changes the nixpkgs entry of flake.lock, and of any nested
+    flake's lock that follows it, and nothing else, apart from the vulnix
+    whitelist."""
     files = set(repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", f"{commit}^", commit).split())
-    if not files or not files <= {"flake.lock"} | ({whitelist} if whitelist else set()):
+    locks = {f for f in files if f == "flake.lock" or f.endswith("/flake.lock")}
+    if not files or not files - locks <= ({whitelist} if whitelist else set()):
         return False
-    if "flake.lock" not in files:
+    if not locks:
         return True
-    old, new = (json.loads(repo.file(c, "flake.lock") or "{}") for c in (f"{commit}^", commit))
-    for lock in (old, new):
-        lock.get("nodes", {}).pop("nixpkgs", None)
-    return old == new
+    taken = json.loads(repo.file(commit, "flake.lock") or "{}").get("nodes", {}).get("nixpkgs")
+    for lock in locks:
+        old, new = (json.loads(repo.file(c, lock) or "{}") for c in (f"{commit}^", commit))
+        old.get("nodes", {}).pop("nixpkgs", None)
+        if new.get("nodes", {}).pop("nixpkgs", None) != taken or old != new:
+            return False
+    return True
 
 
 def urgent_range(repo: Repo, plan: dict, fps: Fingerprints, env: str, start: str | None, end: str, restore: str | None) -> str:
@@ -700,6 +705,11 @@ class Promoter:
         self.checks: dict[str, bool] = {}
         self.state = self.repo.read_state(self.branch, self.env)
         self.saved = json.dumps(self.state, sort_keys=True)
+        # The environment before's, which stages this one's commits: none for
+        # the first.
+        order = self.plan["environmentOrder"]
+        i = order.index(self.env)
+        self.before = self.repo.read_state(self.branch, order[i - 1]) if i else {}
         self.hosts = [h for w in logic.waves_of(self.plan, self.env) for h in w["hosts"]]
         self.repo_name = repository()
         # A run waits on an API that doesn't answer while a host is in flight
@@ -799,10 +809,18 @@ class Promoter:
                 self.state.pop("unchecked", None)
                 self.state.pop("lostRunner", None)
             return None if c is None or c in abandoned else c
-        before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
-        prev = self.repo.read_state(self.branch, before)
-        target = logic.promote_target(prev, self.state, self.plan, self.now, self.env)
+        if self.args.no_new_target:
+            return None
+        target = logic.promote_target(self.before, self.state, self.plan, self.now, self.env)
         return None if target in abandoned else target
+
+    def held_back(self) -> str:
+        """Why the commit the environment before staged last isn't taken, when
+        that is because of how that environment is doing."""
+        staged = self.before.get("staged", [])
+        if not staged or staged[-1]["commit"] == self.state.get("convergedTarget"):
+            return ""
+        return logic.failing_before(self.before, staged[-1]["commit"])
 
     def lost_runner_notice(self, sha: str) -> None:
         """A notice, once per run attempt, when the newest source commit's
@@ -847,7 +865,7 @@ class Promoter:
     def new_roll(self, target: str, lane: list[str], why: str) -> None:
         keep = {
             k: self.state[k]
-            for k in ("staged", "convergedTarget", "approved", "abandoned", "requests", "unchecked", "lostRunner", "heldSince")
+            for k in ("staged", "convergedTarget", "approved", "abandoned", "superseded", "requests", "unchecked", "lostRunner", "heldSince")
             if k in self.state
         }
         # Each host's "from" is a record for people reading rollout-state; the
@@ -881,9 +899,15 @@ class Promoter:
             hs = self.state.get("hosts", {}).get(halted.get("host") or "", {})
             in_flight = hs.get("target") == current and hs.get("advancedAt") and not hs.get("settledAt")
             if in_flight or urgency == "revert":
+                self.state.setdefault("superseded", []).append(current)
                 self.new_roll(candidate, on_bad, f"supersedes the halt on {current[:12]}")
                 return candidate
             return current
+        if self.before and current in logic.given_up(self.before) and current != self.state.get("convergedTarget"):
+            in_flight = any(hs.get("target") == current and hs.get("advancedAt") and not hs.get("settledAt") for hs in self.state.get("hosts", {}).values())
+            if not in_flight:
+                self.new_roll(candidate, on_bad, f"the environment before gave up on {current[:12]}")
+                return candidate
         if logic.newer_target(candidate, self.state, bool(urgency)):
             lane = on_bad if urgency == "revert" else []
             self.new_roll(candidate, lane, f"urgent: {urgency}" if urgency and current != self.state.get("convergedTarget") else "new target")
@@ -973,6 +997,13 @@ class Promoter:
         except RuntimeError:
             return self.fps.get(rev, [host])[host]
 
+    def evaluates(self, host: str, rev: str) -> bool:
+        try:
+            self.fingerprint(rev, host)
+        except RuntimeError:
+            return False
+        return True
+
     def provenance(self, host: str, snap: logic.Snapshot) -> str:
         branch, target = snap.refs[host], snap.target
         if not self.repo.ancestor(target, self.repo.ref(self.source)):
@@ -989,23 +1020,36 @@ class Promoter:
     def converge(self, target: str, snap: logic.Snapshot) -> None:
         """Record that every host runs the target; for any environment that
         has one after it, stage the commit for the next one, with the worst
-        class it brings to this or any later environment."""
+        class it brings to this or any later environment.
+
+        The next one needs a person's approval for a change this one didn't
+        try. Both sides are compared from the commit this environment
+        converged on before, where the later host is on that one or an
+        earlier one: what a commit in between brings was judged when it was
+        staged, so a kernel both already saw then doesn't hide a change only
+        the later host gets now. Otherwise from the commit the later host is
+        on. A host of this environment that doesn't evaluate there shows
+        nothing."""
         mine = logic.worst(self.plan, [hs.get("class", "reboot") for hs in self.state["hosts"].values() if hs.get("target") == target])
+        before = self.state.get("convergedTarget")
         self.state["convergedTarget"] = target
         order = self.plan["environmentOrder"]
         later = set(order[logic.env_index(self.plan, self.env) + 1 :])
         if not later:
             self.say(f"{self.env} converged on {target[:12]}", "ok", self.subject(target), self.roll_fields(target, mine))
             return
-        classes = []
+        classes, untried, seen = [], [], [mine]
         for h in (h for h, info in self.plan["hosts"].items() if info["env"] in later):
             # A later host whose branch already has the target never moves to it.
             ref = self.repo.ref(self.plan["hosts"][h]["deployBranch"])
             if ref and not self.repo.ancestor(target, ref):
                 classes.append(self.change_class(h, ref, target))
-        theirs = logic.worst(self.plan, classes)
-        entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, theirs]), "urgent": snap.urgent}
-        if logic.rank(self.plan, theirs) > logic.rank(self.plan, mine):
+                start = before if before and self.repo.ancestor(ref, before) else ref
+                untried.append(self.change_class(h, start, target))
+                seen += [self.change_class(m, start, target) for m in self.hosts if self.evaluates(m, start)]
+        theirs = logic.worst(self.plan, untried)
+        entry = {"commit": target, "at": self.now, "class": logic.worst(self.plan, [mine, *classes]), "urgent": snap.urgent}
+        if logic.rank(self.plan, theirs) > logic.rank(self.plan, logic.worst(self.plan, seen)):
             entry["needsApproval"] = True
         self.state.setdefault("staged", []).append(entry)
         nxt = order[logic.env_index(self.plan, self.env) + 1]
@@ -1106,8 +1150,7 @@ class Promoter:
         if action and action.kind == "wait" and action.data.get("blocked"):
             waiting.append(self.state["hosts"][action.host]["blockedSince"])
         elif not self.first and (action is None or action.kind == "done"):
-            before = self.plan["environmentOrder"][logic.env_index(self.plan, self.env) - 1]
-            waiting.append(logic.approval_wait(self.repo.read_state(self.branch, before), self.state, self.plan, self.now, self.env))
+            waiting.append(logic.approval_wait(self.before, self.state, self.plan, self.now, self.env))
         report_since("waiting_since", min((t for t in waiting if t), default=0))
         report_since("held_since", held)
 
@@ -1162,7 +1205,7 @@ class Promoter:
         if not target:
             if self.unreachable:
                 return self.fail("the cluster API doesn't answer and no host is in flight, so nothing moves")
-            print(f"{self.env}: nothing to roll")
+            print(f"{self.env}: nothing to roll" + (f", as {why}" if (why := self.held_back()) else ""))
             try:
                 self.report(None)
             finally:
@@ -1171,6 +1214,9 @@ class Promoter:
             return 0
         lane = set(self.state.get("lane", []))
         start = self.state.get("convergedTarget")
+        waits = self.args.hold or logic.failing_before(self.before, target)
+        if self.args.no_new_target and not any(hs.get("target") == target and hs.get("advancedAt") for hs in self.state.get("hosts", {}).values()):
+            waits = waits or "the run of the environment before failed, and this roll has moved no host yet"
         snap = logic.Snapshot(
             env=self.env,
             plan=self.plan,
@@ -1182,6 +1228,7 @@ class Promoter:
             cluster=self.cluster,
             past={h for h, ref in refs.items() if ref and ref != target and self.repo.ancestor(target, ref)},
             held=self.repo.file(self.repo.ref(self.source), self.plan["holdFile"]) is not None,
+            waits=waits,
             testing=self.repo.branches(logic.TESTING_BRANCHES),
             urgent=bool(start and start != target and urgent_range(self.repo, self.plan, self.fps, self.env, start, target, start)),
             lane=lane,
@@ -1489,6 +1536,8 @@ class Reader:
                 plan=self.args.plan,
                 apply=self.args.apply,
                 max_steps=0,
+                no_new_target=False,
+                hold="",
                 eval_batch=10,
                 request={"id": r["id"], "by": by},
             )
@@ -1590,6 +1639,17 @@ def main() -> int:
     ap.add_argument("--plan", default="rolloutPlan", help="the flake attribute holding the plan")
     ap.add_argument("--apply", action="store_true", help="push branches and state; without it, only print")
     ap.add_argument("--max-steps", type=int, default=60)
+    ap.add_argument(
+        "--no-new-target",
+        action="store_true",
+        help="a later environment takes no other commit, and starts moving hosts to none, for a caller whose run of the environment before just failed",
+    )
+    ap.add_argument(
+        "--hold",
+        default="",
+        metavar="REASON",
+        help="move no host in this run, for a caller that knows why not now, such as another cluster this one depends on restarting; hosts in flight stay watched",
+    )
     ap.add_argument("--eval-batch", type=int, default=10, help="hosts' fingerprints per nix eval, which holds them all until it exits")
     args = ap.parse_args()
     if args.eval_batch < 1:

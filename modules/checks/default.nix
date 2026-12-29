@@ -26,9 +26,11 @@
 # checks, once, no retry, no rollback), write /run/nixhost/checks/status.json:
 # revision, system, phase (deploy, boot or periodic), updatedAt, since (the
 # later of the boot and the deploy of the running system), checks.<name>
-# (kind, outside, ok, since: when its result last changed, message,
-# timeout), health (ok or failed) and readiness (ok, every readiness check
-# passes; failed, one fails past since + its timeout; pending otherwise).
+# (kind, outside, ok, since: when its result last changed, message, timeout,
+# and a readiness check's failingFor: how many seconds it has failed, until
+# it has passed for its timeout in a row), health (ok or failed) and readiness (ok, every readiness check
+# passes; failed, one fails and has for its timeout; pending
+# otherwise).
 # Metrics, in nixhost_checks.prom: nixhost_check_ok{check,kind},
 # nixhost_checks_health_ok and nixhost_checks_readiness{verdict}.
 {
@@ -230,9 +232,11 @@ let
           '';
           description = ''
             Seconds it may fail: a health check, from the start of a deploy
-            or boot check, before the check gives up; a readiness check, from
-            the boot or the deploy of the running system, before readiness
-            is failed rather than pending. Each run is cut off after 60 s.
+            or boot check, before the check gives up; a readiness check,
+            since the boot or the deploy of the running system, before
+            readiness is failed rather than pending. A readiness check's
+            failures add up until it has passed for this long in a row, so
+            one that keeps flipping fails too. Each run is cut off after 60 s.
           '';
         };
         outside = lib.mkOption {

@@ -118,7 +118,8 @@ message=$(mktemp)
   fi
 } >"$message"
 cat "$message"
+follow_root_lock
 build_hosts "${hosts[@]}"
-commit_as_bot "$message" flake.lock
+commit_as_bot "$message" "${locks[@]}"
 pr_branch=$(proposal_branch update-nixpkgs "$new_rev")
 land "$mode" "$branch" "$message" "$pr_branch"

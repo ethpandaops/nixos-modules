@@ -404,17 +404,21 @@ class Pusher:
     def find_proposal(self, name: str, branch: str, request: dict) -> dict:
         """The branch's open pull request, or else the open issue that
         proposes it, or none: how a task tells a proposal a person closed,
-        leaving its branch, from an open one."""
+        leaving its branch, from an open one. And declined, the number of a
+        pull request from the branch that a person closed unmerged, whether
+        or not another is open since."""
         repo = self.config["repositories"][name]
         base, owner = repo["defaultBranch"], repo["slug"].split("/", 1)[0]
         call, pulls = self.proposal_api(name, write=False)
         pull = open_pull(call, owner, branch, base) if pulls else None
+        refused = declined_pull(call, owner, branch, base) if pulls else None
+        said = {"declined": refused} if refused else {}
         if pull:
-            return {"action": "found", "kind": "pull request", "number": pull}
+            return {"action": "found", "kind": "pull request", "number": pull, **said}
         issue = open_issue(call, branch, base)
         if issue:
-            return {"action": "found", "kind": "issue", "number": issue}
-        return {"action": "none"}
+            return {"action": "found", "kind": "issue", "number": issue, **said}
+        return {"action": "none", **said}
 
     def close_proposal(self, name: str, branch: str, request: dict) -> dict:
         """Close the branch's open pull request, or else the open issue that
@@ -585,14 +589,33 @@ def number_of(item) -> int:
     return item["number"]
 
 
-def open_pull(call, owner: str, branch: str, base: str) -> int | None:
-    """The number of the open pull request from the branch into base."""
-    query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{branch}", "base": base, "per_page": 100})
+def pulls_from(call, owner: str, branch: str, base: str, state: str) -> list[dict]:
+    """The pull requests from the branch into base in that state, newest first."""
+    query = urllib.parse.urlencode({"state": state, "head": f"{owner}:{branch}", "base": base, "per_page": 100})
     pulls = call("GET", f"/pulls?{query}")
     if not isinstance(pulls, list):
         raise RuntimeError("GitHub's list of pull requests isn't a list")
-    for p in pulls:
-        if isinstance(p, dict) and (p.get("head") or {}).get("ref") == branch and (p.get("base") or {}).get("ref") == base:
+    return [p for p in pulls if isinstance(p, dict) and (p.get("head") or {}).get("ref") == branch and (p.get("base") or {}).get("ref") == base]
+
+
+def open_pull(call, owner: str, branch: str, base: str) -> int | None:
+    """The number of the open pull request from the branch into base."""
+    pulls = pulls_from(call, owner, branch, base, "open")
+    return number_of(pulls[0]) if pulls else None
+
+
+def declined_pull(call, owner: str, branch: str, base: str) -> int | None:
+    """The number of a pull request from the branch into base that somebody
+    other than a bot closed without merging it. The App closes its own when
+    another supersedes them. An issue names who closed it, and every pull
+    request is one; a closing whose author GitHub doesn't name is a person's."""
+    for p in pulls_from(call, owner, branch, base, "closed"):
+        if p.get("merged_at"):
+            continue
+        issue = call("GET", f"/issues/{number_of(p)}")
+        if not isinstance(issue, dict):
+            raise RuntimeError("GitHub's answer about a pull request isn't one")
+        if (issue.get("closed_by") or {}).get("type") != "Bot":
             return number_of(p)
     return None
 

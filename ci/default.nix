@@ -2,8 +2,9 @@
 # host-deploy, host-promote, update-nixpkgs, refresh-keys, bump-modules,
 # cve-scan, kernel-series, nixos-release, and fleet-plan and
 # fleet-deploy-plan for lib.mkFleet's), fleet-deploy-auto, which an
-# updater task runs instead of check's deploy job, and update-inputs, which
-# an updater task runs to propose every flake input. A host repo's workflow
+# updater task runs instead of check's deploy job, and update-inputs and
+# land-updates, which updater tasks run to propose every flake input and to
+# land lock-file proposals whose check passed. A host repo's workflow
 # runs the ones its own flake.lock pins:
 #   nix run --inputs-from . nixos-modules#host-deploy -- --host <host> --sha <commit>
 # so they move with the repo's nixos-modules lock, not with the workflow's
@@ -103,4 +104,6 @@ in
   nixos-release = script "nixos-release" [ pkgs.gh ];
   # Every flake input, proposed in one pull request, as an updater task.
   update-inputs = script "update-inputs" [ pkgs.gh ];
+  # Lock-file proposals whose check passed, landed, as an updater task.
+  land-updates = script "land-updates" [ pkgs.gh ];
 }
