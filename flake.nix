@@ -60,6 +60,14 @@
         ];
         deploy = module "deploy" [
           comin.nixosModules.comin
+          (
+            { lib, pkgs, ... }:
+            {
+              # comin's module takes its package from pkgs, which only has it
+              # with comin's overlay; a host's nixpkgs stays as it is.
+              services.comin.package = lib.mkDefault comin.packages.${pkgs.stdenv.hostPlatform.system}.comin;
+            }
+          )
           {
             # Read by the deploy lag check for nixhost_modules_last_modified_timestamp_seconds.
             environment.etc."nixhost/modules.json".text = builtins.toJSON {
